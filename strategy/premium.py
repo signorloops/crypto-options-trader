@@ -12,6 +12,7 @@ class PremiumPool:
     balance_btc: float = 0.0
     total_earned_btc: float = 0.0
     total_spent_btc: float = 0.0
+    overdraft_btc: float = 0.0
     ledger: list[dict] = field(default_factory=list)
 
     def credit(self, amount: float, reason: str, date: str) -> None:
@@ -28,6 +29,25 @@ class PremiumPool:
         self.total_spent_btc += amount
         self.ledger.append({"date": date, "type": "debit", "amount": amount, "reason": reason})
         return True
+
+    def force_debit(self, amount: float, reason: str, date: str) -> None:
+        """Debit even when it overdraws the pool.
+
+        到期结算 / 趋势平仓 / 日权止盈必须成交，即使溢价池不足。此时直接透支
+        balance_btc（可为负），并把透支额累计到 overdraft_btc、ledger 条目打
+        forced=True，让负余额可被审计而非静默。
+        """
+        if amount <= 0:
+            return
+        if self.debit(amount, reason, date):
+            return
+        self.balance_btc -= amount
+        self.total_spent_btc += amount
+        self.overdraft_btc += amount
+        self.ledger.append({
+            "date": date, "type": "debit", "amount": amount,
+            "reason": reason, "forced": True,
+        })
 
     def allocate(self, max_amount: float, pct: float) -> float:
         """返回本次可拨款金额。"""

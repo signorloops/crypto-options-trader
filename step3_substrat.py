@@ -48,10 +48,10 @@ from strategy.tail import (
 )
 from strategy.wheel import (
     PERP_COL,
-    WheelPhase,
     WheelState,
     portfolio_margin_btc,
     run_wheel_day,
+    sync_phase,
     wheel_config_from_dict,
     wheel_positions,
 )
@@ -140,15 +140,6 @@ def _record_new_premium_events(ledger: Ledger, pool_entries: list[dict], start: 
     return len(pool_entries)
 
 
-def _debit_force(pool, amount: float, reason: str, date: str) -> None:
-    if amount <= 0:
-        return
-    if not pool.debit(amount, reason, date):
-        pool.balance_btc -= amount
-        pool.total_spent_btc += amount
-        pool.ledger.append({"date": date, "type": "debit", "amount": amount, "reason": reason})
-
-
 def _unit_price_btc(total_value_btc: float, contracts: float) -> float:
     return abs(total_value_btc) / contracts if contracts > 0 else 0.0
 
@@ -174,17 +165,6 @@ def _action_maps(actions: list[StrategyAction]) -> tuple[dict[str, str], dict[st
         reason_by_symbol[symbol] = last.intent_reason()
         metadata_by_symbol[symbol] = metadata
     return reason_by_symbol, metadata_by_symbol
-
-
-def _sync_step3_phase(st: WheelState) -> None:
-    has_weekly_put = any(s.tenor == "weekly" and s.option_type == "P" for s in st.shorts)
-    has_weekly_call = any(s.tenor == "weekly" and s.option_type == "C" for s in st.shorts)
-    if st.perp_contracts > 0:
-        st.phase = WheelPhase.SHORT_CALL if has_weekly_call else WheelPhase.LONG_PERP
-    elif has_weekly_put:
-        st.phase = WheelPhase.SHORT_PUT
-    else:
-        st.phase = WheelPhase.CASH
 
 
 def _force_reduce_margin(
@@ -214,7 +194,7 @@ def _force_reduce_margin(
         price = _symbol_price_btc(leg.quote.raw_symbol, snap, spot, date)
         cost = price * leg.contracts
         reason = f"MM 超限强制买回 {leg.quote.raw_symbol}"
-        _debit_force(st.premium, cost, reason, ds)
+        st.premium.force_debit(cost, reason, ds)
         st.shorts = [s for s in st.shorts if s is not leg]
         actions.append(StrategyAction(
             date=ds,
@@ -234,7 +214,7 @@ def _force_reduce_margin(
             },
         ))
         logs.append(f"{reason}，MM {mm_pct:.1%} > {mm_limit:.0%}")
-        _sync_step3_phase(st)
+        sync_phase(st)
         mm_btc, mm_pct, mm_limit = portfolio_margin_btc(
             st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
         )
@@ -460,7 +440,7 @@ def _buy_required_tail(
     if context.state.premium.balance_btc >= cost:
         context.state.premium.debit(cost, reason, context.date_string)
     else:
-        _debit_force(context.state.premium, cost, reason, context.date_string)
+        context.state.premium.force_debit(cost, reason, context.date_string)
     transition.actions.append(StrategyAction(
         date=context.date_string,
         action_type=StrategyActionType.BUY_TAIL,

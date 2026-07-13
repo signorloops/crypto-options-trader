@@ -136,22 +136,13 @@ def _has_leg(st: WheelState, option_type: str, tenor: str) -> bool:
     return any(s.option_type == option_type and s.tenor == tenor for s in st.shorts)
 
 
-def _sync_phase(st: WheelState) -> None:
+def sync_phase(st: WheelState) -> None:
     if st.perp_contracts > 0:
         st.phase = WheelPhase.SHORT_CALL if _weekly_leg(st, "C") else WheelPhase.LONG_PERP
     elif _weekly_leg(st, "P"):
         st.phase = WheelPhase.SHORT_PUT
     else:
         st.phase = WheelPhase.CASH
-
-
-def _debit_force(pool: PremiumPool, amount: float, reason: str, date: str) -> None:
-    if amount <= 0:
-        return
-    if not pool.debit(amount, reason, date):
-        pool.balance_btc -= amount
-        pool.total_spent_btc += amount
-        pool.ledger.append({"date": date, "type": "debit", "amount": amount, "reason": reason})
 
 
 def _remove_leg(st: WheelState, leg: ShortLeg) -> None:
@@ -181,7 +172,7 @@ def _settle_expired_legs(
         payoff = option_payoff_btc(spot, leg.quote.strike, leg.option_type)
         settlement = payoff * leg.contracts
         if settlement > 0:
-            _debit_force(st.premium, settlement, f"到期结算 {leg.quote.raw_symbol}", ds)
+            st.premium.force_debit(settlement, f"到期结算 {leg.quote.raw_symbol}", ds)
         actions.append(StrategyAction(
             date=ds,
             action_type=StrategyActionType.OPTION_SETTLEMENT,
@@ -274,7 +265,7 @@ def _trim_wind_legs(
             continue
         if trend == "up" and leg.option_type == "C" and not (leg is wc and st.perp_contracts > 0):
             cost = cur.mark * leg.contracts
-            _debit_force(st.premium, cost, f"趋势平 Call {leg.quote.raw_symbol}", ds)
+            st.premium.force_debit(cost, f"趋势平 Call {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
                 action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
@@ -290,7 +281,7 @@ def _trim_wind_legs(
             logs.append(f"单边上涨 → 平逆风 Call {leg.quote.raw_symbol}")
         elif trend == "down" and leg.option_type == "P" and leg is not wp:
             cost = cur.mark * leg.contracts
-            _debit_force(st.premium, cost, f"趋势平 Put {leg.quote.raw_symbol}", ds)
+            st.premium.force_debit(cost, f"趋势平 Put {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
                 action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
@@ -333,7 +324,7 @@ def _check_daily_take_profit(
         pct = _short_profit_pct(leg, cur_mark)
         if pct >= threshold:
             cost = cur_mark * leg.contracts
-            _debit_force(st.premium, cost, f"买回日权 {leg.quote.raw_symbol}", ds)
+            st.premium.force_debit(cost, f"买回日权 {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
                 action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
@@ -624,12 +615,12 @@ def run_wheel_day(
     tenor_bias = vol_tenor_bias(price_history)
 
     logs.extend(_settle_expired_legs(st, date, spot, cfg, spec, ds, actions))
-    _sync_phase(st)
+    sync_phase(st)
 
     logs.extend(_check_daily_take_profit(st, snap, cfg, regime, ds, carcass, actions))
     logs.extend(_trim_wind_legs(st, trend, regime, snap, ds, actions))
 
-    _sync_phase(st)
+    sync_phase(st)
 
     min_prem = cfg.min_sell_premium_btc
     if carcass:
@@ -658,7 +649,7 @@ def run_wheel_day(
     )
     logs.extend(_open_new_short_legs(sell_context, iv_rank, price_history))
 
-    _sync_phase(st)
+    sync_phase(st)
     if return_actions:
         return st, wheel_positions(st), logs, actions
     return st, wheel_positions(st), logs
