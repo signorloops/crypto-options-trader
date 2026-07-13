@@ -84,10 +84,6 @@ class WheelConfig:
     margin: MarginConfig | None = None
 
 
-def _mark(q: OptionQuote) -> float:
-    return q.mark_price or q.mid_price or 0.0
-
-
 def _quote_from_snap(snap: OptionChainSnapshot, symbol: str) -> OptionQuote | None:
     for q in snap.quotes:
         if q.raw_symbol == symbol:
@@ -277,7 +273,7 @@ def _trim_wind_legs(
         if not cur:
             continue
         if trend == "up" and leg.option_type == "C" and not (leg is wc and st.perp_contracts > 0):
-            cost = _mark(cur) * leg.contracts
+            cost = cur.mark * leg.contracts
             _debit_force(st.premium, cost, f"趋势平 Call {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
@@ -285,7 +281,7 @@ def _trim_wind_legs(
                 symbol=leg.quote.raw_symbol,
                 quantity_delta=leg.contracts,
                 target_quantity=0.0,
-                price_btc=_mark(cur),
+                price_btc=cur.mark,
                 cashflow_btc=-cost,
                 reason=f"趋势平 Call {leg.quote.raw_symbol}",
                 metadata={"trend": trend, "tenor": leg.tenor},
@@ -293,7 +289,7 @@ def _trim_wind_legs(
             _remove_leg(st, leg)
             logs.append(f"单边上涨 → 平逆风 Call {leg.quote.raw_symbol}")
         elif trend == "down" and leg.option_type == "P" and leg is not wp:
-            cost = _mark(cur) * leg.contracts
+            cost = cur.mark * leg.contracts
             _debit_force(st.premium, cost, f"趋势平 Put {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
@@ -301,7 +297,7 @@ def _trim_wind_legs(
                 symbol=leg.quote.raw_symbol,
                 quantity_delta=leg.contracts,
                 target_quantity=0.0,
-                price_btc=_mark(cur),
+                price_btc=cur.mark,
                 cashflow_btc=-cost,
                 reason=f"趋势平 Put {leg.quote.raw_symbol}",
                 metadata={"trend": trend, "tenor": leg.tenor},
@@ -333,7 +329,7 @@ def _check_daily_take_profit(
         cur = _quote_from_snap(snap, leg.quote.raw_symbol)
         if not cur:
             continue
-        cur_mark = _mark(cur)
+        cur_mark = cur.mark
         pct = _short_profit_pct(leg, cur_mark)
         if pct >= threshold:
             cost = cur_mark * leg.contracts
@@ -353,7 +349,7 @@ def _check_daily_take_profit(
             tag = "捡尸体止盈" if carcass else "日权止盈"
             logs.append(
                 f"{tag} {pct:.0%}：买回 {leg.quote.raw_symbol} ×{leg.contracts:.0f} "
-                f"(入场 {_mark(leg.quote):.4f} → 现价 {cur_mark:.4f} BTC)"
+                f"(入场 {leg.quote.mark:.4f} → 现价 {cur_mark:.4f} BTC)"
             )
     return logs
 
@@ -377,10 +373,10 @@ def _open_short(
     ds: str,
     actions: list[StrategyAction],
 ) -> str:
-    prem = _mark(quote) * contracts
+    prem = quote.mark * contracts
     tag = "日权" if tenor == "daily" else "周期权"
     st.shorts.append(ShortLeg(
-        quote=quote, entry_mark=_mark(quote), tenor=tenor,
+        quote=quote, entry_mark=quote.mark, tenor=tenor,
         option_type=option_type, contracts=contracts,
     ))
     st.premium.credit(prem, f"卖 {tag} {option_type} {quote.raw_symbol}", ds)
@@ -390,7 +386,7 @@ def _open_short(
         symbol=quote.raw_symbol,
         quantity_delta=-contracts,
         target_quantity=-contracts,
-        price_btc=_mark(quote),
+        price_btc=quote.mark,
         cashflow_btc=prem,
         reason=f"卖 {tag} {option_type} {quote.raw_symbol}",
         metadata={"option_type": option_type, "tenor": tenor, "delta": quote.delta or 0.0},

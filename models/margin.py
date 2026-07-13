@@ -57,10 +57,6 @@ def margin_config_from_dict(cfg: dict) -> MarginConfig:
     )
 
 
-def _mark(q: OptionQuote) -> float:
-    return q.mark_price or q.mid_price or 0.0
-
-
 def _is_itm_put(quote: OptionQuote, spot: float) -> bool:
     return quote.option_type == "P" and spot < quote.strike
 
@@ -79,7 +75,7 @@ def _short_option_stress_mm(
     mc: MarginConfig,
     shorts: list["ShortLegRef"] | None = None,
 ) -> float:
-    mark = _mark(quote)
+    mark = quote.mark
     if mark <= 0 or contracts <= 0:
         return 0.0
 
@@ -101,7 +97,7 @@ def _short_option_stress_mm(
 
 
 def _stress_core(quote: OptionQuote, spot: float, contracts: float, mc: MarginConfig) -> float:
-    mark = _mark(quote)
+    mark = quote.mark
     delta = abs(quote.delta or 0.25)
     dte = max(quote.dte, 1)
     vega_mult = 1.0 + mc.vol_shock_up * (30.0 / min(dte, 30.0))
@@ -117,7 +113,7 @@ def _stress_core(quote: OptionQuote, spot: float, contracts: float, mc: MarginCo
 
 
 def _long_option_mm(quote: OptionQuote, contracts: float) -> float:
-    return _mark(quote) * abs(contracts)
+    return quote.mark * abs(contracts)
 
 
 def _tail_covers_short_put(short_put: OptionQuote, tail: OptionQuote | None) -> bool:

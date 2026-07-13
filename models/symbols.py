@@ -57,6 +57,11 @@ class OptionQuote:
         return self.mark_price
 
     @property
+    def mark(self) -> float:
+        """Effective BTC valuation: mark_price, else mid_price, else 0.0."""
+        return self.mark_price or self.mid_price or 0.0
+
+    @property
     def dte(self) -> int:
         exp = datetime.strptime(self.expiry_str, "%Y%m%d").date()
         today = (self.timestamp or datetime.utcnow()).date()

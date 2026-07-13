@@ -76,14 +76,6 @@ def _expiry_dte(expiry_str: str, date: pd.Timestamp) -> int:
     return max((exp - date.date()).days, 0)
 
 
-def _mark(q: OptionQuote) -> float:
-    if q.mark_price is not None:
-        return float(q.mark_price)
-    if q.mid_price is not None:
-        return float(q.mid_price)
-    return 0.0
-
-
 def _quote_from_snap(snap, symbol: str) -> OptionQuote | None:
     for q in snap.quotes:
         if q.raw_symbol == symbol:
@@ -119,7 +111,7 @@ def _refresh_option_quote(
 def _tail_value_btc(tail: OptionQuote, snap, spot: float, date: pd.Timestamp, contracts: float) -> float:
     cur = _quote_from_snap(snap, tail.raw_symbol)
     if cur:
-        return _mark(cur) * contracts
+        return cur.mark * contracts
     if is_after_expiry(tail.expiry_str, date):
         return 0.0
     if _expiry_dte(tail.expiry_str, date) == 0:
@@ -133,7 +125,7 @@ def _symbol_price_btc(symbol: str, snap, spot: float, date: pd.Timestamp) -> flo
         return 0.0
     cur = _quote_from_snap(snap, symbol)
     if cur:
-        return _mark(cur)
+        return cur.mark
     return theoretical_mark_btc(symbol, spot, date, 0.50)
 
 

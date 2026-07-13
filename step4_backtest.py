@@ -15,14 +15,6 @@ from step1_data import load_cache
 from step3_substrat import run_step3
 
 
-def _mark(q) -> float:
-    if q.mark_price is not None:
-        return float(q.mark_price)
-    if q.mid_price is not None:
-        return float(q.mid_price)
-    return 0.0
-
-
 def _snapshot_spot(snap) -> float | None:
     for q in snap.quotes:
         if q.index_price is not None and q.index_price > 0:
@@ -64,7 +56,7 @@ def build_mark_matrix(
     for snap in snapshots:
         date = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
         dates.append(date)
-        price_map = {q.raw_symbol: _mark(q) for q in snap.quotes}
+        price_map = {q.raw_symbol: q.mark for q in snap.quotes}
         snap_spot = (
             float(spot.loc[date])
             if spot is not None and date in spot.index and pd.notna(spot.loc[date])

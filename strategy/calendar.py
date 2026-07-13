@@ -6,7 +6,7 @@ from models.symbols import OptionQuote
 
 
 def _premium(q: OptionQuote) -> float:
-    return q.mark_price or q.mid_price or 0.0
+    return q.mark
 
 
 def _target_delta(option_type: str, target_delta: float) -> float:

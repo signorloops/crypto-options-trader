@@ -108,4 +108,4 @@ def should_buy_tail(
 
 def estimate_tail_cost(quote: OptionQuote) -> float:
     """用 mark 或 mid 估算买入成本（BTC）。"""
-    return quote.mark_price or quote.mid_price or 0.0
+    return quote.mark
