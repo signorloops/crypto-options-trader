@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import pandas as pd
+
+from common import load_config
+from execution.live_state import LiveExecutionState, positions_match
+from execution.lock import live_execution_lock
+from models.instruments import PERP_COL
+from models.perp import InversePerpSpec
+from run_trade import _execute_live_target, _persist_live_state, _prepare_live_context
+
+
+class LiveExecutionTest(unittest.TestCase):
+    def test_live_state_comparison_ignores_expired_options_only(self) -> None:
+        expired = "BTC-260101-90000-P"
+        matched, mismatches = positions_match(
+            {expired: -1.0},
+            {},
+            valuation_date="2026-01-02",
+        )
+        self.assertTrue(matched)
+        self.assertEqual(mismatches, [])
+
+        matched, mismatches = positions_match(
+            {"BTC-260201-90000-P": -1.0},
+            {},
+            valuation_date="2026-01-02",
+        )
+        self.assertFalse(matched)
+        self.assertEqual(len(mismatches), 1)
+
+    def test_live_context_injects_exchange_equity_and_contract_spec(self) -> None:
+        class FakeRebalancer:
+            def __init__(self, cfg):
+                self.rest = object()
+
+            def get_account_summary(self):
+                return {"equity": 0.25}
+
+            def get_positions(self):
+                return pd.Series(dtype=float)
+
+        class FakePerp:
+            def __init__(self, rest, symbol, cfg):
+                self.spec = InversePerpSpec(symbol, 9.0, "BTC")
+
+            def fetch_spec_from_api(self):
+                return InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
+
+            def get_position(self):
+                return 0.0
+
+        cfg = copy.deepcopy(load_config())
+        with (
+            patch("run_trade.OptionsRebalancer", FakeRebalancer),
+            patch("run_trade.PerpExecutor", FakePerp),
+        ):
+            _, perp, summary, actual = _prepare_live_context(cfg, execute=True)
+
+        self.assertEqual(summary["equity"], 0.25)
+        self.assertEqual(actual, {})
+        self.assertEqual(cfg["account"]["equity_btc"], 0.25)
+        self.assertEqual(cfg["perp"]["contract_size_usd"], 10.0)
+        self.assertEqual(perp.spec.contract_size_usd, 10.0)
+
+    def test_live_execution_opens_perp_before_option_when_exposure_increases(self) -> None:
+        calls: list[str] = []
+
+        class FakePerp:
+            def execute_plan(self, *args, **kwargs):
+                calls.append("perp")
+                return {"orders": [{"order_id": "perp-1"}]}
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                calls.append("options")
+                return type("Result", (), {"confirmed_order_ids": [], "executed": True})()
+
+        target = {PERP_COL: 100.0, "BTC-260731-100000-C": -1.0}
+        with (
+            patch("run_trade._actual_positions", return_value=target),
+            patch("run_trade._persist_live_state"),
+        ):
+            result = _execute_live_target(
+                {"execution": {"rebalance_threshold": 0.1}},
+                rebalancer=FakeRebalancer(),
+                perp=FakePerp(),
+                option_target={"BTC-260731-100000-C": -1.0},
+                perp_plan={"target_contracts": 100.0},
+                target=target,
+                actual={},
+                decision_date="2026-07-10",
+                phase="short_call",
+                regime="normal",
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(calls, ["perp", "options"])
+
+    def test_live_cashflow_remains_cumulative_when_fill_audit_is_truncated(self) -> None:
+        previous = LiveExecutionState(
+            gross_option_cashflow_btc=5.0,
+            fills=[{"order_id": f"old-{index}"} for index in range(1000)],
+        )
+        captured: list[LiveExecutionState] = []
+        new_fill = {
+            "instrument": "BTC-260731-90000-P",
+            "action": "sell",
+            "order_id": "new-1",
+            "filled_amount": 1.0,
+            "average_price": 0.2,
+        }
+        with (
+            patch.object(LiveExecutionState, "load", return_value=previous),
+            patch.object(LiveExecutionState, "save", lambda state: captured.append(state)),
+        ):
+            _persist_live_state(
+                decision_date="2026-07-10",
+                status="confirmed",
+                desired={},
+                actual={},
+                order_ids=["new-1"],
+                fills=[new_fill, new_fill],
+                phase="cash",
+                regime="normal",
+            )
+
+        self.assertEqual(len(captured[0].fills), 1000)
+        self.assertAlmostEqual(captured[0].gross_option_cashflow_btc, 5.2)
+
+    def test_live_execution_lock_rejects_a_concurrent_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "execution.lock"
+            with live_execution_lock(path):
+                with self.assertRaisesRegex(RuntimeError, "另一个实盘进程"):
+                    with live_execution_lock(path):
+                        self.fail("concurrent lock unexpectedly acquired")
+
+
+if __name__ == "__main__":
+    unittest.main()

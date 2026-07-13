@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import copy
+import unittest
+from datetime import datetime, timezone
+
+import pandas as pd
+
+from common import load_config
+from models.instruments import PERP_COL
+from models.margin import MarginConfig, size_short_leg
+from models.symbols import OptionChainSnapshot, OptionQuote
+from step3_substrat import simulate_wheel_with_tail
+from strategy.actions import StrategyActionType
+from strategy.calendar import pick_sell_leg
+from strategy.wheel import (
+    ShortLeg,
+    WheelConfig,
+    WheelPhase,
+    WheelState,
+    _sell_candidates,
+    portfolio_margin_btc,
+    run_wheel_day,
+)
+
+
+class WheelStrategyTest(unittest.TestCase):
+    def test_wheel_put_takeover_happens_only_at_expiry(self) -> None:
+        quote = OptionQuote(
+            "BTC-260102-100000-P",
+            "BTC",
+            "20260102",
+            100_000,
+            "P",
+            mark_price=0.12,
+            delta=-0.8,
+            index_price=90_000,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+        state = WheelState(
+            phase=WheelPhase.SHORT_PUT,
+            shorts=[ShortLeg(quote, 0.12, "weekly", "P", 1.0)],
+        )
+        cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig())
+
+        snap1 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 1, tzinfo=timezone.utc), [quote])
+        state, positions, _ = run_wheel_day(state, pd.Timestamp("2026-01-01"), snap1, 90_000, 0.0, cfg)
+        self.assertEqual(state.perp_contracts, 0.0)
+        self.assertEqual(positions[quote.raw_symbol], -1.0)
+
+        snap2 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 2, tzinfo=timezone.utc), [])
+        state, positions, logs, actions = run_wheel_day(
+            state, pd.Timestamp("2026-01-02"), snap2, 90_000, 0.0, cfg,
+            return_actions=True,
+        )
+        self.assertGreater(state.perp_contracts, 0.0)
+        self.assertIn(PERP_COL, positions)
+        self.assertIn("到期 ITM", logs[0])
+        action_types = [action.action_type for action in actions]
+        self.assertIn(StrategyActionType.OPTION_SETTLEMENT, action_types)
+        self.assertIn(StrategyActionType.PERP_REBALANCE, action_types)
+
+    def test_max_sell_delta_is_a_hard_limit(self) -> None:
+        quote = OptionQuote(
+            "BTC-260717-100000-P",
+            "BTC",
+            "20260717",
+            100_000,
+            "P",
+            mark_price=0.02,
+            delta=-0.80,
+            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+        )
+
+        selected = pick_sell_leg(
+            [quote],
+            "P",
+            mode="premium",
+            min_premium_btc=0.01,
+            max_delta=0.35,
+        )
+
+        self.assertIsNone(selected)
+
+    def test_margin_refreshes_open_leg_with_current_quote(self) -> None:
+        entry = OptionQuote(
+            "BTC-260717-100000-P",
+            "BTC",
+            "20260717",
+            100_000,
+            "P",
+            mark_price=0.01,
+            delta=-0.25,
+            timestamp=datetime(2026, 7, 1, tzinfo=timezone.utc),
+        )
+        current = OptionQuote(
+            entry.raw_symbol,
+            "BTC",
+            "20260717",
+            100_000,
+            "P",
+            mark_price=0.10,
+            delta=-0.80,
+            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+        )
+        state = WheelState(shorts=[ShortLeg(entry, 0.01, "weekly", "P", 1.0)])
+        cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig(max_mm_pct_calm=1.0))
+        before = portfolio_margin_btc(state, 100_000, cfg=cfg)[0]
+
+        run_wheel_day(
+            state,
+            pd.Timestamp("2026-07-10"),
+            OptionChainSnapshot("test", "BTC", current.timestamp, [current]),
+            100_000,
+            0.0,
+            cfg,
+        )
+        after = portfolio_margin_btc(state, 100_000, cfg=cfg)[0]
+
+        self.assertEqual(state.shorts[0].quote.mark_price, 0.10)
+        self.assertGreater(after, before)
+
+    def test_trend_filter_avoids_adverse_short_option_side(self) -> None:
+        self.assertEqual(
+            _sell_candidates(WheelPhase.CASH, "volatile", "up"),
+            [("P", "weekly"), ("P", "daily")],
+        )
+        self.assertEqual(
+            _sell_candidates(WheelPhase.CASH, "volatile", "down"),
+            [("C", "weekly"), ("C", "daily")],
+        )
+
+    def test_iv_sizing_allows_fractional_contract_target(self) -> None:
+        quote = OptionQuote(
+            "BTC-260717-90000-P",
+            "BTC",
+            "20260717",
+            90_000,
+            "P",
+            mark_price=0.01,
+            delta=-0.25,
+            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+        )
+        size = size_short_leg(
+            quote,
+            100_000,
+            [],
+            mc=MarginConfig(max_mm_pct_calm=1.0),
+            iv_multiplier=0.5,
+        )
+        self.assertAlmostEqual(size, 0.5)
+
+    def test_nan_first_iv_rank_does_not_open_a_short(self) -> None:
+        cfg = copy.deepcopy(load_config())
+        cfg["tail"]["enabled"] = False
+        cfg["margin"]["max_mm_pct_calm"] = 1.0
+        cfg["margin"]["min_contracts"] = 0.1
+        date = pd.Timestamp("2026-07-10")
+        quote = OptionQuote(
+            "BTC-260717-90000-P",
+            "BTC",
+            "20260717",
+            90_000,
+            "P",
+            mark_price=0.02,
+            mark_iv=0.50,
+            delta=-0.25,
+            index_price=100_000,
+            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+        )
+        snapshot = OptionChainSnapshot("test", "BTC", quote.timestamp, [quote])
+        close = pd.DataFrame({"BTC": [100_000.0]}, index=[date])
+
+        positions, journal = simulate_wheel_with_tail(
+            [snapshot],
+            close,
+            pd.Series([float("nan")], index=[date]),
+            pd.Series([0.50], index=[date]),
+            pd.Series(["normal"], index=[date]),
+            cfg,
+        )
+
+        self.assertTrue(positions.empty)
+        self.assertEqual(journal[0]["phase"], "cash")
+
+
+if __name__ == "__main__":
+    unittest.main()
