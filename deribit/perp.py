@@ -7,7 +7,6 @@ import math
 
 from deribit.inverse_perp import (
     InversePerpSpec,
-    contracts_for_btc_exposure,
     get_perp_spec,
 )
 from deribit.rest import DeribitRest
@@ -43,22 +42,6 @@ class PerpExecutor:
             if allow_fallback:
                 return 0.0
             raise
-
-    def plan_btc_exposure(
-        self,
-        spot: float,
-        target_btc: float,
-        current_contracts: float | None = None,
-        *,
-        allow_fallback: bool = False,
-    ) -> dict | None:
-        target = contracts_for_btc_exposure(spot, target_btc, self.spec)
-        return self.plan_contracts(
-            spot,
-            target,
-            current_contracts=current_contracts,
-            allow_fallback=allow_fallback,
-        )
 
     def plan_contracts(
         self,

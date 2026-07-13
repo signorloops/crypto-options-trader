@@ -151,24 +151,3 @@ def pick_sell_leg(
         if hit:
             return hit
     return None
-
-
-def pick_near_leg(
-    quotes: list[OptionQuote],
-    option_type: str,
-    near_dte: int,
-    target_delta: float,
-    min_premium_btc: float = 0.0,
-    mode: str = "delta",
-    max_delta: float = 0.35,
-    tenor: str = "weekly",
-) -> OptionQuote | None:
-    return pick_sell_leg(
-        quotes, option_type,
-        tenor=tenor,
-        weekly_dte=near_dte,
-        mode=mode,
-        target_delta=target_delta,
-        min_premium_btc=min_premium_btc,
-        max_delta=max_delta,
-    )

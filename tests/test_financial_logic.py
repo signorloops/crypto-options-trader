@@ -471,11 +471,10 @@ class FinancialLogicTest(unittest.TestCase):
         positions = {PERP_COL: 1_000.0, "BTC-260731-90000-P": -1.0}
 
         converted = positions_to_deribit(positions, spec=spec)
-        mm = simulate_portfolio_mm(rest, "BTC", positions, spec=spec, add_positions=False)
+        mm = simulate_portfolio_mm(rest, "BTC", positions, spec=spec)
 
         self.assertEqual(converted["BTC-PERPETUAL"], 10_000.0)
         self.assertEqual(mm, 0.12)
-        self.assertIs(rest.params["add_positions"], False)
         self.assertEqual(rest.params["simulated_positions"], converted)
 
     def test_options_rebalancer_does_not_treat_open_order_as_filled(self) -> None:

@@ -22,10 +22,6 @@ _RAW_RE = re.compile(
     r"^(?P<underlying>.+)-(?P<expiry>[0-9]{6}|[0-9]{8}|[0-9]{1,2}[A-Z]{3}[0-9]{2})-"
     r"(?P<strike>[0-9]+(?:\.[0-9]+)?)-(?P<option_type>[CP])$"
 )
-_INTERNAL_RE = re.compile(
-    r"^(?P<underlying>.+)\.OPT:(?P<expiry>[0-9]{8}):"
-    r"(?P<strike>[0-9]+(?:\.[0-9]+)?):(?P<option_type>[CP]):.+$"
-)
 
 
 def normalize_expiry(expiry: str) -> str:
@@ -39,7 +35,7 @@ def normalize_expiry(expiry: str) -> str:
 
 
 def parse_option_symbol(symbol: str) -> ParsedOptionSymbol | None:
-    match = _INTERNAL_RE.match(symbol) or _RAW_RE.match(symbol)
+    match = _RAW_RE.match(symbol)
     if not match:
         return None
     return ParsedOptionSymbol(

@@ -38,9 +38,6 @@ class DeribitRest:
     def private_get(self, method: str, params: dict | None = None) -> Any:
         return self._call(method, params or {}, auth=True)
 
-    def private_post(self, method: str, params: dict | None = None) -> Any:
-        return self._call(method, params or {}, auth=True, http_method="POST")
-
     @staticmethod
     def _normalize_params(params: dict) -> dict:
         """Normalize values for a deterministic GET query string."""

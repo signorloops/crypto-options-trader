@@ -224,8 +224,3 @@ def ensure_output_dirs() -> None:
         LEDGER_PATH,
     ]:
         path.parent.mkdir(parents=True, exist_ok=True)
-
-
-def get_universe(cfg: dict | None = None) -> list[str]:
-    cfg = cfg or load_config()
-    return list(cfg["universe"])

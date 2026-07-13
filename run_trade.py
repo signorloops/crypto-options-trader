@@ -104,7 +104,6 @@ def show_account(cfg: dict) -> None:
             rebalancer.currency,
             last_pos,
             spec=perp.spec,
-            add_positions=False,
         )
         if sim_mm is not None:
             print(f"  simulate_portfolio MM: {sim_mm:.6f} BTC (Deribit API)")
@@ -320,7 +319,6 @@ def _projected_margin_allowed(
         rebalancer.currency,
         target,
         spec=perp.spec,
-        add_positions=False,
     )
     if projected_mm is None:
         message = "无法取得 Deribit 目标组合 projected maintenance margin"

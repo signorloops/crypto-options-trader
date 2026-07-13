@@ -128,11 +128,6 @@ def fetch_deribit_option_chain(
     )
 
 
-def fetch_index_price(rest: DeribitRest, index_name: str = "btc_usd") -> float:
-    result = rest.public_get("public/get_index_price", {"index_name": index_name})
-    return float(result["index_price"])
-
-
 def _normalize_iv(v: float | None) -> float | None:
     """Deribit 返回百分数 (50.0)，统一为小数 (0.50)。"""
     if v is None:

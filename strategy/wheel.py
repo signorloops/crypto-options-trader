@@ -68,10 +68,8 @@ class WheelState:
 class WheelConfig:
     put_delta: float = 0.25
     call_delta: float = 0.25
-    near_dte: int = 7
     perp_size_btc: float = 1.0
     iv_rank_min: float = 0.30
-    assignment_buffer: float = 0.02
     perp_spec: InversePerpSpec | None = None
     sell_mode: str = "premium"
     min_sell_premium_btc: float = 0.01
@@ -677,10 +675,8 @@ def wheel_config_from_dict(cfg: dict) -> WheelConfig:
     return WheelConfig(
         put_delta=w.get("put_delta", 0.25),
         call_delta=w.get("call_delta", 0.25),
-        near_dte=w.get("weekly_dte", w.get("near_dte", 7)),
         perp_size_btc=w.get("perp_size_btc", 1.0),
         iv_rank_min=fac.get("iv_rank_min", 0.30),
-        assignment_buffer=w.get("assignment_buffer", 0.02),
         perp_spec=get_perp_spec(perp_sym, cfg),
         sell_mode=w.get("sell_mode", "premium"),
         min_sell_premium_btc=w.get("min_sell_premium_btc", 0.01),

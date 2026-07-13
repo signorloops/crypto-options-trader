@@ -1,4 +1,4 @@
-"""统一合约与期权链数据模型（参考王的机器：内部 symbol 归一）。"""
+"""统一合约与期权链数据模型。"""
 
 from __future__ import annotations
 
@@ -20,13 +20,6 @@ class SymbolMeta:
     tick_size: float = 0.0005
     contract_size: float = 1.0
     is_active: bool = True
-
-    @property
-    def internal_symbol(self) -> str:
-        """{BASE}/{QUOTE}.OPT:{expiry}:{strike}:{cp}:{settle}"""
-        base = self.underlying.split("_")[0] if "_" in self.underlying else self.underlying
-        quote = self.settle_ccy if self.settle_ccy in ("USDC", "USDT") else self.settle_ccy
-        return f"{base}/{quote}.OPT:{self.expiry_str}:{int(self.strike)}:{self.option_type}:{self.settle_ccy}"
 
 
 @dataclass
@@ -117,9 +110,3 @@ def _normalize_expiry(expiry: str) -> str:
         return dt.strftime("%Y%m%d")
     except ValueError:
         return expiry
-
-
-def price_decimals(tick: float) -> int:
-    """按 tick 自适应小数位（王的机器文章）。"""
-    s = f"{tick:.10f}".rstrip("0")
-    return len(s.split(".")[1]) if "." in s else 0

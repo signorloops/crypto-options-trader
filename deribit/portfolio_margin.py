@@ -39,9 +39,8 @@ def simulate_portfolio_mm(
     positions: dict[str, float],
     *,
     spec: InversePerpSpec | None = None,
-    add_positions: bool = False,
 ) -> float | None:
-    """Return projected maintenance margin for a target or additive portfolio."""
+    """Return projected maintenance margin for a target portfolio."""
     simulated_positions = positions_to_deribit(positions, spec=spec)
     if not simulated_positions:
         return 0.0
@@ -50,7 +49,6 @@ def simulate_portfolio_mm(
             "private/simulate_portfolio",
             {
                 "currency": currency,
-                "add_positions": add_positions,
                 "simulated_positions": simulated_positions,
             },
         )
@@ -87,7 +85,6 @@ def portfolio_mm_btc(
             currency,
             positions,
             spec=spec,
-            add_positions=False,
         )
         if api_mm is not None:
             return api_mm, "deribit_api"
