@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from deribit.rest import DeribitRest
+from deribit.rest import DeribitRest, TransientError
 from execution.live_state import positions_match
 from execution.orders import wait_for_order_fill
 
@@ -357,6 +357,12 @@ class OptionsRebalancer:
                     "reason": order.reason,
                 })
                 successes += 1
+            except TransientError as exc:
+                # 瞬时错误（5xx/超时/限流未恢复）：跳过当前腿继续后续调仓，
+                # 由成交后的 positions_match 终核兜底，而非一错即中止整轮。
+                plan.messages.append(f"瞬时错误，跳过 {order.instrument}: {exc}")
+                failures += 1
+                continue
             except RuntimeError as exc:
                 plan.messages.append(f"下单失败 {order.instrument}: {exc}")
                 failures += 1

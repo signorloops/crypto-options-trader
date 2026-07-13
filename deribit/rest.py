@@ -11,6 +11,43 @@ from typing import Any
 from urllib.parse import urlencode
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+# 429 = 被限流，请求未到达撮合引擎，对所有方法（含下单）重试都安全；
+# 5xx/超时具有歧义（订单可能已生效），不在此自动重试，交由调用方按 TransientError 处理。
+_RETRY = Retry(
+    total=3,
+    backoff_factor=0.3,
+    status_forcelist=[429],
+    allowed_methods=None,
+    respect_retry_after_header=True,
+)
+
+
+class DeribitError(RuntimeError):
+    """所有 Deribit 客户端错误的基类。
+
+    子类 RuntimeError，保持既有 ``except RuntimeError`` 调用方兼容。
+    """
+
+
+class TransientError(DeribitError):
+    """瞬时错误（5xx / 超时 / 网络 / 非 JSON 响应），重试或可成功。"""
+
+
+class ApiError(DeribitError):
+    """Deribit JSON-RPC 业务错误（HTTP 200 + error 对象）或意外的 4xx。"""
+
+
+class AuthError(ApiError):
+    """鉴权 / 权限错误（api_key / 签名 / 权限不足）。"""
+
+
+_AUTH_MARKERS = (
+    "auth", "signature", "credential", "api key", "login",
+    "permission", "authorized", "unauthorized",
+)
 
 
 class DeribitRest:
@@ -31,6 +68,9 @@ class DeribitRest:
         self.api_secret = api_secret
         self.timeout = timeout
         self._session = requests.Session()
+        adapter = HTTPAdapter(max_retries=_RETRY)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
 
     def public_get(self, method: str, params: dict | None = None) -> Any:
         return self._call(method, params or {}, auth=False)
@@ -75,7 +115,7 @@ class DeribitRest:
 
         if auth:
             if not self.api_key or not self.api_secret:
-                raise RuntimeError("Deribit 私有接口需要 api_key / api_secret")
+                raise AuthError("Deribit 私有接口需要 api_key / api_secret")
             headers.update(self._auth_headers(http_method, request_uri, body))
 
         try:
@@ -85,14 +125,31 @@ class DeribitRest:
                 resp = self._session.post(request_url, data=body, headers=headers, timeout=self.timeout)
             resp.raise_for_status()
             payload = resp.json()
+        except requests.exceptions.Timeout as exc:
+            raise TransientError(f"Deribit 请求超时: {exc}") from exc
+        except requests.exceptions.ConnectionError as exc:
+            raise TransientError(f"Deribit 连接错误: {exc}") from exc
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            # 5xx 视为瞬时（服务端/网关抖动）；429 已由 _RETRY 在传输层处理；
+            # 其余 4xx 是客户端请求错误，归为 ApiError（致命）。
+            if status is not None and 500 <= status < 600:
+                raise TransientError(f"Deribit HTTP {status}: {exc}") from exc
+            raise ApiError(f"Deribit HTTP {status}: {exc}") from exc
         except (requests.RequestException, ValueError) as exc:
-            raise RuntimeError(f"Deribit HTTP error: {exc}") from exc
+            raise TransientError(f"Deribit 传输错误: {exc}") from exc
+
         if not isinstance(payload, dict):
-            raise RuntimeError("Deribit HTTP error: 响应不是 JSON object")
+            raise TransientError("Deribit 响应不是 JSON object")
+
         if "error" in payload:
             err = payload["error"]
             message = err.get("message", err) if isinstance(err, dict) else err
-            raise RuntimeError(f"Deribit API error: {message}")
+            code = err.get("code") if isinstance(err, dict) else None
+            # Deribit 鉴权/权限错误以 HTTP 200 + JSON-RPC error 返回，需在此识别。
+            if any(marker in str(message).lower() for marker in _AUTH_MARKERS):
+                raise AuthError(f"Deribit 鉴权错误 (code={code}): {message}")
+            raise ApiError(f"Deribit API 错误 (code={code}): {message}")
         return payload.get("result")
 
     def _auth_headers(self, method: str, uri: str, body: str = "") -> dict[str, str]:
