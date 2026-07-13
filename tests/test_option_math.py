@@ -15,6 +15,7 @@ from models.option_math import (
     is_after_expiry,
     is_expiry_date,
     normalize_expiry,
+    normalize_expiry_or_none,
     option_payoff_btc,
     parse_option_symbol,
     theoretical_mark_btc,
@@ -51,6 +52,11 @@ class OptionMathTest(unittest.TestCase):
         self.assertEqual(normalize_expiry("20260101"), "20260101")
         self.assertEqual(normalize_expiry("260101"), "20260101")
         self.assertEqual(normalize_expiry("28JUN26"), "20260628")
+
+    def test_normalize_expiry_or_none(self) -> None:
+        self.assertEqual(normalize_expiry_or_none("260101"), "20260101")
+        self.assertEqual(normalize_expiry_or_none("28JUN26"), "20260628")
+        self.assertIsNone(normalize_expiry_or_none("not-a-date"))
 
     # --- payoff: ITM/OTM for both types, plus the spot<=0 guard ---
     def test_option_payoff_itm_otm_and_zero_spot_guard(self) -> None:

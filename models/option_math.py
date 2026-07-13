@@ -34,6 +34,14 @@ def normalize_expiry(expiry: str) -> str:
     return dt.strftime("%Y%m%d")
 
 
+def normalize_expiry_or_none(expiry: str) -> str | None:
+    """normalize_expiry 的容错版：畸形输入返回 None（供 filter 等优雅退化场景）。"""
+    try:
+        return normalize_expiry(expiry)
+    except ValueError:
+        return None
+
+
 def parse_option_symbol(symbol: str) -> ParsedOptionSymbol | None:
     match = _RAW_RE.match(symbol)
     if not match:

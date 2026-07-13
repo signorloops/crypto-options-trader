@@ -66,6 +66,12 @@ class SymbolsTest(unittest.TestCase):
         filtered = snap.filter(underlying="BTC", option_type="P")
         self.assertEqual([q.strike for q in filtered], [90_000, 100_000])
 
+    def test_option_chain_filter_malformed_expiry_matches_nothing(self) -> None:
+        # A bad expiry filter degrades gracefully to an empty result (no crash).
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        snap = OptionChainSnapshot("Synthetic", "BTC", ts, [_quote(timestamp=ts)])
+        self.assertEqual(snap.filter(expiry="not-a-date"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

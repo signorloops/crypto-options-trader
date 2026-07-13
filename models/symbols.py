@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from models.option_math import normalize_expiry_or_none
+
 
 @dataclass(frozen=True)
 class SymbolMeta:
@@ -88,7 +90,7 @@ class OptionChainSnapshot:
         if underlying:
             result = [q for q in result if _matches_underlying(q.underlying, underlying)]
         if expiry:
-            norm = _normalize_expiry(expiry)
+            norm = normalize_expiry_or_none(expiry)
             result = [q for q in result if q.expiry_str == norm]
         if option_type:
             result = [q for q in result if q.option_type.upper() == option_type.upper()]
@@ -101,17 +103,3 @@ def _compact(s: str) -> str:
 
 def _matches_underlying(a: str, b: str) -> bool:
     return _compact(a) == _compact(b) or _compact(a).startswith(_compact(b))
-
-
-def _normalize_expiry(expiry: str) -> str:
-    """支持 YYYYMMDD / YYMMDD / Deribit 风格 18JUN26。"""
-    expiry = expiry.strip().upper()
-    if len(expiry) == 8 and expiry.isdigit():
-        return expiry
-    if len(expiry) == 6 and expiry.isdigit():
-        return "20" + expiry
-    try:
-        dt = datetime.strptime(expiry, "%d%b%y")
-        return dt.strftime("%Y%m%d")
-    except ValueError:
-        return expiry
