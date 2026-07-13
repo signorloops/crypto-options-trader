@@ -11,8 +11,8 @@ from enum import Enum
 
 import pandas as pd
 
-from deribit.inverse_perp import InversePerpSpec, contracts_for_btc_exposure, get_perp_spec
-from deribit.margin import (
+from models.instruments import PERP_COL
+from models.margin import (
     MarginConfig,
     ShortLegRef,
     estimate_portfolio_mm,
@@ -20,7 +20,6 @@ from deribit.margin import (
     mm_utilization,
     size_short_leg,
 )
-from models.instruments import PERP_COL
 from models.option_math import (
     black_scholes_delta,
     dte_at,
@@ -28,6 +27,7 @@ from models.option_math import (
     theoretical_mark_btc,
     years_to_expiry,
 )
+from models.perp import InversePerpSpec, contracts_for_btc_exposure, get_perp_spec
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.calendar import pick_sell_leg, pick_sell_leg_at_dte

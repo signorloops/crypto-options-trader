@@ -20,8 +20,6 @@ import pandas as pd
 
 from common import WHEEL_JOURNAL_PATH, load_config
 from deribit.executor import OptionsRebalancer
-from deribit.inverse_perp import btc_exposure_from_contracts, get_perp_spec
-from deribit.margin import margin_config_from_dict
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import simulate_portfolio_mm
@@ -29,6 +27,8 @@ from deribit.rest import DeribitRest
 from execution.live_state import LiveExecutionState, positions_match
 from execution.lock import live_execution_lock
 from models.instruments import PERP_COL
+from models.margin import margin_config_from_dict
+from models.perp import btc_exposure_from_contracts, get_perp_spec
 from step1_data import load_cache, run_step1
 from step2_factor import run_step2
 from step3_substrat import latest_target_positions, run_step3

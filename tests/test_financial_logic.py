@@ -18,8 +18,6 @@ from accounting.premium import PremiumSummary, premium_events_from_pool_entries
 from backtest.engine import BacktestEngine
 from common import load_config, validate_config
 from deribit.executor import OptionsRebalancer
-from deribit.inverse_perp import InversePerpSpec
-from deribit.margin import MarginConfig, size_short_leg
 from deribit.option_chain import _normalize_iv, parse_deribit_instrument
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import (
@@ -33,6 +31,8 @@ from execution.lock import live_execution_lock
 from execution.orders import wait_for_order_fill
 from execution.paper import PaperBroker
 from models.instruments import PERP_COL
+from models.margin import MarginConfig, size_short_leg
+from models.perp import InversePerpSpec
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
 from run_trade import _execute_live_target, _persist_live_state, _prepare_live_context

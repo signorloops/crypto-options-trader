@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import math
 
-from deribit.inverse_perp import (
+from deribit.rest import DeribitRest
+from execution.orders import wait_for_order_fill
+from models.perp import (
     InversePerpSpec,
     get_perp_spec,
 )
-from deribit.rest import DeribitRest
-from execution.orders import wait_for_order_fill
 
 
 class PerpExecutor:

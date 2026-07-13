@@ -22,7 +22,6 @@ from common import (
     ensure_output_dirs,
     load_config,
 )
-from deribit.inverse_perp import btc_exposure_from_contracts, get_perp_spec
 from execution.paper import PaperBroker
 from models.option_math import (
     black_scholes_delta,
@@ -31,6 +30,7 @@ from models.option_math import (
     theoretical_mark_btc,
     years_to_expiry,
 )
+from models.perp import btc_exposure_from_contracts, get_perp_spec
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
 from step1_data import load_cache

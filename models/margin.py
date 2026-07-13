@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from deribit.inverse_perp import InversePerpSpec
 from models.option_math import expiry_date
+from models.perp import InversePerpSpec
 from models.symbols import OptionQuote
 
 

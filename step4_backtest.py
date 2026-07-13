@@ -8,9 +8,9 @@ import pandas as pd
 
 from backtest.engine import BacktestEngine, BacktestResult
 from common import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs, load_config
-from deribit.inverse_perp import get_perp_spec
 from models.instruments import PERP_COL
 from models.option_math import dte_at, parse_option_symbol, theoretical_mark_btc
+from models.perp import get_perp_spec
 from step1_data import load_cache
 from step3_substrat import run_step3
 
