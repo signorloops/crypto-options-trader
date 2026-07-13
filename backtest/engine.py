@@ -10,7 +10,7 @@ import pandas as pd
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
 from models.instruments import PERP_COL
-from models.perp import InversePerpSpec, get_perp_spec
+from models.perp import InversePerpSpec, btc_exposure_from_contracts, get_perp_spec, perp_pnl_btc
 
 
 @dataclass
@@ -179,7 +179,7 @@ class BacktestEngine:
             or elapsed_days <= 0
         ):
             return 0.0
-        signed_notional_btc = contracts * self.spec.contract_size_usd / curr_spot
+        signed_notional_btc = btc_exposure_from_contracts(contracts, curr_spot, self.spec)
         funding = -signed_notional_btc * self.perp_funding_rate_daily * elapsed_days
         if abs(funding) < 1e-12:
             return 0.0
@@ -212,7 +212,7 @@ class BacktestEngine:
         if contracts == 0 or prev_spot is None or prev_spot <= 0 or curr_spot <= 0:
             return 0.0
 
-        pnl = contracts * self.spec.contract_size_usd * (1.0 / prev_spot - 1.0 / curr_spot)
+        pnl = perp_pnl_btc(contracts, prev_spot, curr_spot, self.spec)
         if abs(pnl) < 1e-12:
             return 0.0
         ledger.record(LedgerEvent(
@@ -300,5 +300,5 @@ class BacktestEngine:
             gross += book.gross_option_value_btc(prev_marks.to_dict(), exclude={self.perp_col})
         contracts = abs(book.get(self.perp_col))
         if contracts and prev_spot and prev_spot > 0:
-            gross += contracts * self.spec.contract_size_usd / prev_spot
+            gross += btc_exposure_from_contracts(contracts, prev_spot, self.spec)
         return gross

@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from models.option_math import expiry_date
-from models.perp import InversePerpSpec
+from models.perp import InversePerpSpec, btc_exposure_from_contracts
 from models.symbols import OptionQuote
 
 
@@ -165,7 +165,7 @@ def _tail_contracts_used(shorts: list["ShortLegRef"], tail: OptionQuote | None) 
 def _perp_mm(contracts: float, spot: float, spec: InversePerpSpec, mc: MarginConfig) -> float:
     if contracts == 0 or spot <= 0:
         return 0.0
-    notional_btc = abs(contracts) * spec.contract_size_usd / spot
+    notional_btc = abs(btc_exposure_from_contracts(contracts, spot, spec))
     return notional_btc * mc.perp_mm_rate
 
 

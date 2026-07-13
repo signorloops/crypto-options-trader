@@ -9,6 +9,8 @@ from deribit.rest import DeribitRest
 from execution.orders import wait_for_order_fill
 from models.perp import (
     InversePerpSpec,
+    btc_exposure_from_contracts,
+    contracts_from_usd_size,
     get_perp_spec,
 )
 
@@ -33,7 +35,7 @@ class PerpExecutor:
             if not isinstance(result, dict):
                 raise RuntimeError(f"{self.symbol} 仓位响应格式无效")
             size_usd = float(result.get("size", 0.0))
-            return size_usd / self.spec.contract_size_usd
+            return contracts_from_usd_size(size_usd, self.spec)
         except (TypeError, ValueError, ZeroDivisionError) as exc:
             if allow_fallback:
                 return 0.0
@@ -82,7 +84,7 @@ class PerpExecutor:
                 "reduce_only": abs(target_contracts) < abs(cur),
                 "reason": "减仓" if abs(target_contracts) < abs(cur) else "开仓/加仓",
             })
-        target_btc = target_contracts * self.spec.contract_size_usd / spot if spot > 0 else 0.0
+        target_btc = btc_exposure_from_contracts(target_contracts, spot, self.spec) if spot > 0 else 0.0
         return {
             "instrument": self.symbol,
             "action": steps[0]["action"] if len(steps) == 1 else "rebalance",

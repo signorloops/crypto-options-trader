@@ -51,6 +51,18 @@ def btc_exposure_from_contracts(contracts: float, spot: float, spec: InversePerp
     return contracts * spec.contract_size_usd / spot
 
 
+def usd_size_from_contracts(contracts: float, spec: InversePerpSpec) -> float:
+    """张数 → Deribit USD size（API 边界）。"""
+    return contracts * spec.contract_size_usd
+
+
+def contracts_from_usd_size(size_usd: float, spec: InversePerpSpec) -> float:
+    """Deribit USD size（API 边界）→ 张数。"""
+    if spec.contract_size_usd <= 0:
+        return 0.0
+    return size_usd / spec.contract_size_usd
+
+
 def perp_pnl_btc(
     contracts: float,
     price_prev: float,

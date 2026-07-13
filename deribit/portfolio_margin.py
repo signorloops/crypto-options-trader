@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from models.instruments import PERP_COL
 from models.margin import MarginConfig, ShortLegRef, estimate_portfolio_mm
-from models.perp import InversePerpSpec, get_perp_spec
+from models.perp import InversePerpSpec, get_perp_spec, usd_size_from_contracts
 from models.symbols import OptionQuote
 
 if TYPE_CHECKING:
@@ -27,7 +27,7 @@ def positions_to_deribit(
         if abs(qty) < 1e-9:
             continue
         if sym == PERP_COL:
-            out[spec.symbol] = qty * spec.contract_size_usd
+            out[spec.symbol] = usd_size_from_contracts(qty, spec)
         else:
             out[sym] = qty
     return out
