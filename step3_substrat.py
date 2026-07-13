@@ -770,7 +770,17 @@ def latest_target_positions(positions: pd.DataFrame) -> pd.Series:
     return positions.iloc[-1][positions.iloc[-1] != 0].sort_values()
 
 
-def run_step3(cfg: dict | None = None) -> pd.DataFrame:
+def run_step3(
+    cfg: dict | None = None,
+    *,
+    persist: bool = True,
+) -> tuple[pd.DataFrame, list[dict]]:
+    """运行 Wheel + 尾部套保模拟，返回 (positions, journal)。
+
+    persist=True（离线研究默认）落盘 positions/strategy_ledger/wheel_journal；
+    persist=False（实盘 run_trade）只计算目标，不覆盖研究产物。phase/regime 由
+    调用方从返回的 journal 内存读取，避免依赖被实盘路径跳过写入的 journal 文件。
+    """
     cfg = cfg or load_config()
     if not FACTOR_PATH.exists():
         run_step2(cfg)
@@ -789,15 +799,17 @@ def run_step3(cfg: dict | None = None) -> pd.DataFrame:
         return_ledger=True,
     )
 
-    ensure_output_dirs()
-    positions.to_csv(WEIGHTS_PATH)
-    strategy_ledger.to_frame().to_csv(STRATEGY_LEDGER_PATH, index=False)
-    with open(WHEEL_JOURNAL_PATH, "w", encoding="utf-8") as fh:
-        json.dump(journal, fh, indent=2, ensure_ascii=False)
+    if persist:
+        ensure_output_dirs()
+        positions.to_csv(WEIGHTS_PATH)
+        strategy_ledger.to_frame().to_csv(STRATEGY_LEDGER_PATH, index=False)
+        with open(WHEEL_JOURNAL_PATH, "w", encoding="utf-8") as fh:
+            json.dump(journal, fh, indent=2, ensure_ascii=False)
 
     logger.info("Wheel + 尾部套保 模拟完成")
     logger.info(f"持仓 shape={positions.shape}")
-    logger.info(f"策略事件账本: {STRATEGY_LEDGER_PATH}")
+    if persist:
+        logger.info(f"策略事件账本: {STRATEGY_LEDGER_PATH}")
     last = journal[-1]
     logger.info(f"阶段: {last['phase']}")
     logger.info(f"溢价池: {last['premium_pool']:.4f} BTC "
@@ -820,7 +832,7 @@ def run_step3(cfg: dict | None = None) -> pd.DataFrame:
                 logger.info(f"  多 Perp {qty:.0f} 张 (≈{eq:.4f} BTC)")
             else:
                 logger.info(f"  {'卖' if qty < 0 else '买'} {abs(qty):.1f} 张 {sym}")
-    return positions
+    return positions, journal
 
 
 if __name__ == "__main__":

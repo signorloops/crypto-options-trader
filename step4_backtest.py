@@ -107,7 +107,7 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     spec = get_perp_spec(get_perp_symbol(cfg), cfg)
 
     if positions is None:
-        positions = pd.read_csv(WEIGHTS_PATH, index_col=0, parse_dates=True) if WEIGHTS_PATH.exists() else run_step3(cfg)
+        positions = pd.read_csv(WEIGHTS_PATH, index_col=0, parse_dates=True) if WEIGHTS_PATH.exists() else run_step3(cfg)[0]
 
     opt_syms = [c for c in positions.columns if c != PERP_COL and positions[c].abs().sum() > 0]
     mark_prices = build_mark_matrix(snapshots, opt_syms, spot) if opt_syms else pd.DataFrame(index=positions.index)

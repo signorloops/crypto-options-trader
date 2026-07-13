@@ -137,15 +137,6 @@ def _actual_positions(rebalancer: OptionsRebalancer, perp: PerpExecutor) -> dict
     return positions
 
 
-def _last_journal_state() -> tuple[str, str]:
-    if not WHEEL_JOURNAL_PATH.exists():
-        return "", "normal"
-    journal = json.loads(WHEEL_JOURNAL_PATH.read_text(encoding="utf-8"))
-    if not journal:
-        return "", "normal"
-    return str(journal[-1].get("phase", "")), str(journal[-1].get("regime", "normal"))
-
-
 def _new_unique_fills(existing: list[dict], incoming: list[dict]) -> list[dict]:
     known_ids = {
         str(fill.get("order_id"))
@@ -299,8 +290,10 @@ def _resolve_strategy_target(
         )
 
     run_step2(cfg)
-    positions = run_step3(cfg)
-    phase, regime = _last_journal_state()
+    positions, journal = run_step3(cfg, persist=False)
+    last = journal[-1] if journal else {}
+    phase = str(last.get("phase", ""))
+    regime = str(last.get("regime", "normal"))
     return latest_target_positions(positions).to_dict(), phase, regime
 
 
