@@ -12,6 +12,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+# 默认永续合约标识；多币本位 perp 支持只需改 cfg["deribit"]["perp_symbol"]。
+PERP_INSTRUMENT = "BTC-PERPETUAL"
+
 
 @dataclass(frozen=True)
 class InversePerpSpec:
@@ -35,6 +38,11 @@ def get_perp_spec(symbol: str, cfg: dict | None = None) -> InversePerpSpec:
             settle_ccy=pcfg.get("settle_ccy", "BTC"),
         )
     return DEFAULT_SPECS.get(symbol, InversePerpSpec(symbol, 10.0, "BTC"))
+
+
+def get_perp_symbol(cfg: dict) -> str:
+    """从配置读取永续合约标识，缺省回退到 PERP_INSTRUMENT。"""
+    return cfg.get("deribit", {}).get("perp_symbol", PERP_INSTRUMENT)
 
 
 def contracts_for_btc_exposure(spot: float, btc_amount: float, spec: InversePerpSpec) -> float:

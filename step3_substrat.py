@@ -30,7 +30,7 @@ from models.option_math import (
     theoretical_mark_btc,
     years_to_expiry,
 )
-from models.perp import btc_exposure_from_contracts, get_perp_spec
+from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
 from step1_data import load_cache
@@ -808,7 +808,7 @@ def run_step3(cfg: dict | None = None) -> pd.DataFrame:
 
     latest = latest_target_positions(positions)
     if not latest.empty:
-        spec = get_perp_spec(cfg["deribit"].get("perp_symbol", "BTC-PERPETUAL"), cfg)
+        spec = get_perp_spec(get_perp_symbol(cfg), cfg)
         print("[Step3] 当前持仓:")
         for sym, qty in latest.items():
             if sym == PERP_COL:

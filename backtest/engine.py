@@ -10,7 +10,7 @@ import pandas as pd
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
 from models.instruments import PERP_COL
-from models.perp import InversePerpSpec, btc_exposure_from_contracts, get_perp_spec, perp_pnl_btc
+from models.perp import InversePerpSpec, btc_exposure_from_contracts, get_perp_spec, get_perp_symbol, perp_pnl_btc
 
 
 @dataclass
@@ -34,7 +34,7 @@ class BacktestEngine:
     ) -> None:
         self.cfg = cfg or {}
         self.perp_col = perp_col
-        perp_symbol = self.cfg.get("deribit", {}).get("perp_symbol", "BTC-PERPETUAL")
+        perp_symbol = get_perp_symbol(self.cfg)
         self.spec = spec or get_perp_spec(perp_symbol, self.cfg)
         self.initial_equity_btc = float(self.cfg.get("account", {}).get("equity_btc", 1.0))
         backtest_cfg = self.cfg.get("backtest", {})

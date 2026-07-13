@@ -27,7 +27,7 @@ from models.option_math import (
     theoretical_mark_btc,
     years_to_expiry,
 )
-from models.perp import InversePerpSpec, contracts_for_btc_exposure, get_perp_spec
+from models.perp import PERP_INSTRUMENT, InversePerpSpec, contracts_for_btc_exposure, get_perp_spec, get_perp_symbol
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.calendar import pick_sell_leg, pick_sell_leg_at_dte
@@ -237,7 +237,7 @@ def portfolio_margin_btc(
 ) -> tuple[float, float, float]:
     cfg = cfg or WheelConfig()
     mc = cfg.margin or MarginConfig()
-    spec = cfg.perp_spec or get_perp_spec("BTC-PERPETUAL")
+    spec = cfg.perp_spec or get_perp_spec(PERP_INSTRUMENT)
     mm = estimate_portfolio_mm(
         _short_refs(st), spot=spot, perp_contracts=st.perp_contracts,
         tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
@@ -597,7 +597,7 @@ def run_wheel_day(
 ):
     logs: list[str] = []
     actions: list[StrategyAction] = []
-    spec = cfg.perp_spec or get_perp_spec("BTC-PERPETUAL")
+    spec = cfg.perp_spec or get_perp_spec(PERP_INSTRUMENT)
     mc = cfg.margin or MarginConfig()
     ds = str(date.date())
 
@@ -658,7 +658,7 @@ def run_wheel_day(
 def wheel_config_from_dict(cfg: dict) -> WheelConfig:
     w = cfg.get("wheel", {})
     fac = cfg.get("factor", {})
-    perp_sym = cfg.get("deribit", {}).get("perp_symbol", "BTC-PERPETUAL")
+    perp_sym = get_perp_symbol(cfg)
     return WheelConfig(
         put_delta=w.get("put_delta", 0.25),
         call_delta=w.get("call_delta", 0.25),

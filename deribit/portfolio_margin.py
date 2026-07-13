@@ -6,13 +6,11 @@ from typing import TYPE_CHECKING
 
 from models.instruments import PERP_COL
 from models.margin import MarginConfig, ShortLegRef, estimate_portfolio_mm
-from models.perp import InversePerpSpec, get_perp_spec, usd_size_from_contracts
+from models.perp import PERP_INSTRUMENT, InversePerpSpec, get_perp_spec, usd_size_from_contracts
 from models.symbols import OptionQuote
 
 if TYPE_CHECKING:
     from deribit.rest import DeribitRest
-
-PERP_INSTRUMENT = "BTC-PERPETUAL"
 
 
 def positions_to_deribit(
@@ -93,6 +91,6 @@ def portfolio_mm_btc(
     mm = estimate_portfolio_mm(
         shorts, spot=spot, perp_contracts=perp,
         tail=tail, tail_contracts=tail_contracts,
-        spec=spec or get_perp_spec("BTC-PERPETUAL"), mc=mc,
+        spec=spec or get_perp_spec(PERP_INSTRUMENT), mc=mc,
     )
     return mm, "span_lite"

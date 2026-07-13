@@ -10,7 +10,7 @@ from backtest.engine import BacktestEngine, BacktestResult
 from common import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs, load_config
 from models.instruments import PERP_COL
 from models.option_math import dte_at, parse_option_symbol, theoretical_mark_btc
-from models.perp import get_perp_spec
+from models.perp import get_perp_spec, get_perp_symbol
 from step1_data import load_cache
 from step3_substrat import run_step3
 
@@ -100,7 +100,7 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     cache = load_cache(CACHE_PATH)
     snapshots = cache["snapshots"]
     spot = cache["underlying_close"].iloc[:, 0]
-    spec = get_perp_spec(cfg["deribit"].get("perp_symbol", "BTC-PERPETUAL"), cfg)
+    spec = get_perp_spec(get_perp_symbol(cfg), cfg)
 
     if positions is None:
         positions = pd.read_csv(WEIGHTS_PATH, index_col=0, parse_dates=True) if WEIGHTS_PATH.exists() else run_step3(cfg)

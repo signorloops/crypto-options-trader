@@ -28,7 +28,7 @@ from execution.live_state import LiveExecutionState, positions_match
 from execution.lock import live_execution_lock
 from models.instruments import PERP_COL
 from models.margin import margin_config_from_dict
-from models.perp import btc_exposure_from_contracts, get_perp_spec
+from models.perp import PERP_INSTRUMENT, btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from step1_data import load_cache, run_step1
 from step2_factor import run_step2
 from step3_substrat import latest_target_positions, run_step3
@@ -36,7 +36,7 @@ from step3_substrat import latest_target_positions, run_step3
 
 def show_status(cfg: dict | None = None) -> None:
     cfg = cfg or load_config()
-    spec = get_perp_spec(cfg["deribit"].get("perp_symbol", "BTC-PERPETUAL"), cfg)
+    spec = get_perp_spec(get_perp_symbol(cfg), cfg)
     if not WHEEL_JOURNAL_PATH.exists():
         print("尚无 Wheel 日志，请先运行 run_all.py 或 run_trade.py --plan")
         return
@@ -77,7 +77,7 @@ def show_status(cfg: dict | None = None) -> None:
 def show_account(cfg: dict) -> None:
     rebalancer = OptionsRebalancer(cfg)
     rest = rebalancer.rest
-    perp = PerpExecutor(rest, cfg["deribit"].get("perp_symbol", "BTC-PERPETUAL"), cfg)
+    perp = PerpExecutor(rest, get_perp_symbol(cfg), cfg)
     perp.spec = perp.fetch_spec_from_api()
     summary = rebalancer.get_account_summary()
     positions = rebalancer.get_positions()
@@ -234,7 +234,7 @@ def _prepare_live_context(
     execute: bool,
 ) -> tuple[OptionsRebalancer, PerpExecutor, dict | None, dict[str, float] | None]:
     rebalancer = OptionsRebalancer(cfg)
-    perp_sym = cfg["deribit"].get("perp_symbol", "BTC-PERPETUAL")
+    perp_sym = get_perp_symbol(cfg)
     perp = PerpExecutor(rebalancer.rest, perp_sym, cfg)
     try:
         api_spec = perp.fetch_spec_from_api()
@@ -386,7 +386,7 @@ def _execute_live_target(
                 str(order.get("order_id", ""))
                 for order in (perp_result or {}).get("orders", [])
             )
-            fills.extend(_perp_fill_records(perp_result, getattr(perp, "symbol", "BTC-PERPETUAL")))
+            fills.extend(_perp_fill_records(perp_result, getattr(perp, "symbol", PERP_INSTRUMENT)))
 
         option_result = rebalancer.execute_rebalance(option_target, valuation_date=decision_date)
         order_ids.extend(option_result.confirmed_order_ids)
@@ -405,7 +405,7 @@ def _execute_live_target(
                 str(order.get("order_id", ""))
                 for order in (perp_result or {}).get("orders", [])
             )
-            fills.extend(_perp_fill_records(perp_result, getattr(perp, "symbol", "BTC-PERPETUAL")))
+            fills.extend(_perp_fill_records(perp_result, getattr(perp, "symbol", PERP_INSTRUMENT)))
 
         confirmed = _actual_positions(rebalancer, perp)
         matched, mismatches = positions_match(

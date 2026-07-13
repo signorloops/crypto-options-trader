@@ -8,6 +8,7 @@ import math
 from deribit.rest import DeribitRest
 from execution.orders import wait_for_order_fill
 from models.perp import (
+    PERP_INSTRUMENT,
     InversePerpSpec,
     btc_exposure_from_contracts,
     contracts_from_usd_size,
@@ -16,7 +17,7 @@ from models.perp import (
 
 
 class PerpExecutor:
-    def __init__(self, rest: DeribitRest, symbol: str = "BTC-PERPETUAL", cfg: dict | None = None):
+    def __init__(self, rest: DeribitRest, symbol: str = PERP_INSTRUMENT, cfg: dict | None = None):
         self.rest = rest
         self.symbol = symbol
         self.spec: InversePerpSpec = get_perp_spec(symbol, cfg)
