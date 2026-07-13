@@ -9,10 +9,12 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 import pandas as pd
 
 from deribit.rest import DeribitRest
+from execution.live_state import positions_match
 from execution.orders import wait_for_order_fill
 
 
@@ -283,14 +285,13 @@ class OptionsRebalancer:
             messages=messages,
         )
 
-    def _positions_match(self, actual: dict[str, float], target: dict[str, float]) -> bool:
-        tolerance = max(float(getattr(self, "rebalance_threshold", 0.1)), 1e-9)
-        for symbol in set(actual) | set(target):
-            if abs(float(actual.get(symbol, 0.0)) - float(target.get(symbol, 0.0))) >= tolerance:
-                return False
-        return True
-
-    def execute_rebalance(self, target_positions: dict[str, float]) -> RebalanceResult:
+    def execute_rebalance(
+        self,
+        target_positions: dict[str, float],
+        *,
+        valuation_date: str = "",
+    ) -> RebalanceResult:
+        vd = valuation_date or datetime.now(timezone.utc).date().isoformat()
         plan = self.plan_rebalance(target_positions)
         if self.dry_run:
             plan.messages.append("dry_run=true，未实际下单")
@@ -308,7 +309,12 @@ class OptionsRebalancer:
 
         if not plan.orders:
             plan.confirmed_positions = self.get_positions().to_dict()
-            plan.executed = self._positions_match(plan.confirmed_positions, plan.target_positions)
+            plan.executed, _ = positions_match(
+                plan.confirmed_positions,
+                plan.target_positions,
+                valuation_date=vd,
+                option_tolerance=float(getattr(self, "rebalance_threshold", 0.1)),
+            )
             plan.messages.append("无需调仓" if plan.executed else "无可执行订单，但实际仓位未达到目标")
             return plan
 
@@ -361,9 +367,14 @@ class OptionsRebalancer:
         except RuntimeError as exc:
             plan.messages.append(f"调仓后仓位核对失败: {exc}")
             failures += 1
-        positions_match = self._positions_match(plan.confirmed_positions, plan.target_positions)
-        plan.executed = failures == 0 and successes == len(plan.orders) and positions_match
-        if not positions_match:
+        matched, _ = positions_match(
+            plan.confirmed_positions,
+            plan.target_positions,
+            valuation_date=vd,
+            option_tolerance=float(getattr(self, "rebalance_threshold", 0.1)),
+        )
+        plan.executed = failures == 0 and successes == len(plan.orders) and matched
+        if not matched:
             plan.messages.append("调仓未完成：成交后实际仓位与目标不一致")
         if failures:
             plan.messages.append(f"调仓未完成：成功 {successes}，失败 {failures}")

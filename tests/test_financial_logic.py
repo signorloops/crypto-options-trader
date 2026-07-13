@@ -852,7 +852,7 @@ class FinancialLogicTest(unittest.TestCase):
                 return {"orders": [{"order_id": "perp-1"}]}
 
         class FakeRebalancer:
-            def execute_rebalance(self, target):
+            def execute_rebalance(self, target, **kwargs):
                 calls.append("options")
                 return type("Result", (), {"confirmed_order_ids": [], "executed": True})()
 

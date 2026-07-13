@@ -388,7 +388,7 @@ def _execute_live_target(
             )
             fills.extend(_perp_fill_records(perp_result, getattr(perp, "symbol", "BTC-PERPETUAL")))
 
-        option_result = rebalancer.execute_rebalance(option_target)
+        option_result = rebalancer.execute_rebalance(option_target, valuation_date=decision_date)
         order_ids.extend(option_result.confirmed_order_ids)
         fills.extend(getattr(option_result, "confirmed_orders", []))
         if not option_result.executed:
