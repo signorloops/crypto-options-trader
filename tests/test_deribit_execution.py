@@ -326,6 +326,16 @@ class DeribitExecutionTest(unittest.TestCase):
             [("buy", 5.0, True), ("buy", 5.0, False)],
         )
 
+    def test_perp_round_price_to_tick_is_side_aware(self) -> None:
+        class FakeRest:
+            def public_get(self, method, params):
+                return {"tick_size": 0.5}
+
+        executor = PerpExecutor(FakeRest())
+        # 101101.3 sits between 0.5 ticks; buy must round UP (aggressive), sell DOWN.
+        self.assertEqual(executor._round_price_to_tick(101101.3, "buy"), 101101.5)
+        self.assertEqual(executor._round_price_to_tick(101101.3, "sell"), 101101.0)
+
     def test_perp_spec_query_rejects_missing_contract_size(self) -> None:
         class FakeRest:
             def public_get(self, method, params):

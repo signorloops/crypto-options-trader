@@ -181,7 +181,7 @@ class PerpExecutor:
             price = self._limit_price(step["action"], limit_offset_pct)
             if price is None:
                 raise RuntimeError(f"{self.symbol} 无有效报价，无法生成限价单")
-            params["price"] = self._round_price_to_tick(price)
+            params["price"] = self._round_price_to_tick(price, step["action"])
         return params
 
     def _order_label(self, step: dict, plan: dict, index: int) -> str:
@@ -192,7 +192,7 @@ class PerpExecutor:
         digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
         return f"{self.order_label_prefix}-{digest}"[:64]
 
-    def _round_price_to_tick(self, price: float) -> float:
+    def _round_price_to_tick(self, price: float, action: str) -> float:
         info = self.rest.public_get(
             "public/get_instrument",
             {"instrument_name": self.symbol},
@@ -200,7 +200,12 @@ class PerpExecutor:
         tick = float((info or {}).get("tick_size", 0.5))
         if tick <= 0:
             return round(price, 8)
-        return round(math.floor(price / tick + 0.5) * tick, 8)
+        units = price / tick
+        # 方向感知：买单向上取整（积极跨价确保成交），卖单向下取整，
+        # 与 OptionsRebalancer._round_price 一致，避免买单被向下取整后低于
+        # 预期偏移而被动挂单、超时不成交。
+        rounded = math.ceil(units - 1e-12) if action == "buy" else math.floor(units + 1e-12)
+        return round(max(rounded * tick, tick), 8)
 
     def _limit_price(self, action: str, offset: float) -> float | None:
         ticker = self.rest.public_get("public/ticker", {"instrument_name": self.symbol})
