@@ -32,6 +32,7 @@ from execution.live_state import LiveExecutionState, positions_match
 from execution.lock import live_execution_lock
 from execution.orders import wait_for_order_fill
 from execution.paper import PaperBroker
+from models.instruments import PERP_COL
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
 from run_trade import _execute_live_target, _persist_live_state, _prepare_live_context
@@ -42,7 +43,6 @@ from strategy.actions import StrategyAction, StrategyActionType
 from strategy.calendar import pick_sell_leg
 from strategy.intents import intents_from_target_positions
 from strategy.wheel import (
-    PERP_COL,
     ShortLeg,
     WheelConfig,
     WheelPhase,
@@ -408,7 +408,7 @@ class FinancialLogicTest(unittest.TestCase):
             return_actions=True,
         )
         self.assertGreater(state.perp_contracts, 0.0)
-        self.assertIn("__PERP_CONTRACTS__", positions)
+        self.assertIn(PERP_COL, positions)
         self.assertIn("到期 ITM", logs[0])
         action_types = [action.action_type for action in actions]
         self.assertIn(StrategyActionType.OPTION_SETTLEMENT, action_types)

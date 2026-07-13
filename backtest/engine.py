@@ -10,7 +10,7 @@ import pandas as pd
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
 from deribit.inverse_perp import InversePerpSpec, get_perp_spec
-from strategy.wheel import PERP_COL
+from models.instruments import PERP_COL
 
 
 @dataclass

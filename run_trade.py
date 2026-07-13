@@ -28,10 +28,10 @@ from deribit.portfolio_margin import simulate_portfolio_mm
 from deribit.rest import DeribitRest
 from execution.live_state import LiveExecutionState, positions_match
 from execution.lock import live_execution_lock
+from models.instruments import PERP_COL
 from step1_data import load_cache, run_step1
 from step2_factor import run_step2
 from step3_substrat import latest_target_positions, run_step3
-from strategy.wheel import PERP_COL
 
 
 def show_status(cfg: dict | None = None) -> None:
