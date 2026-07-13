@@ -80,6 +80,8 @@ class WheelConfig:
     carcass_iv_min_pct: float = 100.0
     carcass_spread_min_pct: float = 0.08
     carcass_max_iv_mult: float = 3.0
+    carcass_take_profit_floor_pct: float = 0.65
+    drawdown_size_multiplier: float = 0.8
     trend_lookback: int = 10
     margin: MarginConfig | None = None
 
@@ -312,7 +314,7 @@ def _check_daily_take_profit(
         return logs
     threshold = cfg.volatile_daily_take_profit_pct
     if carcass:
-        threshold = min(threshold, 0.65)
+        threshold = min(threshold, cfg.carcass_take_profit_floor_pct)
 
     for leg in list(st.shorts):
         if leg.tenor != "daily":
@@ -548,7 +550,7 @@ def _sell_drawdown_candidates(
         )
         if quote is None:
             continue
-        contracts = _candidate_size(context, quote, multiplier=0.8)
+        contracts = _candidate_size(context, quote, multiplier=cfg.drawdown_size_multiplier)
         if contracts <= 0:
             continue
         tenor = "daily" if target_dte <= cfg.daily_max_dte else "weekly"
@@ -674,6 +676,8 @@ def wheel_config_from_dict(cfg: dict) -> WheelConfig:
         carcass_iv_min_pct=w.get("carcass_iv_min_pct", 100.0),
         carcass_spread_min_pct=w.get("carcass_spread_min_pct", 0.08),
         carcass_max_iv_mult=w.get("carcass_max_iv_mult", 3.0),
+        carcass_take_profit_floor_pct=w.get("carcass_take_profit_floor_pct", 0.65),
+        drawdown_size_multiplier=w.get("drawdown_size_multiplier", 0.8),
         trend_lookback=w.get("trend_lookback", 10),
         margin=margin_config_from_dict(cfg),
     )

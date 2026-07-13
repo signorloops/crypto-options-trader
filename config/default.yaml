@@ -50,6 +50,8 @@ wheel:
   carcass_iv_min_pct: 100.0
   carcass_spread_min_pct: 0.08
   carcass_max_iv_mult: 3.0
+  carcass_take_profit_floor_pct: 0.65  # 捡尸体模式日权止盈上限（不低于此）
+  drawdown_size_multiplier: 0.8        # 下跌分批卖 Put 的张数折扣
   trend_lookback: 10
   perp_size_btc: 1.0
 
@@ -59,6 +61,7 @@ tail:
   far_dte: 60
   rollover_dte: 14
   roll_max_spread_pct: 0.12
+  rollover_expensive_mult: 2.5         # 候选腿 mark 超过旧腿此倍数则判过贵不滚
   min_premium_btc: 0.005        # 溢价池达到此值才买尾部
   premium_pct_to_tail: 0.50     # 每次拨款不超过溢价池的 50%
   force_hedge_on_short_put: true # 有卖 Put 时优先建套保（压保证金）

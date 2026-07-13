@@ -22,6 +22,7 @@ def should_roll_tail(
     *,
     max_spread_pct: float = 0.12,
     min_premium_buffer: float = 0.0,
+    expensive_mult: float = 2.5,
 ) -> tuple[bool, str]:
     """
     尾部 Put 滚动前检查（笔记：挪仓看盘口、期限结构、账本）。
@@ -31,6 +32,6 @@ def should_roll_tail(
     if roll_cost > premium_balance + min_premium_buffer:
         return False, "溢价池不够付滚动成本"
     if candidate.mark_price and current.mark_price:
-        if candidate.mark_price > current.mark_price * 2.5:
+        if candidate.mark_price > current.mark_price * expensive_mult:
             return False, "远期定价过贵"
     return True, "盘口/定价/资金 OK"

@@ -359,6 +359,7 @@ def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> N
         context.state.premium.balance_btc + old_value,
         roll_cost,
         max_spread_pct=context.raw_config.get("tail", {}).get("roll_max_spread_pct", 0.12),
+        expensive_mult=context.raw_config.get("tail", {}).get("rollover_expensive_mult", 2.5),
     )
     if not ok:
         transition.logs.append(f"尾部临近到期，暂不滚动：{reason}")
