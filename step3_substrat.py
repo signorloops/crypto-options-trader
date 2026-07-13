@@ -1,0 +1,851 @@
+"""
+Step 3 — Wheel 收租 + 溢价池 + 远期尾部套保
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+
+import pandas as pd
+
+from accounting.ledger import Ledger
+from accounting.portfolio import PositionBook
+from accounting.premium import PremiumSummary, premium_events_from_pool_entries, sync_pool_from_summary
+from common import (
+    CACHE_PATH,
+    FACTOR_PATH,
+    STRATEGY_LEDGER_PATH,
+    WEIGHTS_PATH,
+    WHEEL_JOURNAL_PATH,
+    ensure_output_dirs,
+    load_config,
+)
+from deribit.inverse_perp import btc_exposure_from_contracts, get_perp_spec
+from execution.paper import PaperBroker
+from models.option_math import (
+    black_scholes_delta,
+    is_after_expiry,
+    option_payoff_btc,
+    theoretical_mark_btc,
+    years_to_expiry,
+)
+from models.symbols import OptionChainSnapshot, OptionQuote
+from risk.limits import RiskManager
+from step1_data import load_cache
+from step2_factor import build_factor_frame, run_step2
+from strategy.actions import StrategyAction, StrategyActionType
+from strategy.intents import intents_from_target_positions
+from strategy.rollover import should_roll_tail
+from strategy.tail import (
+    PortfolioExposure,
+    TailConfig,
+    choose_tail_side,
+    estimate_tail_cost,
+    pick_tail_leg,
+    should_buy_tail,
+)
+from strategy.wheel import (
+    PERP_COL,
+    WheelPhase,
+    WheelState,
+    portfolio_margin_btc,
+    run_wheel_day,
+    wheel_config_from_dict,
+    wheel_positions,
+)
+
+
+def _tail_config(cfg: dict) -> TailConfig:
+    t = cfg.get("tail", {})
+    return TailConfig(
+        enabled=t.get("enabled", True),
+        put_delta=t.get("put_delta", 0.12),
+        call_delta=t.get("call_delta", 0.12),
+        far_dte=t.get("far_dte", 60),
+        rollover_dte=t.get("rollover_dte", 14),
+        min_premium_btc=t.get("min_premium_btc", 0.005),
+        premium_pct_to_tail=t.get("premium_pct_to_tail", 0.50),
+        force_hedge_on_short_put=t.get("force_hedge_on_short_put", True),
+    )
+
+
+def _expiry_dte(expiry_str: str, date: pd.Timestamp) -> int:
+    exp = datetime.strptime(expiry_str, "%Y%m%d").date()
+    return max((exp - date.date()).days, 0)
+
+
+def _mark(q: OptionQuote) -> float:
+    if q.mark_price is not None:
+        return float(q.mark_price)
+    if q.mid_price is not None:
+        return float(q.mid_price)
+    return 0.0
+
+
+def _quote_from_snap(snap, symbol: str) -> OptionQuote | None:
+    for q in snap.quotes:
+        if q.raw_symbol == symbol:
+            return q
+    return None
+
+
+def _refresh_option_quote(
+    quote: OptionQuote,
+    snap,
+    spot: float,
+    date: pd.Timestamp,
+) -> OptionQuote:
+    current = _quote_from_snap(snap, quote.raw_symbol)
+    if current is not None:
+        return current
+    iv = quote.mark_iv or 0.50
+    return replace(
+        quote,
+        mark_price=theoretical_mark_btc(quote.raw_symbol, spot, date, iv),
+        delta=black_scholes_delta(
+            spot,
+            quote.strike,
+            years_to_expiry(quote.expiry_str, date),
+            iv,
+            quote.option_type,
+        ),
+        index_price=spot,
+        timestamp=snap.timestamp,
+    )
+
+
+def _tail_value_btc(tail: OptionQuote, snap, spot: float, date: pd.Timestamp, contracts: float) -> float:
+    cur = _quote_from_snap(snap, tail.raw_symbol)
+    if cur:
+        return _mark(cur) * contracts
+    if is_after_expiry(tail.expiry_str, date):
+        return 0.0
+    if _expiry_dte(tail.expiry_str, date) == 0:
+        return option_payoff_btc(spot, tail.strike, tail.option_type) * contracts
+    iv = tail.mark_iv or 0.50
+    return theoretical_mark_btc(tail.raw_symbol, spot, date, iv) * contracts
+
+
+def _symbol_price_btc(symbol: str, snap, spot: float, date: pd.Timestamp) -> float:
+    if symbol == PERP_COL:
+        return 0.0
+    cur = _quote_from_snap(snap, symbol)
+    if cur:
+        return _mark(cur)
+    return theoretical_mark_btc(symbol, spot, date, 0.50)
+
+
+def _price_map_for_positions(pos: dict[str, float], snap, spot: float, date: pd.Timestamp) -> dict[str, float]:
+    return {sym: _symbol_price_btc(sym, snap, spot, date) for sym in pos}
+
+
+def _record_new_premium_events(ledger: Ledger, pool_entries: list[dict], start: int) -> int:
+    new_entries = pool_entries[start:]
+    for event in premium_events_from_pool_entries(new_entries):
+        ledger.record(event)
+    return len(pool_entries)
+
+
+def _debit_force(pool, amount: float, reason: str, date: str) -> None:
+    if amount <= 0:
+        return
+    if not pool.debit(amount, reason, date):
+        pool.balance_btc -= amount
+        pool.total_spent_btc += amount
+        pool.ledger.append({"date": date, "type": "debit", "amount": amount, "reason": reason})
+
+
+def _unit_price_btc(total_value_btc: float, contracts: float) -> float:
+    return abs(total_value_btc) / contracts if contracts > 0 else 0.0
+
+
+def _action_maps(actions: list[StrategyAction]) -> tuple[dict[str, str], dict[str, dict]]:
+    grouped: dict[str, list[StrategyAction]] = {}
+    for action in actions:
+        grouped.setdefault(action.symbol, []).append(action)
+
+    reason_by_symbol: dict[str, str] = {}
+    metadata_by_symbol: dict[str, dict] = {}
+    for symbol, symbol_actions in grouped.items():
+        last = symbol_actions[-1]
+        metadata = last.intent_metadata()
+        if len(symbol_actions) > 1:
+            metadata["strategy_action_count"] = len(symbol_actions)
+            metadata["strategy_action_types"] = [
+                action.action_type.value
+                if isinstance(action.action_type, StrategyActionType)
+                else str(action.action_type)
+                for action in symbol_actions
+            ]
+        reason_by_symbol[symbol] = last.intent_reason()
+        metadata_by_symbol[symbol] = metadata
+    return reason_by_symbol, metadata_by_symbol
+
+
+def _sync_step3_phase(st: WheelState) -> None:
+    has_weekly_put = any(s.tenor == "weekly" and s.option_type == "P" for s in st.shorts)
+    has_weekly_call = any(s.tenor == "weekly" and s.option_type == "C" for s in st.shorts)
+    if st.perp_contracts > 0:
+        st.phase = WheelPhase.SHORT_CALL if has_weekly_call else WheelPhase.LONG_PERP
+    elif has_weekly_put:
+        st.phase = WheelPhase.SHORT_PUT
+    else:
+        st.phase = WheelPhase.CASH
+
+
+def _force_reduce_margin(
+    st: WheelState,
+    snap,
+    spot: float,
+    date: pd.Timestamp,
+    ds: str,
+    tail: OptionQuote | None,
+    opt_size: float,
+    wcfg,
+    regime: str,
+) -> tuple[list[StrategyAction], list[str], float, float, float]:
+    actions: list[StrategyAction] = []
+    logs: list[str] = []
+    mm_btc, mm_pct, mm_limit = portfolio_margin_btc(
+        st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
+    )
+    while mm_pct > mm_limit and st.shorts:
+        leg = max(
+            st.shorts,
+            key=lambda s: (
+                1 if s.tenor == "daily" else 0,
+                _symbol_price_btc(s.quote.raw_symbol, snap, spot, date) * s.contracts,
+            ),
+        )
+        price = _symbol_price_btc(leg.quote.raw_symbol, snap, spot, date)
+        cost = price * leg.contracts
+        reason = f"MM 超限强制买回 {leg.quote.raw_symbol}"
+        _debit_force(st.premium, cost, reason, ds)
+        st.shorts = [s for s in st.shorts if s is not leg]
+        actions.append(StrategyAction(
+            date=ds,
+            action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
+            symbol=leg.quote.raw_symbol,
+            quantity_delta=leg.contracts,
+            target_quantity=0.0,
+            price_btc=price,
+            cashflow_btc=-cost,
+            reason=reason,
+            metadata={
+                "risk_control": "force_reduce_margin",
+                "mm_pct_before": mm_pct,
+                "mm_limit_pct": mm_limit,
+                "option_type": leg.option_type,
+                "tenor": leg.tenor,
+            },
+        ))
+        logs.append(f"{reason}，MM {mm_pct:.1%} > {mm_limit:.0%}")
+        _sync_step3_phase(st)
+        mm_btc, mm_pct, mm_limit = portfolio_margin_btc(
+            st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
+        )
+    return actions, logs, mm_btc, mm_pct, mm_limit
+
+
+def _exposure(st: WheelState) -> PortfolioExposure:
+    return PortfolioExposure(
+        has_short_put=any(s.option_type == "P" for s in st.shorts),
+        has_short_call=any(s.option_type == "C" for s in st.shorts),
+        has_long_perp=st.perp_contracts > 0,
+        perp_contracts=st.perp_contracts,
+    )
+
+
+def _merge_tail(pos: dict[str, float], tail: OptionQuote | None, size: float) -> None:
+    if tail:
+        pos[tail.raw_symbol] = pos.get(tail.raw_symbol, 0) + size
+
+
+@dataclass
+class TailDayResult:
+    tail: OptionQuote | None
+    side: str | None
+    actions: list[StrategyAction]
+    logs: list[str]
+
+
+@dataclass
+class TargetExecutionResult:
+    premium_cursor: int
+    premium_summary: PremiumSummary
+    intents: list
+    decisions: list
+    executed_positions: dict[str, float]
+
+
+def _sell_tail(
+    st: WheelState,
+    tail: OptionQuote,
+    snap,
+    spot: float,
+    date: pd.Timestamp,
+    ds: str,
+    opt_size: float,
+    reason: str,
+    metadata: dict,
+) -> StrategyAction:
+    old_value = _tail_value_btc(tail, snap, spot, date, opt_size)
+    if old_value > 0:
+        st.premium.credit(old_value, reason, ds)
+    return StrategyAction(
+        date=ds,
+        action_type=StrategyActionType.SELL_TAIL,
+        symbol=tail.raw_symbol,
+        quantity_delta=-opt_size,
+        target_quantity=0.0,
+        price_btc=_unit_price_btc(old_value, opt_size),
+        cashflow_btc=old_value,
+        reason=reason,
+        metadata=metadata,
+    )
+
+
+@dataclass
+class _TailContext:
+    state: WheelState
+    snapshot: OptionChainSnapshot
+    spot: float
+    date: pd.Timestamp
+    date_string: str
+    contracts: float
+    config: TailConfig
+    raw_config: dict
+
+
+@dataclass
+class _TailTransition:
+    tail: OptionQuote | None
+    dte: int | None
+    actions: list[StrategyAction] = field(default_factory=list)
+    logs: list[str] = field(default_factory=list)
+
+
+def _settle_expired_tail(context: _TailContext, transition: _TailTransition) -> None:
+    tail = transition.tail
+    if tail is None or transition.dte != 0:
+        return
+    settlement = option_payoff_btc(context.spot, tail.strike, tail.option_type) * context.contracts
+    reason = f"尾部到期结算 {tail.raw_symbol}"
+    if settlement > 0:
+        context.state.premium.credit(settlement, reason, context.date_string)
+    transition.actions.append(StrategyAction(
+        date=context.date_string,
+        action_type=StrategyActionType.TAIL_SETTLEMENT,
+        symbol=tail.raw_symbol,
+        quantity_delta=-context.contracts,
+        target_quantity=0.0,
+        price_btc=_unit_price_btc(settlement, context.contracts),
+        cashflow_btc=settlement,
+        reason=reason,
+        metadata={"option_type": tail.option_type, "strike": tail.strike, "spot": context.spot},
+    ))
+    transition.logs.append(f"尾部 {tail.raw_symbol} 到期现金结算 {settlement:.4f} BTC")
+    transition.tail = None
+    transition.dte = None
+
+
+def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> None:
+    tail = transition.tail
+    if tail is None or transition.dte is None or transition.dte >= context.config.rollover_dte:
+        return
+
+    target_delta = context.config.put_delta if tail.option_type == "P" else context.config.call_delta
+    candidate = pick_tail_leg(
+        context.snapshot.quotes,
+        tail.option_type,
+        context.config.far_dte,
+        target_delta,
+    )
+    if candidate is None:
+        transition.logs.append("尾部临近到期，暂不滚动：无候选腿")
+        return
+
+    roll_cost = estimate_tail_cost(candidate) * context.contracts
+    old_value = _tail_value_btc(
+        tail,
+        context.snapshot,
+        context.spot,
+        context.date,
+        context.contracts,
+    )
+    roll_current = replace(tail, mark_price=old_value / context.contracts) if context.contracts > 0 else tail
+    ok, reason = should_roll_tail(
+        roll_current,
+        candidate,
+        context.snapshot,
+        context.state.premium.balance_btc + old_value,
+        roll_cost,
+        max_spread_pct=context.raw_config.get("tail", {}).get("roll_max_spread_pct", 0.12),
+    )
+    if not ok:
+        transition.logs.append(f"尾部临近到期，暂不滚动：{reason}")
+        return
+
+    transition.logs.append(f"尾部滚动通过三判断：{reason}")
+    transition.actions.append(_sell_tail(
+        context.state,
+        tail,
+        context.snapshot,
+        context.spot,
+        context.date,
+        context.date_string,
+        context.contracts,
+        f"卖旧尾部 {tail.raw_symbol}",
+        {"roll_reason": reason, "candidate": candidate.raw_symbol},
+    ))
+    transition.tail = None
+    transition.dte = None
+
+
+def _switch_tail_direction(
+    context: _TailContext,
+    transition: _TailTransition,
+    side: str | None,
+) -> None:
+    tail = transition.tail
+    if tail is None or side is None or tail.option_type == side:
+        return
+    transition.actions.append(_sell_tail(
+        context.state,
+        tail,
+        context.snapshot,
+        context.spot,
+        context.date,
+        context.date_string,
+        context.contracts,
+        f"切换尾部卖旧腿 {tail.raw_symbol}",
+        {"new_side": side},
+    ))
+    transition.logs.append(f"尾部方向切换：卖旧 {tail.raw_symbol}，准备买 {side}")
+    transition.tail = None
+    transition.dte = None
+
+
+def _buy_required_tail(
+    context: _TailContext,
+    transition: _TailTransition,
+    side: str | None,
+    exposure: PortfolioExposure,
+) -> None:
+    buy, trigger = should_buy_tail(
+        exposure,
+        transition.tail,
+        context.state.premium.balance_btc,
+        context.config,
+        context.date_string,
+        current_tail_dte=transition.dte,
+    )
+    if not buy or side is None or transition.tail is not None:
+        return
+
+    target_delta = context.config.put_delta if side == "P" else context.config.call_delta
+    candidate = pick_tail_leg(
+        context.snapshot.quotes,
+        side,
+        context.config.far_dte,
+        target_delta,
+    )
+    if candidate is None:
+        transition.logs.append(f"需要 {side} 尾部套保，但当前链无有效候选腿")
+        return
+
+    cost = estimate_tail_cost(candidate) * context.contracts
+    forced = context.config.force_hedge_on_short_put and exposure.has_short_put
+    budget = context.state.premium.allocate(cost, context.config.premium_pct_to_tail)
+    can_afford = budget >= cost or context.state.premium.balance_btc >= cost
+    if not forced and not can_afford:
+        transition.logs.append(f"尾部预算不足：需要 {cost:.4f} BTC，可用 {budget:.4f} BTC")
+        return
+
+    reason = f"买尾部 {side} {candidate.raw_symbol}"
+    if context.state.premium.balance_btc >= cost:
+        context.state.premium.debit(cost, reason, context.date_string)
+    else:
+        _debit_force(context.state.premium, cost, reason, context.date_string)
+    transition.actions.append(StrategyAction(
+        date=context.date_string,
+        action_type=StrategyActionType.BUY_TAIL,
+        symbol=candidate.raw_symbol,
+        quantity_delta=context.contracts,
+        target_quantity=context.contracts,
+        price_btc=_unit_price_btc(cost, context.contracts),
+        cashflow_btc=-cost,
+        reason=reason,
+        metadata={
+            "side": side,
+            "forced": forced,
+            "budget_btc": budget,
+            "estimated_cost_btc": cost,
+            "trigger": trigger,
+        },
+    ))
+    forced_note = ", 强制套保" if forced else ""
+    transition.logs.append(
+        f"买远期 {side} 套保 {candidate.raw_symbol} "
+        f"({cost:.4f} BTC, ×{context.contracts:.2f}, {trigger}{forced_note})"
+    )
+    transition.tail = candidate
+    transition.dte = _expiry_dte(candidate.expiry_str, context.date)
+
+
+def _manage_tail(
+    st: WheelState,
+    tail: OptionQuote | None,
+    snap,
+    spot: float,
+    date: pd.Timestamp,
+    ds: str,
+    opt_size: float,
+    tcfg: TailConfig,
+    cfg: dict,
+) -> TailDayResult:
+    context = _TailContext(st, snap, spot, date, ds, opt_size, tcfg, cfg)
+    transition = _TailTransition(
+        tail=tail,
+        dte=_expiry_dte(tail.expiry_str, date) if tail else None,
+    )
+    _settle_expired_tail(context, transition)
+    _roll_expiring_tail(context, transition)
+    exposure = _exposure(st)
+    side = choose_tail_side(exposure)
+    _switch_tail_direction(context, transition, side)
+    _buy_required_tail(context, transition, side, exposure)
+    return TailDayResult(transition.tail, side, transition.actions, transition.logs)
+
+
+def _apply_margin_controls(
+    st: WheelState,
+    tail: OptionQuote | None,
+    snap,
+    spot: float,
+    date: pd.Timestamp,
+    ds: str,
+    opt_size: float,
+    wcfg,
+    regime: str,
+    strict: bool,
+) -> tuple[dict[str, float], list[StrategyAction], list[str], float, float, float]:
+    pos = wheel_positions(st)
+    _merge_tail(pos, tail, opt_size)
+    mm_btc, mm_pct, mm_limit = portfolio_margin_btc(
+        st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
+    )
+    actions: list[StrategyAction] = []
+    logs: list[str] = []
+    if strict and mm_pct > mm_limit:
+        actions, logs, mm_btc, mm_pct, mm_limit = _force_reduce_margin(
+            st, snap, spot, date, ds, tail, opt_size, wcfg, regime,
+        )
+        pos = wheel_positions(st)
+        _merge_tail(pos, tail, opt_size)
+    return pos, actions, logs, mm_btc, mm_pct, mm_limit
+
+
+def _execute_strategy_target(
+    *,
+    st: WheelState,
+    pos: dict[str, float],
+    actions: list[StrategyAction],
+    snap,
+    spot: float,
+    date: pd.Timestamp,
+    ds: str,
+    regime: str,
+    mm_btc: float,
+    mm_pct: float,
+    mm_limit: float,
+    premium_cursor: int,
+    ledger: Ledger,
+    exec_book: PositionBook,
+    risk: RiskManager,
+    paper: PaperBroker,
+) -> TargetExecutionResult:
+    premium_cursor = _record_new_premium_events(ledger, st.premium.ledger, premium_cursor)
+    premium_summary = PremiumSummary.from_ledger(ledger)
+    sync_pool_from_summary(st.premium, premium_summary)
+    for action in actions:
+        ledger.record(action.to_event())
+    reason_by_symbol, metadata_by_symbol = _action_maps(actions)
+    prices = _price_map_for_positions({**exec_book.to_dict(), **pos}, snap, spot, date)
+    intents = intents_from_target_positions(
+        date=ds,
+        current_positions=exec_book.to_dict(),
+        target_positions=pos,
+        price_map=prices,
+        reason="step3_target_rebalance",
+        reason_by_symbol=reason_by_symbol,
+        metadata_by_symbol=metadata_by_symbol,
+    )
+    for intent in intents:
+        ledger.record(intent.to_event())
+    decisions = risk.approve(
+        intents,
+        mm_btc=mm_btc,
+        mm_pct=mm_pct,
+        mm_limit_pct=mm_limit,
+        metadata={"regime": regime, "phase": st.phase.value},
+    )
+    for decision in decisions:
+        ledger.record(decision.to_event())
+    paper.execute(decisions, book=exec_book, ledger=ledger, cash_accounting=False)
+    return TargetExecutionResult(
+        premium_cursor=premium_cursor,
+        premium_summary=premium_summary,
+        intents=intents,
+        decisions=decisions,
+        executed_positions=exec_book.to_dict(),
+    )
+
+
+def _series_value(series: pd.Series, date: pd.Timestamp, default):
+    if date not in series.index:
+        return default
+    value = series.loc[date]
+    return default if pd.isna(value) else value
+
+
+def _journal_record(
+    *,
+    ds: str,
+    st: WheelState,
+    spot: float,
+    iv: float,
+    atm_iv: float | None,
+    regime: str,
+    equity_btc: float,
+    mm_btc: float,
+    mm_pct: float,
+    mm_limit: float,
+    premium_summary: PremiumSummary,
+    actions: list[StrategyAction],
+    intents: list,
+    decisions: list,
+    side: str | None,
+    tail: OptionQuote | None,
+    date: pd.Timestamp,
+    wheel_logs: list[str],
+    tail_logs: list[str],
+    positions: dict[str, float],
+) -> dict:
+    return {
+        "date": ds,
+        "phase": st.phase.value,
+        "spot": spot,
+        "iv_rank": iv,
+        "atm_iv": atm_iv,
+        "regime": regime,
+        "equity_btc": equity_btc,
+        "maintenance_margin_btc": round(mm_btc, 6),
+        "mm_pct": round(mm_pct, 4),
+        "mm_limit_pct": mm_limit,
+        "premium_pool": round(premium_summary.balance_btc, 6),
+        "premium_earned": round(premium_summary.total_earned_btc, 6),
+        "premium_spent": round(premium_summary.total_spent_btc, 6),
+        "strategy_action_count": len(actions),
+        "intent_count": len(intents),
+        "fill_count": sum(decision.approved for decision in decisions),
+        "rejected_count": sum(not decision.approved for decision in decisions),
+        "tail_side": side,
+        "tail_symbol": tail.raw_symbol if tail else None,
+        "tail_dte": _expiry_dte(tail.expiry_str, date) if tail else None,
+        "wheel_actions": wheel_logs,
+        "tail_actions": tail_logs,
+        "positions": dict(positions),
+    }
+
+
+def simulate_wheel_with_tail(
+    snapshots: list,
+    underlying_close: pd.DataFrame,
+    iv_rank: pd.Series,
+    iv_series: pd.Series,
+    regime_series: pd.Series,
+    cfg: dict,
+    *,
+    return_ledger: bool = False,
+):
+    wcfg = wheel_config_from_dict(cfg)
+    tcfg = _tail_config(cfg)
+    opt_size = wcfg.margin.contracts_per_leg if wcfg.margin else 1.0
+    col = underlying_close.columns[0]
+
+    snap_by_date = {pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s for s in snapshots}
+    st = WheelState()
+    tail: OptionQuote | None = None
+    all_cols: set[str] = set()
+    rows: list[dict] = []
+    journal: list[dict] = []
+    strategy_ledger = Ledger(initial_equity_btc=0.0)
+    exec_book = PositionBook()
+    paper = PaperBroker()
+    risk = RiskManager(strict=cfg.get("risk", {}).get("strict", True))
+    premium_cursor = 0
+
+    for i, date in enumerate(underlying_close.index):
+        snap = snap_by_date.get(date) or snapshots[-1]
+        spot = float(underlying_close.loc[date, col])
+        iv = float(_series_value(iv_rank, date, 0.0))
+        atm_value = _series_value(iv_series, date, None)
+        atm_iv = float(atm_value) if atm_value is not None else None
+        regime = str(_series_value(regime_series, date, "normal"))
+        ds = str(date.date())
+        price_hist = underlying_close[col].iloc[: i + 1]
+
+        if tail is not None:
+            tail = _refresh_option_quote(tail, snap, spot, date)
+
+        st, pos, wlogs, wactions = run_wheel_day(
+            st, date, snap, spot, iv, wcfg, regime=regime,
+            tail=tail, tail_contracts=opt_size if tail else 0.0,
+            price_history=price_hist, atm_iv=atm_iv,
+            return_actions=True,
+        )
+        structured_actions = list(wactions)
+        tlogs: list[str] = []
+
+        tail_result = _manage_tail(
+            st, tail, snap, spot, date, ds, opt_size, tcfg, cfg,
+        )
+        tail = tail_result.tail
+        side = tail_result.side
+        structured_actions.extend(tail_result.actions)
+        tlogs.extend(tail_result.logs)
+
+        pos, reduce_actions, reduce_logs, mm_btc, mm_pct, mm_limit = _apply_margin_controls(
+            st,
+            tail,
+            snap,
+            spot,
+            date,
+            ds,
+            opt_size,
+            wcfg,
+            regime,
+            cfg.get("risk", {}).get("strict", True),
+        )
+        structured_actions.extend(reduce_actions)
+        tlogs.extend(reduce_logs)
+
+        execution = _execute_strategy_target(
+            st=st,
+            pos=pos,
+            actions=structured_actions,
+            snap=snap,
+            spot=spot,
+            date=date,
+            ds=ds,
+            regime=regime,
+            mm_btc=mm_btc,
+            mm_pct=mm_pct,
+            mm_limit=mm_limit,
+            premium_cursor=premium_cursor,
+            ledger=strategy_ledger,
+            exec_book=exec_book,
+            risk=risk,
+            paper=paper,
+        )
+        premium_cursor = execution.premium_cursor
+        premium_summary = execution.premium_summary
+        intents = execution.intents
+        decisions = execution.decisions
+        executed_pos = execution.executed_positions
+        all_cols.update(executed_pos)
+        rows.append(executed_pos)
+        equity_btc = wcfg.margin.equity_btc if wcfg.margin else 1.0
+        journal.append(_journal_record(
+            ds=ds,
+            st=st,
+            spot=spot,
+            iv=iv,
+            atm_iv=atm_iv,
+            regime=regime,
+            equity_btc=equity_btc,
+            mm_btc=mm_btc,
+            mm_pct=mm_pct,
+            mm_limit=mm_limit,
+            premium_summary=premium_summary,
+            actions=structured_actions,
+            intents=intents,
+            decisions=decisions,
+            side=side,
+            tail=tail,
+            date=date,
+            wheel_logs=wlogs,
+            tail_logs=tlogs,
+            positions=executed_pos,
+        ))
+
+    columns = sorted(all_cols)
+    data = [[row.get(c, 0.0) for c in columns] for row in rows]
+    positions = pd.DataFrame(data, index=underlying_close.index, columns=columns)
+    if return_ledger:
+        return positions, journal, strategy_ledger
+    return positions, journal
+
+
+def latest_target_positions(positions: pd.DataFrame) -> pd.Series:
+    return positions.iloc[-1][positions.iloc[-1] != 0].sort_values()
+
+
+def run_step3(cfg: dict | None = None) -> pd.DataFrame:
+    cfg = cfg or load_config()
+    if not FACTOR_PATH.exists():
+        run_step2(cfg)
+
+    cache = load_cache(CACHE_PATH)
+    uc = cache["underlying_close"]
+    factor_df = build_factor_frame(cache, cfg)
+
+    positions, journal, strategy_ledger = simulate_wheel_with_tail(
+        cache["snapshots"],
+        uc,
+        factor_df["iv_rank"],
+        factor_df["atm_iv"],
+        factor_df["regime"],
+        cfg,
+        return_ledger=True,
+    )
+
+    ensure_output_dirs()
+    positions.to_csv(WEIGHTS_PATH)
+    strategy_ledger.to_frame().to_csv(STRATEGY_LEDGER_PATH, index=False)
+    with open(WHEEL_JOURNAL_PATH, "w", encoding="utf-8") as fh:
+        json.dump(journal, fh, indent=2, ensure_ascii=False)
+
+    print("[Step3] Wheel + 尾部套保 模拟完成")
+    print(f"[Step3] 持仓 shape={positions.shape}")
+    print(f"[Step3] 策略事件账本: {STRATEGY_LEDGER_PATH}")
+    last = journal[-1]
+    print(f"[Step3] 阶段: {last['phase']}")
+    print(f"[Step3] 溢价池: {last['premium_pool']:.4f} BTC "
+          f"(收 {last['premium_earned']:.4f} / 花 {last['premium_spent']:.4f})")
+    print(f"[Step3] 维持保证金: {last.get('maintenance_margin_btc', 0):.4f} BTC "
+          f"({last.get('mm_pct', 0):.1%} / 上限 {last.get('mm_limit_pct', 0.5):.0%})")
+    if last.get("tail_symbol"):
+        print(f"[Step3] 尾部套保: {last['tail_symbol']}")
+
+    for act in last.get("wheel_actions", []) + last.get("tail_actions", []):
+        print(f"  · {act}")
+
+    latest = latest_target_positions(positions)
+    if not latest.empty:
+        spec = get_perp_spec(cfg["deribit"].get("perp_symbol", "BTC-PERPETUAL"), cfg)
+        print("[Step3] 当前持仓:")
+        for sym, qty in latest.items():
+            if sym == PERP_COL:
+                eq = btc_exposure_from_contracts(qty, last["spot"], spec)
+                print(f"  多 Perp {qty:.0f} 张 (≈{eq:.4f} BTC)")
+            else:
+                print(f"  {'卖' if qty < 0 else '买'} {abs(qty):.1f} 张 {sym}")
+    return positions
+
+
+if __name__ == "__main__":
+    run_step3()

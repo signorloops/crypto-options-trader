@@ -1,0 +1,10 @@
+# 复制为 account.yaml 并填入真实凭证（已 gitignore）
+
+deribit:
+  api_key: "YOUR_API_KEY"
+  api_secret: "YOUR_API_SECRET"
+  testnet: true             # 建议先在 testnet 测试
+
+execution:
+  dry_run: true
+  perp_order_type: market

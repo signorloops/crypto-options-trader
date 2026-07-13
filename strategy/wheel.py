@@ -1,0 +1,696 @@
+"""
+Wheel 收租引擎
+
+远期稳负债 + 短端刷现金流；集成笔记优先级功能（MM/IV档位/趋势/波动属性/捡尸体/下跌分批）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from enum import Enum
+
+import pandas as pd
+
+from deribit.inverse_perp import InversePerpSpec, contracts_for_btc_exposure, get_perp_spec
+from deribit.margin import (
+    MarginConfig,
+    ShortLegRef,
+    estimate_portfolio_mm,
+    margin_config_from_dict,
+    mm_utilization,
+    size_short_leg,
+)
+from models.instruments import PERP_COL
+from models.option_math import (
+    black_scholes_delta,
+    dte_at,
+    option_payoff_btc,
+    theoretical_mark_btc,
+    years_to_expiry,
+)
+from models.symbols import OptionChainSnapshot, OptionQuote
+from strategy.actions import StrategyAction, StrategyActionType
+from strategy.calendar import pick_sell_leg, pick_sell_leg_at_dte
+from strategy.carcass import carcass_min_premium, detect_carcass
+from strategy.drawdown_puts import drawdown_pct, drawdown_put_targets
+from strategy.iv_sizing import iv_contract_multiplier
+from strategy.premium import PremiumPool
+from strategy.trend import detect_trend
+from strategy.vol_attribute import prefer_tenor, vol_tenor_bias
+
+
+class WheelPhase(str, Enum):
+    CASH = "cash"
+    SHORT_PUT = "short_put"
+    LONG_PERP = "long_perp"
+    SHORT_CALL = "short_call"
+
+
+@dataclass
+class ShortLeg:
+    quote: OptionQuote
+    entry_mark: float
+    tenor: str
+    option_type: str
+    contracts: float = 1.0
+
+
+@dataclass
+class WheelState:
+    phase: WheelPhase = WheelPhase.CASH
+    shorts: list[ShortLeg] = field(default_factory=list)
+    perp_contracts: float = 0.0
+    basis_strike: float = 0.0
+    premium: PremiumPool = field(default_factory=PremiumPool)
+
+
+@dataclass
+class WheelConfig:
+    put_delta: float = 0.25
+    call_delta: float = 0.25
+    near_dte: int = 7
+    perp_size_btc: float = 1.0
+    iv_rank_min: float = 0.30
+    assignment_buffer: float = 0.02
+    perp_spec: InversePerpSpec | None = None
+    sell_mode: str = "premium"
+    min_sell_premium_btc: float = 0.01
+    max_sell_delta: float = 0.35
+    weekly_dte: int = 7
+    daily_max_dte: int = 3
+    volatile_daily_take_profit_pct: float = 0.80
+    carcass_iv_min_pct: float = 100.0
+    carcass_spread_min_pct: float = 0.08
+    carcass_max_iv_mult: float = 3.0
+    trend_lookback: int = 10
+    margin: MarginConfig | None = None
+
+
+def _mark(q: OptionQuote) -> float:
+    return q.mark_price or q.mid_price or 0.0
+
+
+def _quote_from_snap(snap: OptionChainSnapshot, symbol: str) -> OptionQuote | None:
+    for q in snap.quotes:
+        if q.raw_symbol == symbol:
+            return q
+    return None
+
+
+def _refresh_short_quotes(
+    st: WheelState,
+    snap: OptionChainSnapshot,
+    spot: float,
+    date: pd.Timestamp,
+) -> None:
+    """Revalue open legs with the current snapshot or a theoretical fallback."""
+    for leg in st.shorts:
+        current = _quote_from_snap(snap, leg.quote.raw_symbol)
+        if current is not None:
+            leg.quote = current
+            continue
+        iv = leg.quote.mark_iv or 0.50
+        mark = theoretical_mark_btc(leg.quote.raw_symbol, spot, date, iv)
+        delta = black_scholes_delta(
+            spot,
+            leg.quote.strike,
+            years_to_expiry(leg.quote.expiry_str, date),
+            iv,
+            leg.option_type,
+        )
+        leg.quote = replace(
+            leg.quote,
+            mark_price=mark,
+            delta=delta,
+            index_price=spot,
+            timestamp=snap.timestamp,
+        )
+
+
+def _short_refs(st: WheelState) -> list[ShortLegRef]:
+    return [ShortLegRef(quote=leg.quote, contracts=leg.contracts) for leg in st.shorts]
+
+
+def _weekly_leg(st: WheelState, option_type: str) -> ShortLeg | None:
+    for leg in st.shorts:
+        if leg.tenor == "weekly" and leg.option_type == option_type:
+            return leg
+    return None
+
+
+def _has_leg(st: WheelState, option_type: str, tenor: str) -> bool:
+    return any(s.option_type == option_type and s.tenor == tenor for s in st.shorts)
+
+
+def _sync_phase(st: WheelState) -> None:
+    if st.perp_contracts > 0:
+        st.phase = WheelPhase.SHORT_CALL if _weekly_leg(st, "C") else WheelPhase.LONG_PERP
+    elif _weekly_leg(st, "P"):
+        st.phase = WheelPhase.SHORT_PUT
+    else:
+        st.phase = WheelPhase.CASH
+
+
+def _debit_force(pool: PremiumPool, amount: float, reason: str, date: str) -> None:
+    if amount <= 0:
+        return
+    if not pool.debit(amount, reason, date):
+        pool.balance_btc -= amount
+        pool.total_spent_btc += amount
+        pool.ledger.append({"date": date, "type": "debit", "amount": amount, "reason": reason})
+
+
+def _remove_leg(st: WheelState, leg: ShortLeg) -> None:
+    st.shorts = [s for s in st.shorts if s is not leg]
+
+
+def _short_profit_pct(leg: ShortLeg, current_mark: float) -> float:
+    if leg.entry_mark <= 0:
+        return 0.0
+    return (leg.entry_mark - current_mark) / leg.entry_mark
+
+
+def _settle_expired_legs(
+    st: WheelState,
+    date: pd.Timestamp,
+    spot: float,
+    cfg: WheelConfig,
+    spec: InversePerpSpec,
+    ds: str,
+    actions: list[StrategyAction],
+) -> list[str]:
+    logs: list[str] = []
+    for leg in list(st.shorts):
+        if dte_at(leg.quote.expiry_str, date) > 0:
+            continue
+
+        payoff = option_payoff_btc(spot, leg.quote.strike, leg.option_type)
+        settlement = payoff * leg.contracts
+        if settlement > 0:
+            _debit_force(st.premium, settlement, f"到期结算 {leg.quote.raw_symbol}", ds)
+        actions.append(StrategyAction(
+            date=ds,
+            action_type=StrategyActionType.OPTION_SETTLEMENT,
+            symbol=leg.quote.raw_symbol,
+            quantity_delta=leg.contracts,
+            target_quantity=0.0,
+            price_btc=payoff,
+            cashflow_btc=-settlement,
+            reason=f"到期结算 {leg.quote.raw_symbol}",
+            metadata={"option_type": leg.option_type, "tenor": leg.tenor, "strike": leg.quote.strike},
+        ))
+
+        tag = "日权" if leg.tenor == "daily" else "周期权"
+        itm = settlement > 0
+        if leg.tenor == "weekly" and leg.option_type == "P" and itm and st.perp_contracts <= 0:
+            st.perp_contracts = contracts_for_btc_exposure(spot, cfg.perp_size_btc, spec)
+            st.basis_strike = leg.quote.strike
+            actions.append(StrategyAction(
+                date=ds,
+                action_type=StrategyActionType.PERP_REBALANCE,
+                symbol=PERP_COL,
+                quantity_delta=st.perp_contracts,
+                target_quantity=st.perp_contracts,
+                reason="weekly_put_itm_takeover",
+                metadata={"basis_strike": st.basis_strike, "spot": spot},
+            ))
+            logs.append(
+                f"周期 Put 到期 ITM 现金结算 {settlement:.4f} BTC "
+                f"→ 多 Perp {st.perp_contracts:.0f} 张 (basis {st.basis_strike:.0f})"
+            )
+        elif leg.tenor == "weekly" and leg.option_type == "C" and itm and st.perp_contracts > 0:
+            old_perp = st.perp_contracts
+            st.perp_contracts = 0.0
+            st.basis_strike = 0.0
+            actions.append(StrategyAction(
+                date=ds,
+                action_type=StrategyActionType.PERP_REBALANCE,
+                symbol=PERP_COL,
+                quantity_delta=-old_perp,
+                target_quantity=0.0,
+                reason="weekly_call_itm_close_perp",
+                metadata={"spot": spot},
+            ))
+            logs.append(
+                f"周期 Call 到期 ITM 现金结算 {settlement:.4f} BTC → 平 Perp，回到 CASH"
+            )
+        else:
+            state = "ITM" if itm else "OTM"
+            logs.append(f"{tag} {leg.option_type} {leg.quote.raw_symbol} 到期 {state}，现金结算 {settlement:.4f} BTC")
+
+        _remove_leg(st, leg)
+    return logs
+
+
+def portfolio_margin_btc(
+    st: WheelState,
+    spot: float,
+    tail: OptionQuote | None = None,
+    tail_contracts: float = 0.0,
+    cfg: WheelConfig | None = None,
+    regime: str = "normal",
+) -> tuple[float, float, float]:
+    cfg = cfg or WheelConfig()
+    mc = cfg.margin or MarginConfig()
+    spec = cfg.perp_spec or get_perp_spec("BTC-PERPETUAL")
+    mm = estimate_portfolio_mm(
+        _short_refs(st), spot=spot, perp_contracts=st.perp_contracts,
+        tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
+    )
+    limit = mc.max_mm_pct_for(regime)
+    return mm, mm_utilization(mm, mc, regime), limit
+
+
+def _trim_wind_legs(
+    st: WheelState,
+    trend: str,
+    regime: str,
+    snap: OptionChainSnapshot,
+    ds: str,
+    actions: list[StrategyAction],
+) -> list[str]:
+    if regime != "volatile" or trend == "range":
+        return []
+    logs: list[str] = []
+    wp = _weekly_leg(st, "P")
+    wc = _weekly_leg(st, "C")
+    for leg in list(st.shorts):
+        cur = _quote_from_snap(snap, leg.quote.raw_symbol)
+        if not cur:
+            continue
+        if trend == "up" and leg.option_type == "C" and not (leg is wc and st.perp_contracts > 0):
+            cost = _mark(cur) * leg.contracts
+            _debit_force(st.premium, cost, f"趋势平 Call {leg.quote.raw_symbol}", ds)
+            actions.append(StrategyAction(
+                date=ds,
+                action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
+                symbol=leg.quote.raw_symbol,
+                quantity_delta=leg.contracts,
+                target_quantity=0.0,
+                price_btc=_mark(cur),
+                cashflow_btc=-cost,
+                reason=f"趋势平 Call {leg.quote.raw_symbol}",
+                metadata={"trend": trend, "tenor": leg.tenor},
+            ))
+            _remove_leg(st, leg)
+            logs.append(f"单边上涨 → 平逆风 Call {leg.quote.raw_symbol}")
+        elif trend == "down" and leg.option_type == "P" and leg is not wp:
+            cost = _mark(cur) * leg.contracts
+            _debit_force(st.premium, cost, f"趋势平 Put {leg.quote.raw_symbol}", ds)
+            actions.append(StrategyAction(
+                date=ds,
+                action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
+                symbol=leg.quote.raw_symbol,
+                quantity_delta=leg.contracts,
+                target_quantity=0.0,
+                price_btc=_mark(cur),
+                cashflow_btc=-cost,
+                reason=f"趋势平 Put {leg.quote.raw_symbol}",
+                metadata={"trend": trend, "tenor": leg.tenor},
+            ))
+            _remove_leg(st, leg)
+            logs.append(f"单边下跌 → 平逆风 Put {leg.quote.raw_symbol}")
+    return logs
+
+
+def _check_daily_take_profit(
+    st: WheelState,
+    snap: OptionChainSnapshot,
+    cfg: WheelConfig,
+    regime: str,
+    ds: str,
+    carcass: bool,
+    actions: list[StrategyAction],
+) -> list[str]:
+    logs: list[str] = []
+    if regime != "volatile":
+        return logs
+    threshold = cfg.volatile_daily_take_profit_pct
+    if carcass:
+        threshold = min(threshold, 0.65)
+
+    for leg in list(st.shorts):
+        if leg.tenor != "daily":
+            continue
+        cur = _quote_from_snap(snap, leg.quote.raw_symbol)
+        if not cur:
+            continue
+        cur_mark = _mark(cur)
+        pct = _short_profit_pct(leg, cur_mark)
+        if pct >= threshold:
+            cost = cur_mark * leg.contracts
+            _debit_force(st.premium, cost, f"买回日权 {leg.quote.raw_symbol}", ds)
+            actions.append(StrategyAction(
+                date=ds,
+                action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
+                symbol=leg.quote.raw_symbol,
+                quantity_delta=leg.contracts,
+                target_quantity=0.0,
+                price_btc=cur_mark,
+                cashflow_btc=-cost,
+                reason=f"买回日权 {leg.quote.raw_symbol}",
+                metadata={"profit_pct": pct, "carcass": carcass},
+            ))
+            _remove_leg(st, leg)
+            tag = "捡尸体止盈" if carcass else "日权止盈"
+            logs.append(
+                f"{tag} {pct:.0%}：买回 {leg.quote.raw_symbol} ×{leg.contracts:.0f} "
+                f"(入场 {_mark(leg.quote):.4f} → 现价 {cur_mark:.4f} BTC)"
+            )
+    return logs
+
+
+def wheel_positions(st: WheelState) -> dict[str, float]:
+    pos: dict[str, float] = {}
+    for leg in st.shorts:
+        sym = leg.quote.raw_symbol
+        pos[sym] = pos.get(sym, 0.0) - leg.contracts
+    if st.perp_contracts:
+        pos[PERP_COL] = st.perp_contracts
+    return pos
+
+
+def _open_short(
+    st: WheelState,
+    quote: OptionQuote,
+    tenor: str,
+    option_type: str,
+    contracts: float,
+    ds: str,
+    actions: list[StrategyAction],
+) -> str:
+    prem = _mark(quote) * contracts
+    tag = "日权" if tenor == "daily" else "周期权"
+    st.shorts.append(ShortLeg(
+        quote=quote, entry_mark=_mark(quote), tenor=tenor,
+        option_type=option_type, contracts=contracts,
+    ))
+    st.premium.credit(prem, f"卖 {tag} {option_type} {quote.raw_symbol}", ds)
+    actions.append(StrategyAction(
+        date=ds,
+        action_type=StrategyActionType.SELL_TO_OPEN_OPTION,
+        symbol=quote.raw_symbol,
+        quantity_delta=-contracts,
+        target_quantity=-contracts,
+        price_btc=_mark(quote),
+        cashflow_btc=prem,
+        reason=f"卖 {tag} {option_type} {quote.raw_symbol}",
+        metadata={"option_type": option_type, "tenor": tenor, "delta": quote.delta or 0.0},
+    ))
+    d = quote.delta or 0
+    return (
+        f"卖 {option_type} {quote.raw_symbol}（{tag} DTE={quote.dte}）"
+        f" ×{contracts:.0f} 张，Δ≈{abs(d):.0%}，权利金 ≈{prem:.4f} BTC"
+    )
+
+
+def _sell_candidates(phase: WheelPhase, regime: str, trend: str) -> list[tuple[str, str]]:
+    if regime != "volatile":
+        cands: list[tuple[str, str]] = []
+        if phase == WheelPhase.CASH:
+            cands.append(("P", "weekly"))
+        if phase == WheelPhase.LONG_PERP:
+            cands.append(("C", "weekly"))
+        return cands
+
+    cands = []
+    if phase == WheelPhase.CASH:
+        cands = [("P", "weekly"), ("C", "weekly"), ("P", "daily"), ("C", "daily")]
+    elif phase == WheelPhase.SHORT_PUT:
+        cands = [("P", "daily"), ("C", "weekly"), ("C", "daily")]
+    elif phase == WheelPhase.LONG_PERP:
+        cands = [("C", "weekly"), ("C", "daily"), ("P", "weekly"), ("P", "daily")]
+    elif phase == WheelPhase.SHORT_CALL:
+        cands = [("C", "daily"), ("P", "weekly"), ("P", "daily")]
+
+    if trend == "up":
+        cands = [(o, t) for o, t in cands if o != "C"]
+    elif trend == "down":
+        cands = [(o, t) for o, t in cands if o != "P"]
+    return cands
+
+
+def _drawdown_dtes(
+    price_history: pd.Series | None,
+    spot: float,
+    st: WheelState,
+    daily_max_dte: int,
+) -> list[int]:
+    dd = drawdown_pct(price_history, spot) if price_history is not None else 0.0
+    dtes: list[int] = []
+    for _, dte in drawdown_put_targets(dd):
+        tenor = "daily" if dte <= daily_max_dte else "weekly"
+        if _has_leg(st, "P", tenor):
+            continue
+        if dte not in dtes:
+            dtes.append(dte)
+    return dtes
+
+
+@dataclass
+class _SellContext:
+    state: WheelState
+    snapshot: OptionChainSnapshot
+    spot: float
+    config: WheelConfig
+    regime: str
+    trend: str
+    tenor_bias: str
+    min_premium: float
+    iv_multiplier: float
+    sell_mode: str
+    tail: OptionQuote | None
+    tail_contracts: float
+    perp_spec: InversePerpSpec
+    margin: MarginConfig
+    date_string: str
+    actions: list[StrategyAction]
+
+
+def _candidate_size(
+    context: _SellContext,
+    quote: OptionQuote,
+    *,
+    multiplier: float = 1.0,
+) -> float:
+    return size_short_leg(
+        quote,
+        context.spot,
+        _short_refs(context.state),
+        perp_contracts=context.state.perp_contracts,
+        tail=context.tail,
+        tail_contracts=context.tail_contracts,
+        spec=context.perp_spec,
+        mc=context.margin,
+        regime=context.regime,
+        iv_multiplier=context.iv_multiplier * multiplier,
+    )
+
+
+def _sell_regular_candidates(context: _SellContext) -> list[str]:
+    logs: list[str] = []
+    st = context.state
+    cfg = context.config
+    candidates = _sell_candidates(st.phase, context.regime, context.trend)
+    for option_type, tenor in candidates:
+        if not prefer_tenor(tenor, context.tenor_bias) or _has_leg(st, option_type, tenor):
+            continue
+        target_delta = cfg.put_delta if option_type == "P" else cfg.call_delta
+        quote = pick_sell_leg(
+            context.snapshot.quotes,
+            option_type,
+            tenor=tenor,
+            weekly_dte=cfg.weekly_dte,
+            daily_max_dte=cfg.daily_max_dte,
+            mode=context.sell_mode,
+            target_delta=target_delta,
+            min_premium_btc=context.min_premium,
+            max_delta=cfg.max_sell_delta,
+        )
+        if quote is None:
+            continue
+        covered_call_below_basis = (
+            option_type == "C"
+            and st.perp_contracts > 0
+            and tenor == "weekly"
+            and quote.strike < st.basis_strike
+        )
+        if covered_call_below_basis:
+            continue
+
+        contracts = _candidate_size(context, quote)
+        if contracts <= 0:
+            _, utilization, limit = portfolio_margin_btc(
+                st,
+                context.spot,
+                context.tail,
+                context.tail_contracts,
+                cfg,
+                context.regime,
+            )
+            logs.append(f"跳过卖 {option_type} {tenor}：MM 上限 ({utilization:.0%}/{limit:.0%})")
+            continue
+        logs.append(
+            _open_short(
+                st,
+                quote,
+                tenor,
+                option_type,
+                contracts,
+                context.date_string,
+                context.actions,
+            )
+        )
+    return logs
+
+
+def _sell_drawdown_candidates(
+    context: _SellContext,
+    price_history: pd.Series | None,
+) -> list[str]:
+    logs: list[str] = []
+    cfg = context.config
+    st = context.state
+    for target_dte in _drawdown_dtes(price_history, context.spot, st, cfg.daily_max_dte):
+        quote = pick_sell_leg_at_dte(
+            context.snapshot.quotes,
+            "P",
+            target_dte,
+            mode=context.sell_mode,
+            target_delta=cfg.put_delta,
+            min_premium_btc=context.min_premium,
+            max_delta=cfg.max_sell_delta,
+        )
+        if quote is None:
+            continue
+        contracts = _candidate_size(context, quote, multiplier=0.8)
+        if contracts <= 0:
+            continue
+        tenor = "daily" if target_dte <= cfg.daily_max_dte else "weekly"
+        message = _open_short(
+            st,
+            quote,
+            tenor,
+            "P",
+            contracts,
+            context.date_string,
+            context.actions,
+        )
+        logs.append(f"{message} [下跌分批 {target_dte}D]")
+    return logs
+
+
+def _open_new_short_legs(
+    context: _SellContext,
+    iv_rank: float,
+    price_history: pd.Series | None,
+) -> list[str]:
+    if iv_rank < context.config.iv_rank_min:
+        return []
+    return (
+        _sell_regular_candidates(context)
+        + _sell_drawdown_candidates(context, price_history)
+    )
+
+
+def run_wheel_day(
+    st: WheelState,
+    date: pd.Timestamp,
+    snap: OptionChainSnapshot,
+    spot: float,
+    iv_rank: float,
+    cfg: WheelConfig,
+    regime: str = "normal",
+    tail: OptionQuote | None = None,
+    tail_contracts: float = 0.0,
+    price_history: pd.Series | None = None,
+    atm_iv: float | None = None,
+    return_actions: bool = False,
+) -> (
+    tuple[WheelState, dict[str, float], list[str]]
+    | tuple[WheelState, dict[str, float], list[str], list[StrategyAction]]
+):
+    logs: list[str] = []
+    actions: list[StrategyAction] = []
+    spec = cfg.perp_spec or get_perp_spec("BTC-PERPETUAL")
+    mc = cfg.margin or MarginConfig()
+    ds = str(date.date())
+
+    _refresh_short_quotes(st, snap, spot, date)
+
+    carcass = regime == "volatile" and detect_carcass(
+        snap, spot, atm_iv,
+        iv_min_pct=cfg.carcass_iv_min_pct,
+        spread_min_pct=cfg.carcass_spread_min_pct,
+    )
+    if carcass:
+        logs.append("捡尸体模式：高 IV + 薄盘口")
+
+    trend = detect_trend(price_history, lookback=cfg.trend_lookback)
+    tenor_bias = vol_tenor_bias(price_history)
+
+    logs.extend(_settle_expired_legs(st, date, spot, cfg, spec, ds, actions))
+    _sync_phase(st)
+
+    logs.extend(_check_daily_take_profit(st, snap, cfg, regime, ds, carcass, actions))
+    logs.extend(_trim_wind_legs(st, trend, regime, snap, ds, actions))
+
+    _sync_phase(st)
+
+    min_prem = cfg.min_sell_premium_btc
+    if carcass:
+        min_prem = carcass_min_premium(min_prem)
+    iv_mult = iv_contract_multiplier(
+        atm_iv, carcass=carcass, carcass_max_mult=cfg.carcass_max_iv_mult,
+    )
+    sell_mode = "premium_only" if carcass else cfg.sell_mode
+    sell_context = _SellContext(
+        state=st,
+        snapshot=snap,
+        spot=spot,
+        config=cfg,
+        regime=regime,
+        trend=trend,
+        tenor_bias=tenor_bias,
+        min_premium=min_prem,
+        iv_multiplier=iv_mult,
+        sell_mode=sell_mode,
+        tail=tail,
+        tail_contracts=tail_contracts,
+        perp_spec=spec,
+        margin=mc,
+        date_string=ds,
+        actions=actions,
+    )
+    logs.extend(_open_new_short_legs(sell_context, iv_rank, price_history))
+
+    _sync_phase(st)
+    if return_actions:
+        return st, wheel_positions(st), logs, actions
+    return st, wheel_positions(st), logs
+
+
+def wheel_config_from_dict(cfg: dict) -> WheelConfig:
+    w = cfg.get("wheel", {})
+    fac = cfg.get("factor", {})
+    perp_sym = cfg.get("deribit", {}).get("perp_symbol", "BTC-PERPETUAL")
+    return WheelConfig(
+        put_delta=w.get("put_delta", 0.25),
+        call_delta=w.get("call_delta", 0.25),
+        near_dte=w.get("weekly_dte", w.get("near_dte", 7)),
+        perp_size_btc=w.get("perp_size_btc", 1.0),
+        iv_rank_min=fac.get("iv_rank_min", 0.30),
+        assignment_buffer=w.get("assignment_buffer", 0.02),
+        perp_spec=get_perp_spec(perp_sym, cfg),
+        sell_mode=w.get("sell_mode", "premium"),
+        min_sell_premium_btc=w.get("min_sell_premium_btc", 0.01),
+        max_sell_delta=w.get("max_sell_delta", 0.35),
+        weekly_dte=w.get("weekly_dte", 7),
+        daily_max_dte=w.get("daily_max_dte", 3),
+        volatile_daily_take_profit_pct=w.get("volatile_daily_take_profit_pct", 0.80),
+        carcass_iv_min_pct=w.get("carcass_iv_min_pct", 100.0),
+        carcass_spread_min_pct=w.get("carcass_spread_min_pct", 0.08),
+        carcass_max_iv_mult=w.get("carcass_max_iv_mult", 3.0),
+        trend_lookback=w.get("trend_lookback", 10),
+        margin=margin_config_from_dict(cfg),
+    )

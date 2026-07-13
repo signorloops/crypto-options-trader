@@ -1,0 +1,90 @@
+# 加密货币期权 — Wheel 收租 + 远期 Put 套保
+
+deribit:
+  host: "https://www.deribit.com"
+  testnet: false
+  api_key: ""
+  api_secret: ""
+  currency: "BTC"
+  perp_symbol: "BTC-PERPETUAL"
+
+perp:
+  contract_size_usd: 10
+  settle_ccy: BTC
+
+universe:
+  - BTC
+
+factor:
+  iv_rank_window: 20
+  iv_rank_min: 0.30
+  volatile_iv_rank: 0.65        # IV rank 高于此 → 急剧波动
+  volatile_iv_jump: 0.12       # IV 单日跳升 12%+
+  volatile_daily_move: 0.03     # 标的单日涨跌 3%+
+
+account:
+  equity_btc: 1.0               # 账户权益（回测基准；实盘读 API）
+
+margin:
+  max_mm_pct_calm: 0.10
+  max_mm_pct_volatile: 0.30
+  contracts_per_leg: 1.0
+  min_contracts: 0.1
+  contingency_btc: 0.01
+  tail_mm_offset: 0.35
+  itm_put_mm_factor: 0.45
+  covered_put_spread_factor: 0.15
+
+risk:
+  strict: true
+
+wheel:
+  sell_mode: premium
+  min_sell_premium_btc: 0.01
+  put_delta: 0.25
+  call_delta: 0.25
+  max_sell_delta: 0.35
+  weekly_dte: 7
+  daily_max_dte: 3
+  volatile_daily_take_profit_pct: 0.80
+  carcass_iv_min_pct: 100.0
+  carcass_spread_min_pct: 0.08
+  carcass_max_iv_mult: 3.0
+  trend_lookback: 10
+  perp_size_btc: 1.0
+  assignment_buffer: 0.02
+
+tail:
+  enabled: true
+  put_delta: 0.12
+  far_dte: 60
+  rollover_dte: 14
+  roll_max_spread_pct: 0.12
+  min_premium_btc: 0.005        # 溢价池达到此值才买尾部
+  premium_pct_to_tail: 0.50     # 每次拨款不超过溢价池的 50%
+  force_hedge_on_short_put: true # 有卖 Put 时优先建套保（压保证金）
+
+execution:
+  dry_run: true
+  order_type: limit
+  limit_offset_pct: 0.02
+  perp_order_type: market
+  perp_limit_offset_pct: 0.002
+  min_order_value: 0.001
+  rebalance_threshold: 0.10
+  fill_timeout_seconds: 15
+  fill_poll_interval_seconds: 0.5
+  order_label_prefix: "cot"
+  one_decision_per_day: true
+
+backtest:
+  option_fee_btc_per_contract: 0.0003
+  option_slippage_pct: 0.02
+  perp_funding_rate_daily: 0.0
+
+data:
+  source: synthetic
+  trading_days: 90
+  append_history: true
+  max_history_days: 252
+  deribit_currency: "BTC"

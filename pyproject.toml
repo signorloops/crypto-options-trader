@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crypto-options-trader"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy>=1.24,<3",
+  "pandas>=2.0,<4",
+  "pyyaml>=6.0,<7",
+  "requests>=2.31,<3",
+]
+
+[tool.setuptools]
+py-modules = [
+  "common",
+  "run_all",
+  "run_trade",
+  "step1_data",
+  "step2_factor",
+  "step3_substrat",
+  "step4_backtest",
+]
+
+[tool.setuptools.packages.find]
+include = ["accounting*", "backtest*", "config*", "deribit*", "execution*", "models*", "risk*", "strategy*"]
+
+[tool.setuptools.package-data]
+config = ["*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 160
+extend-exclude = ["output"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]

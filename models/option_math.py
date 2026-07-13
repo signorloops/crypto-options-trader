@@ -1,0 +1,159 @@
+"""Option symbol parsing and BTC-settled option math."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+from math import erf, log, sqrt
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ParsedOptionSymbol:
+    raw_symbol: str
+    underlying: str
+    expiry_str: str
+    strike: float
+    option_type: str
+
+
+_RAW_RE = re.compile(
+    r"^(?P<underlying>.+)-(?P<expiry>[0-9]{6}|[0-9]{8}|[0-9]{1,2}[A-Z]{3}[0-9]{2})-"
+    r"(?P<strike>[0-9]+(?:\.[0-9]+)?)-(?P<option_type>[CP])$"
+)
+_INTERNAL_RE = re.compile(
+    r"^(?P<underlying>.+)\.OPT:(?P<expiry>[0-9]{8}):"
+    r"(?P<strike>[0-9]+(?:\.[0-9]+)?):(?P<option_type>[CP]):.+$"
+)
+
+
+def normalize_expiry(expiry: str) -> str:
+    expiry = expiry.strip().upper()
+    if len(expiry) == 8 and expiry.isdigit():
+        return expiry
+    if len(expiry) == 6 and expiry.isdigit():
+        return "20" + expiry
+    dt = datetime.strptime(expiry, "%d%b%y")
+    return dt.strftime("%Y%m%d")
+
+
+def parse_option_symbol(symbol: str) -> ParsedOptionSymbol | None:
+    match = _INTERNAL_RE.match(symbol) or _RAW_RE.match(symbol)
+    if not match:
+        return None
+    return ParsedOptionSymbol(
+        raw_symbol=symbol,
+        underlying=match.group("underlying"),
+        expiry_str=normalize_expiry(match.group("expiry")),
+        strike=float(match.group("strike")),
+        option_type=match.group("option_type").upper(),
+    )
+
+
+def coerce_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if hasattr(value, "to_pydatetime"):
+        return value.to_pydatetime().date()
+    if hasattr(value, "date"):
+        return value.date()
+    return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+
+
+def expiry_date(expiry_str: str) -> date:
+    return datetime.strptime(normalize_expiry(expiry_str), "%Y%m%d").date()
+
+
+def dte_at(expiry_str: str, valuation_date: Any) -> int:
+    return max((expiry_date(expiry_str) - coerce_date(valuation_date)).days, 0)
+
+
+def years_to_expiry(expiry_str: str, valuation_date: Any) -> float:
+    return dte_at(expiry_str, valuation_date) / 365.0
+
+
+def is_after_expiry(expiry_str: str, valuation_date: Any) -> bool:
+    return coerce_date(valuation_date) > expiry_date(expiry_str)
+
+
+def is_expiry_date(expiry_str: str, valuation_date: Any) -> bool:
+    return coerce_date(valuation_date) == expiry_date(expiry_str)
+
+
+def norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+
+
+def option_payoff_btc(spot: float, strike: float, option_type: str) -> float:
+    if spot <= 0:
+        return 0.0
+    if option_type.upper() == "C":
+        return max(spot - strike, 0.0) / spot
+    return max(strike - spot, 0.0) / spot
+
+
+def black_scholes_price_btc(
+    spot: float,
+    strike: float,
+    t_years: float,
+    iv: float,
+    option_type: str,
+) -> float:
+    if spot <= 0 or strike <= 0:
+        return 0.0
+    if t_years <= 0 or iv <= 0:
+        return option_payoff_btc(spot, strike, option_type)
+
+    vol_sqrt_t = iv * sqrt(t_years)
+    d1 = (log(spot / strike) + 0.5 * iv * iv * t_years) / vol_sqrt_t
+    d2 = d1 - vol_sqrt_t
+    if option_type.upper() == "C":
+        price_usd = spot * norm_cdf(d1) - strike * norm_cdf(d2)
+    else:
+        price_usd = strike * norm_cdf(-d2) - spot * norm_cdf(-d1)
+    return max(price_usd / spot, 0.0)
+
+
+def black_scholes_delta(
+    spot: float,
+    strike: float,
+    t_years: float,
+    iv: float,
+    option_type: str,
+) -> float:
+    if spot <= 0 or strike <= 0:
+        return 0.0
+    opt = option_type.upper()
+    if t_years <= 0 or iv <= 0:
+        if opt == "C":
+            return 1.0 if spot > strike else 0.0
+        return -1.0 if spot < strike else 0.0
+
+    d1 = (log(spot / strike) + 0.5 * iv * iv * t_years) / (iv * sqrt(t_years))
+    nd1 = norm_cdf(d1)
+    return nd1 if opt == "C" else nd1 - 1.0
+
+
+def theoretical_mark_btc(
+    symbol: str,
+    spot: float,
+    valuation_date: Any,
+    iv: float,
+) -> float:
+    parsed = parse_option_symbol(symbol)
+    if parsed is None:
+        return 0.0
+    if is_after_expiry(parsed.expiry_str, valuation_date):
+        return 0.0
+    if is_expiry_date(parsed.expiry_str, valuation_date):
+        return option_payoff_btc(spot, parsed.strike, parsed.option_type)
+    return black_scholes_price_btc(
+        spot,
+        parsed.strike,
+        years_to_expiry(parsed.expiry_str, valuation_date),
+        iv,
+        parsed.option_type,
+    )

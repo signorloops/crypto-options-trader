@@ -1,0 +1,245 @@
+"""Deribit 币本位永续（Wheel 接管 / Delta 对冲）。"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+
+from deribit.inverse_perp import (
+    InversePerpSpec,
+    contracts_for_btc_exposure,
+    get_perp_spec,
+)
+from deribit.rest import DeribitRest
+from execution.orders import wait_for_order_fill
+
+
+class PerpExecutor:
+    def __init__(self, rest: DeribitRest, symbol: str = "BTC-PERPETUAL", cfg: dict | None = None):
+        self.rest = rest
+        self.symbol = symbol
+        self.spec: InversePerpSpec = get_perp_spec(symbol, cfg)
+        exec_cfg = (cfg or {}).get("execution", {})
+        self.fill_timeout_seconds = float(exec_cfg.get("fill_timeout_seconds", 15.0))
+        self.fill_poll_interval_seconds = float(exec_cfg.get("fill_poll_interval_seconds", 0.5))
+        self.order_label_prefix = str(exec_cfg.get("order_label_prefix", "cot"))[:24]
+
+    def get_position(self, *, allow_fallback: bool = False) -> float:
+        """Return the signed position in internal contract units."""
+        try:
+            result = self.rest.private_get(
+                "private/get_position",
+                {"instrument_name": self.symbol},
+            )
+            if not isinstance(result, dict):
+                raise RuntimeError(f"{self.symbol} 仓位响应格式无效")
+            size_usd = float(result.get("size", 0.0))
+            return size_usd / self.spec.contract_size_usd
+        except (TypeError, ValueError, ZeroDivisionError) as exc:
+            if allow_fallback:
+                return 0.0
+            raise RuntimeError(f"{self.symbol} 仓位响应数值无效: {exc}") from exc
+        except RuntimeError:
+            if allow_fallback:
+                return 0.0
+            raise
+
+    def plan_btc_exposure(
+        self,
+        spot: float,
+        target_btc: float,
+        current_contracts: float | None = None,
+        *,
+        allow_fallback: bool = False,
+    ) -> dict | None:
+        target = contracts_for_btc_exposure(spot, target_btc, self.spec)
+        return self.plan_contracts(
+            spot,
+            target,
+            current_contracts=current_contracts,
+            allow_fallback=allow_fallback,
+        )
+
+    def plan_contracts(
+        self,
+        spot: float,
+        target_contracts: float,
+        current_contracts: float | None = None,
+        *,
+        allow_fallback: bool = False,
+    ) -> dict | None:
+        cur = (
+            current_contracts
+            if current_contracts is not None
+            else self.get_position(allow_fallback=allow_fallback)
+        )
+        target_contracts = float(round(target_contracts))
+        cur = float(round(cur))
+        delta = target_contracts - cur
+        if abs(delta) < 1.0:
+            return None
+        steps: list[dict] = []
+        if cur != 0 and target_contracts != 0 and cur * target_contracts < 0:
+            steps.append({
+                "action": "buy" if cur < 0 else "sell",
+                "amount": abs(cur),
+                "reduce_only": True,
+                "reason": "平旧仓",
+            })
+            steps.append({
+                "action": "buy" if target_contracts > 0 else "sell",
+                "amount": abs(target_contracts),
+                "reduce_only": False,
+                "reason": "开新仓",
+            })
+        else:
+            steps.append({
+                "action": "buy" if delta > 0 else "sell",
+                "amount": abs(delta),
+                "reduce_only": abs(target_contracts) < abs(cur),
+                "reason": "减仓" if abs(target_contracts) < abs(cur) else "开仓/加仓",
+            })
+        target_btc = target_contracts * self.spec.contract_size_usd / spot if spot > 0 else 0.0
+        return {
+            "instrument": self.symbol,
+            "action": steps[0]["action"] if len(steps) == 1 else "rebalance",
+            "amount": sum(step["amount"] for step in steps),
+            "amount_unit": "contracts",
+            "current_contracts": cur,
+            "target_contracts": target_contracts,
+            "target_btc": target_btc,
+            "steps": steps,
+            "reason": (
+                f"Inverse Perp: {cur:.0f} → {target_contracts:.0f} 张 "
+                f"(≈{target_btc:.4f} BTC @ {spot:,.0f})"
+            ),
+        }
+
+    def execute_plan(
+        self,
+        plan: dict | None,
+        *,
+        dry_run: bool = True,
+        order_type: str = "market",
+        limit_offset_pct: float = 0.002,
+    ) -> dict | None:
+        if plan is None:
+            return None
+        if dry_run:
+            return {
+                "dry_run": True,
+                "steps": [
+                    self._order_params(step, plan, order_type, limit_offset_pct)
+                    for step in plan.get("steps", [plan])
+                ],
+            }
+
+        api_spec = self.fetch_spec_from_api()
+        if (
+            abs(api_spec.contract_size_usd - self.spec.contract_size_usd) > 1e-12
+            or api_spec.settle_ccy != self.spec.settle_ccy
+        ):
+            raise RuntimeError(
+                f"{self.symbol} 本地规格为 {self.spec.contract_size_usd:g} {self.spec.settle_ccy}，"
+                f"交易所为 {api_spec.contract_size_usd:g} {api_spec.settle_ccy}"
+            )
+
+        pending = self.rest.private_get(
+            "private/get_open_orders_by_instrument",
+            {"instrument_name": self.symbol},
+        )
+        if pending:
+            ids = ", ".join(str(order.get("order_id", "?")) for order in pending)
+            raise RuntimeError(f"{self.symbol} 存在未完成挂单 {ids}")
+
+        confirmed_orders: list[dict] = []
+        for index, step in enumerate(plan.get("steps", [plan])):
+            params = self._order_params(step, plan, order_type, limit_offset_pct, index=index)
+            result = self.rest.private_get(f"private/{step['action']}", params)
+            confirmed_orders.append(wait_for_order_fill(
+                self.rest,
+                result,
+                timeout_seconds=self.fill_timeout_seconds,
+                poll_interval_seconds=self.fill_poll_interval_seconds,
+            ))
+
+        confirmed_contracts = self.get_position()
+        target_contracts = float(plan["target_contracts"])
+        if abs(confirmed_contracts - target_contracts) >= 1.0:
+            raise RuntimeError(
+                f"{self.symbol} 成交后仓位 {confirmed_contracts:.0f} 与目标 {target_contracts:.0f} 不一致"
+            )
+        return {
+            "orders": confirmed_orders,
+            "order": confirmed_orders[-1] if confirmed_orders else {},
+            "confirmed_contracts": confirmed_contracts,
+        }
+
+    def _order_params(
+        self,
+        step: dict,
+        plan: dict,
+        order_type: str,
+        limit_offset_pct: float,
+        *,
+        index: int = 0,
+    ) -> dict:
+        params = {
+            "instrument_name": plan["instrument"],
+            "contracts": step["amount"],
+            "type": order_type,
+            "reduce_only": bool(step.get("reduce_only", False)),
+            "label": self._order_label(step, plan, index),
+        }
+        if order_type == "limit":
+            price = self._limit_price(step["action"], limit_offset_pct)
+            if price is None:
+                raise RuntimeError(f"{self.symbol} 无有效报价，无法生成限价单")
+            params["price"] = self._round_price_to_tick(price)
+        return params
+
+    def _order_label(self, step: dict, plan: dict, index: int) -> str:
+        payload = (
+            f"{self.symbol}|{step['action']}|{step['amount']:.8f}|"
+            f"{plan['target_contracts']:.8f}|{index}"
+        )
+        digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
+        return f"{self.order_label_prefix}-{digest}"[:64]
+
+    def _round_price_to_tick(self, price: float) -> float:
+        info = self.rest.public_get(
+            "public/get_instrument",
+            {"instrument_name": self.symbol},
+        )
+        tick = float((info or {}).get("tick_size", 0.5))
+        if tick <= 0:
+            return round(price, 8)
+        return round(math.floor(price / tick + 0.5) * tick, 8)
+
+    def _limit_price(self, action: str, offset: float) -> float | None:
+        ticker = self.rest.public_get("public/ticker", {"instrument_name": self.symbol})
+        bid = ticker.get("best_bid_price")
+        ask = ticker.get("best_ask_price")
+        mark = ticker.get("mark_price") or ticker.get("index_price")
+        if action == "buy":
+            base = ask or mark
+            return float(base) * (1.0 + offset) if base else None
+        base = bid or mark
+        return float(base) * (1.0 - offset) if base else None
+
+    def fetch_spec_from_api(self) -> InversePerpSpec:
+        info = self.rest.public_get("public/get_instrument", {"instrument_name": self.symbol})
+        if not isinstance(info, dict):
+            raise RuntimeError(f"{self.symbol} 合约规格响应格式无效")
+        try:
+            contract_size = float(info["contract_size"])
+            settlement_currency = str(info["settlement_currency"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(f"{self.symbol} 合约规格缺少有效字段: {exc}") from exc
+        if contract_size <= 0 or not settlement_currency:
+            raise RuntimeError(f"{self.symbol} 合约规格数值无效")
+        return InversePerpSpec(
+            symbol=self.symbol,
+            contract_size_usd=contract_size,
+            settle_ccy=settlement_currency,
+        )
