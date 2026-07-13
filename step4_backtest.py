@@ -4,15 +4,19 @@ Step 4 — 回测（期权 mark + Inverse Perp PnL）
 
 from __future__ import annotations
 
+import logging
+
 import pandas as pd
 
 from backtest.engine import BacktestEngine, BacktestResult
-from common import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs, load_config
+from common import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs, load_config, log_setup
 from models.instruments import PERP_COL
 from models.option_math import dte_at, parse_option_symbol, theoretical_mark_btc
 from models.perp import get_perp_spec, get_perp_symbol
 from step1_data import load_cache
 from step3_substrat import run_step3
+
+logger = logging.getLogger(__name__)
 
 
 def _snapshot_spot(snap) -> float | None:
@@ -121,19 +125,20 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
         pnl["strategy_return"].mean() / pnl["strategy_return"].std() * (252 ** 0.5)
         if pnl["strategy_return"].std() > 0 else 0.0
     )
-    print(f"[Step4] Perp: inverse {spec.symbol} (${spec.contract_size_usd}/张, 结算 {spec.settle_ccy})")
-    print(f"[Step4] 回测交易日: {len(pnl)}")
-    print(f"[Step4] 期权 PnL 合计: {pnl['opt_pnl'].sum():.6f} BTC")
-    print(f"[Step4] Perp PnL 合计: {pnl['perp_pnl_btc'].sum():.6f} BTC")
+    logger.info(f"Perp: inverse {spec.symbol} (${spec.contract_size_usd}/张, 结算 {spec.settle_ccy})")
+    logger.info(f"回测交易日: {len(pnl)}")
+    logger.info(f"期权 PnL 合计: {pnl['opt_pnl'].sum():.6f} BTC")
+    logger.info(f"Perp PnL 合计: {pnl['perp_pnl_btc'].sum():.6f} BTC")
     if "perp_funding_btc" in pnl:
-        print(f"[Step4] Perp Funding 合计: {pnl['perp_funding_btc'].sum():.6f} BTC")
-    print(f"[Step4] 累计 PnL: {total_pnl:.6f} BTC")
-    print(f"[Step4] 累计收益率 (NAV): {total_return:.2%}")
-    print(f"[Step4] 最大回撤: {max_dd:.2%}")
-    print(f"[Step4] Sharpe (近似): {sharpe:.2f}")
-    print(f"[Step4] 事件账本: {LEDGER_PATH}")
+        logger.info(f"Perp Funding 合计: {pnl['perp_funding_btc'].sum():.6f} BTC")
+    logger.info(f"累计 PnL: {total_pnl:.6f} BTC")
+    logger.info(f"累计收益率 (NAV): {total_return:.2%}")
+    logger.info(f"最大回撤: {max_dd:.2%}")
+    logger.info(f"Sharpe (近似): {sharpe:.2f}")
+    logger.info(f"事件账本: {LEDGER_PATH}")
     return pnl
 
 
 if __name__ == "__main__":
+    log_setup()
     run_step4()

@@ -8,6 +8,7 @@ Step 1 — 数据准备
 
 from __future__ import annotations
 
+import logging
 import pickle
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,11 +16,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from common import CACHE_PATH, UNDERLYING_PATH, ensure_output_dirs, load_config
+from common import CACHE_PATH, UNDERLYING_PATH, ensure_output_dirs, load_config, log_setup
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.rest import DeribitRest
 from models.option_math import black_scholes_delta, black_scholes_price_btc
 from models.symbols import OptionChainSnapshot, OptionQuote
+
+logger = logging.getLogger(__name__)
 
 
 def generate_synthetic_option_chain(
@@ -189,19 +192,20 @@ def run_step1(cfg: dict | None = None) -> dict:
     if source == "deribit":
         underlying_close, snapshots = fetch_deribit_chain(cfg)
         underlying_close, snapshots = _append_history_if_compatible(underlying_close, snapshots, cfg)
-        print(f"[Step1] Deribit 期权链: {len(snapshots[0].quotes)} 合约")
+        logger.info(f"Deribit 期权链: {len(snapshots[0].quotes)} 合约")
     else:
         underlying_close, snapshots = generate_synthetic_option_chain(
             underlying=underlying,
             trading_days=cfg["data"]["trading_days"],
         )
-        print(f"[Step1] 合成数据: {len(snapshots)} 日 × {len(snapshots[0].quotes)} 合约")
+        logger.info(f"合成数据: {len(snapshots)} 日 × {len(snapshots[0].quotes)} 合约")
 
     save_cache(underlying_close, snapshots)
-    print(f"[Step1] 标的范围: {underlying_close.index[0].date()} ~ {underlying_close.index[-1].date()}")
-    print(f"[Step1] 已保存: {CACHE_PATH}")
+    logger.info(f"标的范围: {underlying_close.index[0].date()} ~ {underlying_close.index[-1].date()}")
+    logger.info(f"已保存: {CACHE_PATH}")
     return {"underlying_close": underlying_close, "snapshots": snapshots}
 
 
 if __name__ == "__main__":
+    log_setup()
     run_step1()

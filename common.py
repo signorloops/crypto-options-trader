@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,26 @@ def _deep_merge(base: dict, override: dict) -> dict:
 def validate_config(cfg: dict[str, Any]) -> None:
     """严格校验配置：schema 驱动，拒绝未知键以防 yaml 拼写错误被静默吞掉。"""
     schema.validate(cfg)
+
+
+def log_setup(level: str = "INFO", log_file: Path | None = None) -> None:
+    """配置根日志器（幂等：已有 handler 且未要求落盘时跳过）。
+
+    各模块用 ``logger = logging.getLogger(__name__)`` 即可继承配置；
+    日志格式带时间戳/级别/模块名，取代散落的 ``[Step3]/[Trade]`` print 前缀。
+    """
+    root = logging.getLogger()
+    if root.handlers and not log_file:
+        return
+    root.setLevel(level.upper())
+    formatter = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    stream = logging.StreamHandler()
+    stream.setFormatter(formatter)
+    root.addHandler(stream)
+    if log_file:
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        root.addHandler(file_handler)
 
 
 def ensure_output_dirs() -> None:

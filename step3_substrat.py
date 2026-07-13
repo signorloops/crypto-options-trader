@@ -5,6 +5,7 @@ Step 3 — Wheel 收租 + 溢价池 + 远期尾部套保
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
@@ -21,6 +22,7 @@ from common import (
     WHEEL_JOURNAL_PATH,
     ensure_output_dirs,
     load_config,
+    log_setup,
 )
 from execution.paper import PaperBroker
 from models.option_math import (
@@ -55,6 +57,8 @@ from strategy.wheel import (
     wheel_config_from_dict,
     wheel_positions,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _tail_config(cfg: dict) -> TailConfig:
@@ -791,33 +795,34 @@ def run_step3(cfg: dict | None = None) -> pd.DataFrame:
     with open(WHEEL_JOURNAL_PATH, "w", encoding="utf-8") as fh:
         json.dump(journal, fh, indent=2, ensure_ascii=False)
 
-    print("[Step3] Wheel + 尾部套保 模拟完成")
-    print(f"[Step3] 持仓 shape={positions.shape}")
-    print(f"[Step3] 策略事件账本: {STRATEGY_LEDGER_PATH}")
+    logger.info("Wheel + 尾部套保 模拟完成")
+    logger.info(f"持仓 shape={positions.shape}")
+    logger.info(f"策略事件账本: {STRATEGY_LEDGER_PATH}")
     last = journal[-1]
-    print(f"[Step3] 阶段: {last['phase']}")
-    print(f"[Step3] 溢价池: {last['premium_pool']:.4f} BTC "
+    logger.info(f"阶段: {last['phase']}")
+    logger.info(f"溢价池: {last['premium_pool']:.4f} BTC "
           f"(收 {last['premium_earned']:.4f} / 花 {last['premium_spent']:.4f})")
-    print(f"[Step3] 维持保证金: {last.get('maintenance_margin_btc', 0):.4f} BTC "
+    logger.info(f"维持保证金: {last.get('maintenance_margin_btc', 0):.4f} BTC "
           f"({last.get('mm_pct', 0):.1%} / 上限 {last.get('mm_limit_pct', 0.5):.0%})")
     if last.get("tail_symbol"):
-        print(f"[Step3] 尾部套保: {last['tail_symbol']}")
+        logger.info(f"尾部套保: {last['tail_symbol']}")
 
     for act in last.get("wheel_actions", []) + last.get("tail_actions", []):
-        print(f"  · {act}")
+        logger.info(f"  · {act}")
 
     latest = latest_target_positions(positions)
     if not latest.empty:
         spec = get_perp_spec(get_perp_symbol(cfg), cfg)
-        print("[Step3] 当前持仓:")
+        logger.info("当前持仓:")
         for sym, qty in latest.items():
             if sym == PERP_COL:
                 eq = btc_exposure_from_contracts(qty, last["spot"], spec)
-                print(f"  多 Perp {qty:.0f} 张 (≈{eq:.4f} BTC)")
+                logger.info(f"  多 Perp {qty:.0f} 张 (≈{eq:.4f} BTC)")
             else:
-                print(f"  {'卖' if qty < 0 else '买'} {abs(qty):.1f} 张 {sym}")
+                logger.info(f"  {'卖' if qty < 0 else '买'} {abs(qty):.1f} 张 {sym}")
     return positions
 
 
 if __name__ == "__main__":
+    log_setup()
     run_step3()
