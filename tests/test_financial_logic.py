@@ -894,6 +894,13 @@ class FinancialLogicTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rollover_dte"):
             validate_config(cfg)
 
+    def test_config_validation_rejects_unknown_key_as_typo(self) -> None:
+        # A misspelled YAML key must be a hard error, not silently swallowed.
+        cfg = copy.deepcopy(load_config())
+        cfg["wheel"]["min_sell_premium"] = 0.01  # typo of min_sell_premium_btc
+        with self.assertRaisesRegex(ValueError, "未知键"):
+            validate_config(cfg)
+
     def test_deribit_iv_is_always_normalized_from_percent(self) -> None:
         self.assertEqual(_normalize_iv(2.5), 0.025)
         self.assertEqual(_normalize_iv(250.0), 2.5)

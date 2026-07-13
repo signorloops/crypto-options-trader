@@ -1,0 +1,213 @@
+"""Declarative config schema + strict validation.
+
+Single source of truth for the valid config keys, their types, and constraints.
+``common.load_config`` validates every loaded config against this schema, so a
+YAML typo (e.g. ``min_sell_premium_btc`` -> ``min_sell_premium``) is a hard
+load-time error instead of being silently swallowed by a ``.get()`` fallback
+that runs the strategy on a hard-coded default nobody sees.
+
+Constraint kinds (the string after ``:`` is the value):
+  bool / str / str_nonempty     type only (str_nonempty rejects blank)
+  number                        any int/float (bool rejected)
+  positive                      > 0
+  positive_int                  > 0 integer
+  nonnegative                   >= 0
+  bounded                       [0, 1]
+  pct_lt1                       [0, 1)
+  choice:a,b,c                  one of a/b/c
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+SCHEMA: dict[str, dict[str, str]] = {
+    "deribit": {
+        "host": "str",
+        "testnet": "bool",
+        "api_key": "str",
+        "api_secret": "str",
+        "currency": "str",
+        "perp_symbol": "str",
+    },
+    "perp": {
+        "contract_size_usd": "positive",
+        "settle_ccy": "str",
+    },
+    "factor": {
+        "iv_rank_window": "positive_int",
+        "iv_rank_min": "bounded",
+        "volatile_iv_rank": "bounded",
+        "volatile_iv_jump": "nonnegative",
+        "volatile_daily_move": "nonnegative",
+    },
+    "account": {
+        "equity_btc": "positive",
+    },
+    "margin": {
+        "max_mm_pct_calm": "bounded",
+        "max_mm_pct": "bounded",                 # legacy alias
+        "max_mm_pct_volatile": "bounded",
+        "contracts_per_leg": "positive",
+        "min_contracts": "positive",
+        "contingency_btc": "nonnegative",
+        "price_shock": "nonnegative",
+        "vol_shock_up": "nonnegative",
+        "tail_mm_offset": "bounded",
+        "perp_mm_rate": "nonnegative",
+        "itm_put_mm_factor": "bounded",
+        "covered_put_spread_factor": "bounded",
+        "strangle_extra_put_factor": "bounded",  # legacy alias
+    },
+    "risk": {
+        "strict": "bool",
+    },
+    "wheel": {
+        "contracts": "positive",                 # legacy alias read by margin factory
+        "sell_mode": "choice:premium,delta",
+        "min_sell_premium_btc": "nonnegative",
+        "put_delta": "bounded",
+        "call_delta": "bounded",
+        "max_sell_delta": "bounded",
+        "weekly_dte": "positive_int",
+        "daily_max_dte": "positive_int",
+        "volatile_daily_take_profit_pct": "bounded",
+        "carcass_iv_min_pct": "nonnegative",
+        "carcass_spread_min_pct": "nonnegative",
+        "carcass_max_iv_mult": "positive",
+        "trend_lookback": "positive_int",
+        "perp_size_btc": "nonnegative",
+    },
+    "tail": {
+        "enabled": "bool",
+        "put_delta": "bounded",
+        "call_delta": "bounded",
+        "far_dte": "positive_int",
+        "rollover_dte": "positive_int",
+        "roll_max_spread_pct": "nonnegative",
+        "min_premium_btc": "nonnegative",
+        "premium_pct_to_tail": "bounded",
+        "force_hedge_on_short_put": "bool",
+    },
+    "execution": {
+        "dry_run": "bool",
+        "order_type": "choice:limit,market",
+        "limit_offset_pct": "pct_lt1",
+        "perp_order_type": "choice:limit,market",
+        "perp_limit_offset_pct": "pct_lt1",
+        "min_order_value": "nonnegative",
+        "rebalance_threshold": "nonnegative",
+        "fill_timeout_seconds": "nonnegative",
+        "fill_poll_interval_seconds": "nonnegative",
+        "order_label_prefix": "str_nonempty",
+        "one_decision_per_day": "bool",
+    },
+    "backtest": {
+        "option_fee_btc_per_contract": "nonnegative",
+        "option_slippage_pct": "pct_lt1",
+        "perp_funding_rate_daily": "number",
+    },
+    "data": {
+        "source": "choice:synthetic,deribit",
+        "trading_days": "positive_int",
+        "append_history": "bool",
+        "max_history_days": "positive_int",
+        "deribit_currency": "str",
+    },
+}
+
+REQUIRED_SECTIONS = set(SCHEMA)
+ALLOWED_SECTIONS = set(SCHEMA) | {"universe"}
+
+
+class ConfigError(ValueError):
+    """配置校验错误（ValueError 子类，保持既有 except ValueError 兼容）。"""
+
+
+def _as_number(path: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{path} 必须是数值，实为 {type(value).__name__}")
+    return float(value)
+
+
+def _check_constraint(path: str, value: Any, kind: str) -> None:
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ConfigError(f"{path} 必须是布尔")
+        return
+    if kind == "str":
+        if not isinstance(value, str):
+            raise ConfigError(f"{path} 必须是字符串")
+        return
+    if kind == "str_nonempty":
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{path} 必须是非空字符串")
+        return
+    if kind.startswith("choice:"):
+        allowed = kind.split(":", 1)[1].split(",")
+        if value not in allowed:
+            raise ConfigError(f"{path} 必须是 {allowed} 之一，实为 {value!r}")
+        return
+
+    number = _as_number(path, value)
+    if kind == "number":
+        return
+    if kind == "positive":
+        if not number > 0:
+            raise ConfigError(f"{path} 必须大于 0")
+    elif kind == "positive_int":
+        if not number > 0:
+            raise ConfigError(f"{path} 必须大于 0")
+        if not number.is_integer():
+            raise ConfigError(f"{path} 必须是整数")
+    elif kind == "nonnegative":
+        if not number >= 0:
+            raise ConfigError(f"{path} 不能为负数")
+    elif kind == "bounded":
+        if not 0.0 <= number <= 1.0:
+            raise ConfigError(f"{path} 必须在 [0, 1] 范围")
+    elif kind == "pct_lt1":
+        if not 0.0 <= number < 1.0:
+            raise ConfigError(f"{path} 必须在 [0, 1) 范围")
+
+
+def validate(cfg: dict[str, Any]) -> None:
+    """Strictly validate a loaded config dict against SCHEMA."""
+    missing = sorted(REQUIRED_SECTIONS - set(cfg))
+    if missing:
+        raise ConfigError(f"配置缺少 section: {', '.join(missing)}")
+    for section in REQUIRED_SECTIONS:
+        if not isinstance(cfg[section], dict):
+            raise ConfigError(f"配置 {section} 必须是 mapping")
+
+    universe = cfg.get("universe")
+    if (
+        not isinstance(universe, list)
+        or not universe
+        or not all(isinstance(x, str) and x.strip() for x in universe)
+    ):
+        raise ConfigError("配置 universe 必须是非空字符串列表")
+
+    unknown_sections = sorted(set(cfg) - ALLOWED_SECTIONS)
+    if unknown_sections:
+        raise ConfigError(f"未知配置 section: {unknown_sections}")
+
+    # Unknown-key (typo) detection + per-key type/range checks.
+    for section, keys in SCHEMA.items():
+        section_cfg = cfg[section]
+        if not isinstance(section_cfg, dict):
+            continue
+        unknown = sorted(set(section_cfg) - set(keys))
+        if unknown:
+            raise ConfigError(
+                f"{section} 下有未知键（可能拼写错误）: {unknown}"
+            )
+        for key, kind in keys.items():
+            if key in section_cfg:
+                _check_constraint(f"{section}.{key}", section_cfg[key], kind)
+
+    # Cross-field relationship.
+    rollover = _as_number("tail.rollover_dte", cfg["tail"]["rollover_dte"])
+    far = _as_number("tail.far_dte", cfg["tail"]["far_dte"])
+    if rollover >= far:
+        raise ConfigError("tail.rollover_dte 必须小于 tail.far_dte")

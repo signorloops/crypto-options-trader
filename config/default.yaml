@@ -52,7 +52,6 @@ wheel:
   carcass_max_iv_mult: 3.0
   trend_lookback: 10
   perp_size_btc: 1.0
-  assignment_buffer: 0.02
 
 tail:
   enabled: true
