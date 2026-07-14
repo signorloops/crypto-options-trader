@@ -19,7 +19,9 @@ def _delta_limited_pool(
 ) -> list[OptionQuote]:
     quoted = [quote for quote in quotes if quote.delta is not None]
     if not quoted:
-        return quotes
+        # fail-closed：无任何 delta 时不能放宽 max_delta，否则 premium / premium_only
+        # 模式会 max(mark) 选到最深 ITM 腿——高 IV + 薄盘口（捡尸体）恰是最危险场景。
+        return []
     return [quote for quote in quoted if abs(quote.delta or 0.0) <= abs(max_delta)]
 
 

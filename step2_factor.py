@@ -103,7 +103,9 @@ def run_step2(cfg: dict | None = None) -> pd.DataFrame:
     logger.info(f"IV rank 均值: {mean_rank_text}")
     logger.info(f"可卖日占比: {gate.mean():.1%} (iv_rank >= {factor_cfg.get('iv_rank_min', 0.30):.0%})")
     wheel_cfg = cfg.get("wheel", {})
-    logger.info(f"急剧波动日: {n_vol} 天 ({n_vol/len(regime):.1%}) → 日权+周期权，日权 ≥{wheel_cfg.get('volatile_daily_take_profit_pct',0.8):.0%} 止盈")
+    total_days = len(regime)
+    vol_pct = f"{n_vol / total_days:.1%}" if total_days else "N/A"
+    logger.info(f"急剧波动日: {n_vol} 天 ({vol_pct}) → 日权+周期权，日权 ≥{wheel_cfg.get('volatile_daily_take_profit_pct',0.8):.0%} 止盈")
     logger.info(f"平时 → 周期权 ~{wheel_cfg.get('weekly_dte',7)}D，权利金 ≥{wheel_cfg.get('min_sell_premium_btc',0.01)} BTC")
     logger.info(f"因子已保存: {FACTOR_PATH}")
     return factor_df

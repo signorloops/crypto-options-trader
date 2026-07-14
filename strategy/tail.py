@@ -52,11 +52,9 @@ def choose_tail_side(exp: PortfolioExposure) -> str | None:
     """
     if exp.has_short_put or exp.has_long_perp:
         return "P"
-    if exp.has_short_call and not exp.has_long_perp:
+    if exp.has_short_call:
+        # 走到这里 has_long_perp 必为 False（否则上一条已返回 P），即纯裸卖 Call → 买 Call。
         return "C"
-    if exp.has_short_call and exp.has_long_perp:
-        # Covered Call：底层有多头，尾部仍优先 Put（防崩盘）
-        return "P"
     return None
 
 

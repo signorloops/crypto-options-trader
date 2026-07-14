@@ -82,6 +82,30 @@ class WheelStrategyTest(unittest.TestCase):
 
         self.assertIsNone(selected)
 
+    def test_max_sell_delta_fails_closed_when_no_deltas(self) -> None:
+        # 薄盘口近到期合约常缺 delta。旧实现此时丢弃 max_delta 过滤、max(mark) 选到
+        # 最深 ITM 腿（高 IV 薄盘口恰是最危险场景）；现在应 fail-closed 返回 None。
+        quote = OptionQuote(
+            "BTC-260717-100000-P",
+            "BTC",
+            "20260717",
+            100_000,
+            "P",
+            mark_price=0.20,
+            delta=None,
+            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+        )
+
+        for mode in ("premium", "premium_only"):
+            selected = pick_sell_leg(
+                [quote],
+                "P",
+                mode=mode,
+                min_premium_btc=0.01,
+                max_delta=0.35,
+            )
+            self.assertIsNone(selected, f"mode={mode} 不应在缺 delta 时放宽 max_delta")
+
     def test_margin_refreshes_open_leg_with_current_quote(self) -> None:
         entry = OptionQuote(
             "BTC-260717-100000-P",

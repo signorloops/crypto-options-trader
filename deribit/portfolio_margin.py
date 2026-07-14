@@ -47,6 +47,9 @@ def simulate_portfolio_mm(
             "private/simulate_portfolio",
             {
                 "currency": currency,
+                # add_positions=False：模拟目标组合自身的 MM，而非叠加到当前实际持仓。
+                # 默认 true 会把 simulated_positions 加到现有仓位上算 MM，导致实盘 MM 高估、误拦合法调仓。
+                "add_positions": False,
                 "simulated_positions": simulated_positions,
             },
         )

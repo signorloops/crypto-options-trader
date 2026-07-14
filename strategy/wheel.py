@@ -572,7 +572,8 @@ def _open_new_short_legs(
     iv_rank: float,
     price_history: pd.Series | None,
 ) -> list[str]:
-    if iv_rank < context.config.iv_rank_min:
+    # NaN 安全：nan < min 为 False 会错误放行卖单；改用 not (>= min)，让缺失信号也阻断开仓。
+    if not (iv_rank >= context.config.iv_rank_min):
         return []
     return (
         _sell_regular_candidates(context)

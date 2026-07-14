@@ -22,6 +22,11 @@ _RETRY = Retry(
     status_forcelist=[429],
     allowed_methods=None,
     respect_retry_after_header=True,
+    # 读超时/other 错误具歧义（订单可能已被撮合），绝不在传输层自动重试——
+    # 否则会对非幂等的下单 GET（private/buy|sell）重发导致重复成交/孤儿挂单。
+    # 仅 429（未到撮合引擎）与连接错误（未到达服务端）在此重试是安全的。
+    read=0,
+    other=0,
 )
 
 

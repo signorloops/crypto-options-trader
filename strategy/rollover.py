@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from models.symbols import OptionChainSnapshot, OptionQuote
+from models.symbols import OptionQuote
 
 
 def quote_spread_pct(q: OptionQuote) -> float:
@@ -16,7 +16,6 @@ def quote_spread_pct(q: OptionQuote) -> float:
 def should_roll_tail(
     current: OptionQuote,
     candidate: OptionQuote,
-    snap: OptionChainSnapshot,
     premium_balance: float,
     roll_cost: float,
     *,

@@ -355,7 +355,6 @@ def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> N
     ok, reason = should_roll_tail(
         roll_current,
         candidate,
-        context.snapshot,
         context.state.premium.balance_btc + old_value,
         roll_cost,
         max_spread_pct=context.raw_config.get("tail", {}).get("roll_max_spread_pct", 0.12),

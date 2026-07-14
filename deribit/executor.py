@@ -99,17 +99,28 @@ class OptionsRebalancer:
         )
         return list(result or [])
 
-    def _mid_price(self, instrument: str) -> float | None:
+    def _book(self, instrument: str) -> tuple[float | None, float | None, float | None]:
+        """拉 public/ticker 得到 (bid, ask, mark)；缺失字段为 None，调用失败全 None。"""
         try:
             ticker = self.rest.public_get("public/ticker", {"instrument_name": instrument})
-            bid = ticker.get("best_bid_price")
-            ask = ticker.get("best_ask_price")
-            mark = ticker.get("mark_price")
-            if bid and ask and bid > 0 and ask > 0:
-                return (float(bid) + float(ask)) / 2
-            return float(mark) if mark else None
         except RuntimeError:
-            return None
+            return None, None, None
+        bid = ticker.get("best_bid_price")
+        ask = ticker.get("best_ask_price")
+        mark = ticker.get("mark_price")
+        return (
+            float(bid) if bid else None,
+            float(ask) if ask else None,
+            float(mark) if mark else None,
+        )
+
+    @staticmethod
+    def _mid_from_book(
+        bid: float | None, ask: float | None, mark: float | None,
+    ) -> float | None:
+        if bid and ask and bid > 0 and ask > 0:
+            return (bid + ask) / 2
+        return mark
 
     def _instrument_rules(self, instrument: str, price: float) -> tuple[float, float]:
         try:
@@ -161,6 +172,8 @@ class OptionsRebalancer:
         label: str,
         is_close: bool,
         mid: float,
+        bid: float | None,
+        ask: float | None,
         min_amount: float,
         tick: float,
         threshold: float,
@@ -178,7 +191,14 @@ class OptionsRebalancer:
         limit_price = None
         if self.order_type == "limit":
             offset = self.limit_offset_pct
-            raw_price = mid * (1 + offset) if action == "buy" else mid * (1 - offset)
+            # 可成交限价：买挂到卖一(ask)之上、卖挂到买一(bid)之下（对齐 perp._limit_price
+            # 用 ask/bid-or-mark）。用 mid 会让宽价差 OTM 期权——Wheel 的核心产品——
+            # 静默挂在簿内、15s 超时取消、整轮调仓 break。
+            if action == "buy":
+                ref = ask if (ask and ask > 0) else mid
+            else:
+                ref = bid if (bid and bid > 0) else mid
+            raw_price = ref * (1 + offset) if action == "buy" else ref * (1 - offset)
             limit_price = self._round_price(raw_price, tick, action)
         return OrderPlan(
             instrument=symbol,
@@ -215,7 +235,8 @@ class OptionsRebalancer:
         if abs(target - current) < threshold:
             return [], []
 
-        mid = self._mid_price(symbol)
+        bid, ask, mark = self._book(symbol)
+        mid = self._mid_from_book(bid, ask, mark)
         if mid is None:
             return [], [f"跳过 {symbol}: 无有效报价"]
 
@@ -231,6 +252,8 @@ class OptionsRebalancer:
                 label=label,
                 is_close=is_close,
                 mid=mid,
+                bid=bid,
+                ask=ask,
                 min_amount=min_amount,
                 tick=tick,
                 threshold=threshold,

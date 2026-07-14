@@ -164,6 +164,9 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertEqual(converted["BTC-PERPETUAL"], 10_000.0)
         self.assertEqual(mm, 0.12)
         self.assertEqual(rest.params["simulated_positions"], converted)
+        # 必须显式 add_positions=False：否则 Deribit 把 simulated_positions 叠加到
+        # 当前实际持仓上算 MM，导致实盘保证金系统性高估、误拦合法调仓。
+        self.assertIs(rest.params["add_positions"], False)
 
     def test_options_rebalancer_does_not_treat_open_order_as_filled(self) -> None:
         class FakeRest:
@@ -358,6 +361,51 @@ class DeribitExecutionTest(unittest.TestCase):
                 timeout_seconds=0.0,
                 poll_interval_seconds=0.0,
             )
+
+    def test_rest_retry_does_not_retry_read_or_other_errors(self) -> None:
+        # 读超时/other 错误具歧义（订单可能已被撮合），必须立即抛出由调用方对账，
+        # 不得在传输层重试——否则会对非幂等的下单 GET（private/buy|sell）重发导致重复成交。
+        from deribit.rest import _RETRY
+
+        self.assertEqual(_RETRY.read, 0)
+        self.assertEqual(_RETRY.other, 0)
+
+    def test_options_rebalancer_limit_price_is_marketable_on_wide_spread(self) -> None:
+        # 宽价差 OTM 期权（Wheel 核心产品）：限价必须可成交——卖 ≤ best_bid、买 ≥ best_ask。
+        # 旧实现用 mid±offset 会让限价静默挂在簿内、15s 超时取消、整轮调仓 break。
+        class FakeRest:
+            def private_get(self, method, params):
+                if method == "private/get_account_summary":
+                    return {"equity": 1.0}
+                if method == "private/get_positions":
+                    return []
+                raise RuntimeError(method)
+
+            def public_get(self, method, params):
+                if method == "public/get_instrument":
+                    return {"min_trade_amount": 0.1, "tick_size": 0.0005}
+                return {"best_bid_price": 0.0040, "best_ask_price": 0.0060, "mark_price": 0.0050}
+
+        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
+        rebalancer.rest = FakeRest()
+        rebalancer.currency = "BTC"
+        rebalancer.dry_run = True
+        rebalancer.order_type = "limit"
+        rebalancer.limit_offset_pct = 0.02
+        rebalancer.min_order_value = 0.0
+        rebalancer.rebalance_threshold = 0.0
+        rebalancer.order_label_prefix = "test"
+
+        sell_plan = rebalancer.plan_rebalance({"BTC-260717-80000-P": -1.0})
+        buy_plan = rebalancer.plan_rebalance({"BTC-260717-120000-C": 1.0})
+
+        self.assertEqual(len(sell_plan.orders), 1)
+        self.assertEqual(sell_plan.orders[0].action, "sell")
+        self.assertLessEqual(sell_plan.orders[0].limit_price, 0.0040)  # ≤ best_bid → 可成交
+
+        self.assertEqual(len(buy_plan.orders), 1)
+        self.assertEqual(buy_plan.orders[0].action, "buy")
+        self.assertGreaterEqual(buy_plan.orders[0].limit_price, 0.0060)  # ≥ best_ask → 可成交
 
 
 if __name__ == "__main__":
