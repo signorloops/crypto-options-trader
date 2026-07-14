@@ -34,8 +34,21 @@ def compute_iv_series(snapshots: list[OptionChainSnapshot], underlying_close: pd
     iv_values, dates = [], []
     for snap in snapshots:
         date = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
-        spot = underlying_close.loc[date, underlying] if date in underlying_close.index else underlying_close.iloc[-1, 0]
-        iv = atm_iv_from_snapshot(snap, float(spot))
+        if date in underlying_close.index:
+            spot = float(underlying_close.loc[date, underlying])
+        else:
+            # 日期不在价格索引（时区/缺口/重复）：用最近的前一个收盘价（as-of），不用 iloc[-1]
+            # （后者可能是远未来价，会选错 ATM 行权价、污染 IV 历史），并告警。
+            idx = underlying_close.index.searchsorted(date, side="right") - 1
+            if idx < 0:
+                logger.warning("快照 %s 早于所有收盘价，跳过", date.date())
+                continue
+            spot = float(underlying_close.iloc[idx, 0])
+            logger.warning(
+                "快照 %s 不在价格索引，回退到最近收盘价 %s",
+                date.date(), underlying_close.index[idx].date(),
+            )
+        iv = atm_iv_from_snapshot(snap, spot)
         if iv is not None:
             iv_values.append(iv)
             dates.append(date)
@@ -43,12 +56,15 @@ def compute_iv_series(snapshots: list[OptionChainSnapshot], underlying_close: pd
 
 
 def iv_rank_factor(iv_series: pd.Series, window: int = 20) -> pd.Series:
+    # 滚动分位（"严格小于当前值的占比"）——作为 IV Rank 的可调代理，非标准 (cur-low)/(high-low)。
     def _rank(x):
         if len(x) < 2:
             return 0.5
         cur = x.iloc[-1]
         return (x < cur).sum() / (len(x) - 1)
-    return iv_series.rolling(window, min_periods=2).apply(_rank, raw=False)
+    # min_periods 至少半窗口：min_periods=2 会让序列开头两点产生退化 0/1，
+    # 单日上跳即判 volatile 并触发卖单门控；提高门槛让历史不足时 fail-closed（NaN→不开卖）。
+    return iv_series.rolling(window, min_periods=max(window // 2, 2)).apply(_rank, raw=False)
 
 
 def sell_gate(iv_rank: pd.Series, min_rank: float) -> pd.Series:

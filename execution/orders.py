@@ -8,6 +8,69 @@ from typing import Any
 TERMINAL_FAILURE_STATES = {"cancelled", "rejected"}
 
 
+class OrderNotConfirmed(RuntimeError):
+    """Order reached a known-clean terminal state (cancelled on timeout, or after
+    persistent transient poll failures) but was not confirmed 'filled'.
+
+    Distinct from a hard failure so callers can SKIP the leg instead of aborting
+    the whole multi-leg rebalance — the 'filled or cancelled' contract is already
+    satisfied (we cancelled). A RuntimeError subclass for back-compat with
+    ``except RuntimeError`` callers that have not been updated.
+    """
+
+
+def _try_cancel(rest, order_id: Any) -> None:
+    """Cancel an order. Raise RuntimeError (preserving the 自动取消失败 wording) if the
+    cancel itself fails — a failed cancel is genuinely unrecoverable (the order may
+    still be live), not a clean skip, so callers must abort rather than continue."""
+    try:
+        rest.private_get("private/cancel", {"order_id": order_id})
+    except RuntimeError as exc:
+        raise RuntimeError(f"订单 {order_id} 自动取消失败: {exc}") from exc
+
+
+def reconcile_after_transient(
+    rest,
+    *,
+    instrument: str,
+    order_id: Any = None,
+    label: str | None = None,
+) -> list[str]:
+    """Best-effort reconcile after an ambiguous TransientError.
+
+    A read timeout / 5xx on submit means the order may have landed without us
+    capturing an order_id. Honor the 'limit orders must reach filled or cancelled'
+    contract: if order_id is known, cancel it directly; otherwise scan open orders
+    for the instrument and cancel any matching our deterministic order label.
+
+    Never raises — returns the order_ids it believes it cancelled.
+    """
+    targets: list[str] = []
+    if order_id:
+        targets.append(str(order_id))
+    if label:
+        try:
+            open_orders = rest.private_get(
+                "private/get_open_orders_by_instrument",
+                {"instrument_name": instrument},
+            ) or []
+        except RuntimeError:
+            open_orders = []
+        for order in open_orders:
+            if isinstance(order, dict) and order.get("label") == label and order.get("order_id"):
+                oid = str(order["order_id"])
+                if oid not in targets:
+                    targets.append(oid)
+    cancelled: list[str] = []
+    for oid in targets:
+        try:
+            rest.private_get("private/cancel", {"order_id": oid})
+            cancelled.append(oid)
+        except RuntimeError:
+            pass
+    return cancelled
+
+
 def wait_for_order_fill(
     rest,
     result: dict[str, Any] | None,
@@ -15,8 +78,16 @@ def wait_for_order_fill(
     timeout_seconds: float,
     poll_interval_seconds: float,
     cancel_on_timeout: bool = True,
+    poll_error_retries: int = 3,
 ) -> dict[str, Any]:
-    """Wait until an accepted Deribit order is filled or fail closed."""
+    """Wait until an accepted Deribit order is filled or fail closed.
+
+    Honors the 'filled or cancelled' contract: on timeout the order is cancelled
+    then OrderNotConfirmed is raised; transient get_order_state failures are
+    retried a bounded number of times and, if persistent, the order is cancelled
+    then OrderNotConfirmed is raised. Only a failed cancel raises a plain
+    RuntimeError (unrecoverable — the order may still be live).
+    """
     order = (result or {}).get("order") or {}
     order_id = order.get("order_id")
     if not order_id:
@@ -29,10 +100,23 @@ def wait_for_order_fill(
         raise RuntimeError(f"订单 {order_id} 状态为 {state}")
 
     deadline = time.monotonic() + max(timeout_seconds, 0.0)
+    poll_errors = 0
     while time.monotonic() < deadline:
         if poll_interval_seconds > 0:
             time.sleep(poll_interval_seconds)
-        current = rest.private_get("private/get_order_state", {"order_id": order_id})
+        try:
+            current = rest.private_get("private/get_order_state", {"order_id": order_id})
+        except RuntimeError:
+            # 轮询本身瞬时失败：订单状态未知。重试若干次；持续失败则主动取消
+            # （我们持有 order_id）以满足「成交或取消」，再以 OrderNotConfirmed 上抛。
+            poll_errors += 1
+            if poll_errors >= poll_error_retries:
+                _try_cancel(rest, order_id)
+                raise OrderNotConfirmed(
+                    f"订单 {order_id} 轮询连续 {poll_errors} 次失败，已尝试取消；成交状态未确认"
+                )
+            continue
+        poll_errors = 0
         state = str((current or {}).get("order_state", "")).lower()
         if state == "filled":
             return current
@@ -40,10 +124,5 @@ def wait_for_order_fill(
             raise RuntimeError(f"订单 {order_id} 状态为 {state}")
 
     if cancel_on_timeout:
-        try:
-            rest.private_get("private/cancel", {"order_id": order_id})
-        except RuntimeError as exc:
-            raise RuntimeError(
-                f"订单 {order_id} 在 {timeout_seconds:g}s 内未成交，且自动取消失败: {exc}"
-            ) from exc
-    raise RuntimeError(f"订单 {order_id} 在 {timeout_seconds:g}s 内未成交")
+        _try_cancel(rest, order_id)
+    raise OrderNotConfirmed(f"订单 {order_id} 在 {timeout_seconds:g}s 内未成交")

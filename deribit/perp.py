@@ -6,7 +6,7 @@ import hashlib
 import math
 
 from deribit.rest import DeribitRest
-from execution.orders import wait_for_order_fill
+from execution.orders import reconcile_after_transient, wait_for_order_fill
 from models.perp import (
     PERP_INSTRUMENT,
     InversePerpSpec,
@@ -141,13 +141,25 @@ class PerpExecutor:
         confirmed_orders: list[dict] = []
         for index, step in enumerate(plan.get("steps", [plan])):
             params = self._order_params(step, plan, order_type, limit_offset_pct, index=index)
-            result = self.rest.private_get(f"private/{step['action']}", params)
-            confirmed_orders.append(wait_for_order_fill(
-                self.rest,
-                result,
-                timeout_seconds=self.fill_timeout_seconds,
-                poll_interval_seconds=self.fill_poll_interval_seconds,
-            ))
+            try:
+                result = self.rest.private_get(f"private/{step['action']}", params)
+                confirmed_orders.append(wait_for_order_fill(
+                    self.rest,
+                    result,
+                    timeout_seconds=self.fill_timeout_seconds,
+                    poll_interval_seconds=self.fill_poll_interval_seconds,
+                ))
+            except RuntimeError as exc:
+                # 提交/轮询瞬时错误：永续订单可能已落地。按 label 对账取消该 instrument
+                # 下可能存在的挂单，避免孤儿单，再上抛由调用方记 partial。
+                cancelled = reconcile_after_transient(
+                    self.rest, instrument=self.symbol, label=params.get("label"),
+                )
+                if cancelled:
+                    raise RuntimeError(
+                        f"{self.symbol} 步骤瞬时错误，已取消可能落地的挂单 {cancelled}: {exc}"
+                    ) from exc
+                raise
 
         confirmed_contracts = self.get_position()
         target_contracts = float(plan["target_contracts"])

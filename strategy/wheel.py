@@ -167,10 +167,18 @@ def _settle_expired_legs(
     actions: list[StrategyAction],
 ) -> list[str]:
     logs: list[str] = []
-    for leg in list(st.shorts):
-        if dte_at(leg.quote.expiry_str, date) > 0:
-            continue
+    expired = [leg for leg in st.shorts if dte_at(leg.quote.expiry_str, date) <= 0]
+    if not expired:
+        return logs
 
+    # 用结算前的 perp 状态决定生命周期，避免逐腿交替开/平导致的顺序依赖
+    # （同日周 Put + 周 Call 都 ITM 时，结果曾随 st.shorts 插入顺序而变）。
+    pre_perp = st.perp_contracts
+    put_takeover: tuple[ShortLeg, float] | None = None   # 周 Put ITM 且结算前无 Perp → 开仓
+    call_close_settle: float | None = None               # 周 Call ITM 且结算前有 Perp → 平仓
+
+    # Phase 1：批量现金结算所有到期腿，记录唯一的 perp 转移意图。
+    for leg in expired:
         payoff = option_payoff_btc(spot, leg.quote.strike, leg.option_type)
         settlement = payoff * leg.contracts
         if settlement > 0:
@@ -187,45 +195,52 @@ def _settle_expired_legs(
             metadata={"option_type": leg.option_type, "tenor": leg.tenor, "strike": leg.quote.strike},
         ))
 
-        tag = "日权" if leg.tenor == "daily" else "周期权"
         itm = settlement > 0
-        if leg.tenor == "weekly" and leg.option_type == "P" and itm and st.perp_contracts <= 0:
-            st.perp_contracts = contracts_for_btc_exposure(spot, cfg.perp_size_btc, spec)
-            st.basis_strike = leg.quote.strike
-            actions.append(StrategyAction(
-                date=ds,
-                action_type=StrategyActionType.PERP_REBALANCE,
-                symbol=PERP_COL,
-                quantity_delta=st.perp_contracts,
-                target_quantity=st.perp_contracts,
-                reason="weekly_put_itm_takeover",
-                metadata={"basis_strike": st.basis_strike, "spot": spot},
-            ))
-            logs.append(
-                f"周期 Put 到期 ITM 现金结算 {settlement:.4f} BTC "
-                f"→ 多 Perp {st.perp_contracts:.0f} 张 (basis {st.basis_strike:.0f})"
-            )
-        elif leg.tenor == "weekly" and leg.option_type == "C" and itm and st.perp_contracts > 0:
-            old_perp = st.perp_contracts
-            st.perp_contracts = 0.0
-            st.basis_strike = 0.0
-            actions.append(StrategyAction(
-                date=ds,
-                action_type=StrategyActionType.PERP_REBALANCE,
-                symbol=PERP_COL,
-                quantity_delta=-old_perp,
-                target_quantity=0.0,
-                reason="weekly_call_itm_close_perp",
-                metadata={"spot": spot},
-            ))
-            logs.append(
-                f"周期 Call 到期 ITM 现金结算 {settlement:.4f} BTC → 平 Perp，回到 CASH"
-            )
+        if leg.tenor == "weekly" and leg.option_type == "P" and itm and pre_perp <= 0:
+            put_takeover = (leg, settlement)
+        elif leg.tenor == "weekly" and leg.option_type == "C" and itm and pre_perp > 0:
+            call_close_settle = settlement
         else:
+            tag = "日权" if leg.tenor == "daily" else "周期权"
             state = "ITM" if itm else "OTM"
             logs.append(f"{tag} {leg.option_type} {leg.quote.raw_symbol} 到期 {state}，现金结算 {settlement:.4f} BTC")
-
         _remove_leg(st, leg)
+
+    # Phase 2：据结算前状态一次性施加 perp 转移——call 平仓（持 Perp → CASH）优先于 put 开仓。
+    if call_close_settle is not None and pre_perp > 0:
+        old_perp = pre_perp
+        st.perp_contracts = 0.0
+        st.basis_strike = 0.0
+        actions.append(StrategyAction(
+            date=ds,
+            action_type=StrategyActionType.PERP_REBALANCE,
+            symbol=PERP_COL,
+            quantity_delta=-old_perp,
+            target_quantity=0.0,
+            reason="weekly_call_itm_close_perp",
+            metadata={"spot": spot},
+        ))
+        logs.append(
+            f"周期 Call 到期 ITM 现金结算 {call_close_settle:.4f} BTC → 平 Perp，回到 CASH"
+        )
+    elif put_takeover is not None and pre_perp <= 0:
+        leg, settlement = put_takeover
+        st.perp_contracts = contracts_for_btc_exposure(spot, cfg.perp_size_btc, spec)
+        st.basis_strike = leg.quote.strike
+        actions.append(StrategyAction(
+            date=ds,
+            action_type=StrategyActionType.PERP_REBALANCE,
+            symbol=PERP_COL,
+            quantity_delta=st.perp_contracts,
+            target_quantity=st.perp_contracts,
+            reason="weekly_put_itm_takeover",
+            metadata={"basis_strike": st.basis_strike, "spot": spot},
+        ))
+        logs.append(
+            f"周期 Put 到期 ITM 现金结算 {settlement:.4f} BTC "
+            f"→ 多 Perp {st.perp_contracts:.0f} 张 (basis {st.basis_strike:.0f})"
+        )
+
     return logs
 
 
@@ -496,10 +511,11 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
         )
         if quote is None:
             continue
+        # 备兑约束：持有多头 Perp 时卖 Call，行权价不得低于接货成本 basis_strike，
+        # 否则把上行封顶在成本之下（锁定亏损区间）。日权/周期权同样适用。
         covered_call_below_basis = (
             option_type == "C"
             and st.perp_contracts > 0
-            and tenor == "weekly"
             and quote.strike < st.basis_strike
         )
         if covered_call_below_basis:

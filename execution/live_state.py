@@ -65,3 +65,27 @@ def positions_match(
             continue
         mismatches.append(f"{symbol}: state={exp_qty:+g}, exchange={act_qty:+g}")
     return not mismatches, mismatches
+
+
+def position_residuals(
+    expected: dict[str, float],
+    actual: dict[str, float],
+    *,
+    option_tolerance: float = 0.1,
+    perp_tolerance: float = 1.0,
+) -> list[str]:
+    """Within-tolerance but non-zero residuals — fills accepted as 'matched' that
+    aren't exact. Surfacing these prevents an orphan/overshoot fill from being
+    silently absorbed as a clean 'confirmed' (e.g. an untracked order that later
+    filled a few extra tenths of a contract)."""
+    residuals: list[str] = []
+    for symbol in sorted(set(expected) | set(actual)):
+        exp_qty = float(expected.get(symbol, 0.0))
+        act_qty = float(actual.get(symbol, 0.0))
+        diff = abs(act_qty - exp_qty)
+        if diff <= 0:
+            continue
+        tolerance = perp_tolerance if symbol == PERP_COL else option_tolerance
+        if diff < tolerance:
+            residuals.append(f"{symbol}: 残差 {act_qty - exp_qty:+g} (容差 {tolerance:g} 内)")
+    return residuals

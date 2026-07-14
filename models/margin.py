@@ -25,8 +25,10 @@ class MarginConfig:
     vol_shock_up: float = 0.45
     tail_mm_offset: float = 0.35
     perp_mm_rate: float = 0.01
-    itm_put_mm_factor: float = 0.45          # ITM 卖 Put 按 -F 计，MM 打折
-    covered_put_spread_factor: float = 0.15  # 已有 ITM 卖 Put（≈-F）再卖 Put，PM 按备兑/价差计
+    itm_put_mm_factor: float = 0.45          # ITM 卖 Put ≈ +F（多头远期），MM 折价近似
+    # covered_put_spread_factor 已废弃：两个 short put 同为 +delta、不互为对冲，
+    # 原「价差备兑」打折会把保证金低估约 18x。保留字段仅为 account.yaml 向后兼容。
+    covered_put_spread_factor: float = 0.15
 
     def max_mm_pct_for(self, regime: str = "normal") -> float:
         if regime == "volatile":
@@ -61,13 +63,6 @@ def _is_itm_put(quote: OptionQuote, spot: float) -> bool:
     return quote.option_type == "P" and spot < quote.strike
 
 
-def _itm_put_contracts(shorts: list["ShortLegRef"], spot: float) -> float:
-    return sum(
-        leg.contracts for leg in shorts
-        if _is_itm_put(leg.quote, spot)
-    )
-
-
 def _short_option_stress_mm(
     quote: OptionQuote,
     spot: float,
@@ -79,19 +74,9 @@ def _short_option_stress_mm(
     if mark <= 0 or contracts <= 0:
         return 0.0
 
-    shorts = shorts or []
-    itm_put_cap = _itm_put_contracts(shorts, spot)
-
     if quote.option_type == "P" and _is_itm_put(quote, spot):
         base = _stress_core(quote, spot, contracts, mc)
         return base * mc.itm_put_mm_factor
-
-    if quote.option_type == "P" and itm_put_cap > 0:
-        covered = min(contracts, itm_put_cap)
-        wing = max(contracts - covered, 0.0)
-        wing_mm = _stress_core(quote, spot, wing, mc) if wing > 0 else 0.0
-        cov_mm = covered * mc.contingency_btc * mc.covered_put_spread_factor
-        return wing_mm + cov_mm
 
     return _stress_core(quote, spot, contracts, mc)
 

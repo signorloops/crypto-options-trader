@@ -407,6 +407,47 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertEqual(buy_plan.orders[0].action, "buy")
         self.assertGreaterEqual(buy_plan.orders[0].limit_price, 0.0060)  # ≥ best_ask → 可成交
 
+    def test_wait_for_order_fill_clean_timeout_raises_order_not_confirmed(self) -> None:
+        # 超时后已成功取消 = 已知干净终态（非 filled）：抛 OrderNotConfirmed 而非 RuntimeError，
+        # 让调用方跳过该腿而非中止整轮。「成交或取消」契约已满足（取消了）。
+        from execution.orders import OrderNotConfirmed
+
+        class FakeRest:
+            def private_get(self, method, params):
+                if method == "private/cancel":
+                    return {"order_id": "open-1"}
+                raise RuntimeError(method)
+
+        with self.assertRaises(OrderNotConfirmed):
+            wait_for_order_fill(
+                FakeRest(),
+                {"order": {"order_id": "open-1", "order_state": "open"}},
+                timeout_seconds=0.0,
+                poll_interval_seconds=0.0,
+            )
+
+    def test_reconcile_after_transient_cancels_labelled_open_order(self) -> None:
+        # 提交侧瞬时错误拿不到 order_id 时，按 label 扫描挂单并取消匹配项，满足契约。
+        from execution.orders import reconcile_after_transient
+
+        cancelled: list[str] = []
+
+        class FakeRest:
+            def private_get(self, method, params):
+                if method == "private/get_open_orders_by_instrument":
+                    return [
+                        {"label": "L1", "order_id": "ord-1"},
+                        {"label": "other", "order_id": "ord-2"},
+                    ]
+                if method == "private/cancel":
+                    cancelled.append(params["order_id"])
+                    return {"order_id": params["order_id"]}
+                raise RuntimeError(method)
+
+        out = reconcile_after_transient(FakeRest(), instrument="BTC-PERPETUAL", label="L1")
+        self.assertEqual(out, ["ord-1"])
+        self.assertEqual(cancelled, ["ord-1"])  # 只取消 label 匹配的，不误伤 ord-2
+
 
 if __name__ == "__main__":
     unittest.main()

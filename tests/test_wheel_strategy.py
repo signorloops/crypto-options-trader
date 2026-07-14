@@ -106,6 +106,29 @@ class WheelStrategyTest(unittest.TestCase):
             )
             self.assertIsNone(selected, f"mode={mode} 不应在缺 delta 时放宽 max_delta")
 
+    def test_two_short_puts_are_not_mutually_covered_for_margin(self) -> None:
+        # 两个 short put 同向(+delta)，不构成价差对冲；已有 ITM short put 不得把新增 OTM
+        # short put 当作「备兑」打折（旧实现低估约 18x 保证金）。
+        from models.margin import ShortLegRef, estimate_portfolio_mm
+
+        spot = 90_000.0
+        itm_put = OptionQuote(
+            "BTC-260717-100000-P", "BTC", "20260717", 100_000, "P",
+            mark_price=0.10, delta=-0.90, timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+        )
+        otm_put = OptionQuote(
+            "BTC-260717-80000-P", "BTC", "20260717", 80_000, "P",
+            mark_price=0.01, delta=-0.20, timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+        )
+        mc = MarginConfig()
+        one = estimate_portfolio_mm([ShortLegRef(itm_put, 1.0)], spot=spot, mc=mc)
+        both = estimate_portfolio_mm(
+            [ShortLegRef(itm_put, 1.0), ShortLegRef(otm_put, 1.0)], spot=spot, mc=mc,
+        )
+        # OTM put 的边际 MM 应是全额压力（>= mark*1.5 + contingency ≈ 0.025），
+        # 而非旧的 contingency*covered_put_spread_factor = 0.01*0.15 = 0.0015。
+        self.assertGreater(both - one, 0.02)
+
     def test_margin_refreshes_open_leg_with_current_quote(self) -> None:
         entry = OptionQuote(
             "BTC-260717-100000-P",

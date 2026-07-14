@@ -14,8 +14,8 @@ from datetime import datetime, timezone
 import pandas as pd
 
 from deribit.rest import DeribitRest, TransientError
-from execution.live_state import positions_match
-from execution.orders import wait_for_order_fill
+from execution.live_state import position_residuals, positions_match
+from execution.orders import OrderNotConfirmed, reconcile_after_transient, wait_for_order_fill
 
 
 @dataclass
@@ -381,9 +381,18 @@ class OptionsRebalancer:
                 })
                 successes += 1
             except TransientError as exc:
-                # 瞬时错误（5xx/超时/限流未恢复）：跳过当前腿继续后续调仓，
-                # 由成交后的 positions_match 终核兜底，而非一错即中止整轮。
-                plan.messages.append(f"瞬时错误，跳过 {order.instrument}: {exc}")
+                # 提交侧瞬时错误：订单可能已落地但未拿到 order_id。按 label 对账取消可能
+                # 落地的挂单，满足「成交或取消」，再跳过该腿继续后续调仓。
+                cancelled = reconcile_after_transient(
+                    self.rest, instrument=order.instrument, label=order.label,
+                )
+                note = f"已取消可能落地的挂单 {cancelled}" if cancelled else "未发现可取消的挂单"
+                plan.messages.append(f"瞬时错误，跳过 {order.instrument}: {exc}（{note}）")
+                failures += 1
+                continue
+            except OrderNotConfirmed as exc:
+                # 限价单超时/轮询失败后已干净取消（契约已满足）：跳过该腿，不一错即中止整轮。
+                plan.messages.append(f"未成交/已取消 {order.instrument}: {exc}")
                 failures += 1
                 continue
             except RuntimeError as exc:
@@ -405,6 +414,15 @@ class OptionsRebalancer:
         plan.executed = failures == 0 and successes == len(plan.orders) and matched
         if not matched:
             plan.messages.append("调仓未完成：成交后实际仓位与目标不一致")
+        if matched:
+            # 即使容差内 match，也记录非零残差——孤儿/超量成交可能被 positions_match 静默吞掉。
+            residuals = position_residuals(
+                plan.confirmed_positions,
+                plan.target_positions,
+                option_tolerance=float(getattr(self, "rebalance_threshold", 0.1)),
+            )
+            if residuals:
+                plan.messages.append("注意：成交存在容差内残差 " + "; ".join(residuals))
         if failures:
             plan.messages.append(f"调仓未完成：成功 {successes}，失败 {failures}")
         return plan
