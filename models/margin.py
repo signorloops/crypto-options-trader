@@ -85,7 +85,9 @@ def _stress_core(quote: OptionQuote, spot: float, contracts: float, mc: MarginCo
     mark = quote.mark
     delta = abs(quote.delta or 0.25)
     dte = max(quote.dte, 1)
-    vega_mult = 1.0 + mc.vol_shock_up * (30.0 / min(dte, 30.0))
+    # 短 DTE gamma 逼近：vol_shock_up*(30/dte) 在 dte=1 时达 14.5x，远超真实 vega
+    # （BS vega ~sqrt(T)），会饿死日权腿的定仓；封顶到与长 DTE 同量级的合理上限。
+    vega_mult = min(1.0 + mc.vol_shock_up * (30.0 / min(dte, 30.0)), 3.0)
 
     if quote.option_type == "P":
         price_mult = 1.0 + mc.price_shock / max(1.0 - delta, 0.05)
@@ -199,6 +201,11 @@ def mm_headroom_btc(mc: MarginConfig, current_mm: float, regime: str = "normal")
 
 
 def mm_utilization(current_mm: float, mc: MarginConfig, regime: str = "normal") -> float:
+    """返回 MM / 权益（占权益比例），非「相对 regime 上限的利用率」。
+
+    regime 参数当前未使用（保留以备将来按 cap 归一化）；wheel 实际门控用的是
+    mm_headroom_btc（正确），此函数仅用于日志展示——注意分母是权益而非 cap。
+    """
     if mc.equity_btc <= 0:
         return 1.0
     return current_mm / mc.equity_btc

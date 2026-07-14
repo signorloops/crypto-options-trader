@@ -114,6 +114,9 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
 
     result = run_wheel_backtest(positions, mark_prices, spot, cfg)
     pnl = result.pnl
+    if pnl.empty:
+        logger.warning("step4: 空 pnl（无交易日/数据），跳过汇总")
+        return pnl
     ensure_output_dirs()
     pnl.to_csv(PNL_PATH)
     result.events.to_csv(LEDGER_PATH, index=False)

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 from accounting.ledger import EventType, Ledger, LedgerEvent
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,12 @@ class PremiumSummary:
 
 
 def sync_pool_from_summary(pool, summary: PremiumSummary) -> None:
+    # 对账：内存池余额应与账本回放一致；不一致说明有 premium_cashflow 漏记/重记或符号错。
+    if abs((pool.balance_btc or 0.0) - summary.balance_btc) > 1e-9:
+        logger.warning(
+            "premium 内存池余额 %.6f 与账本回放 %.6f 不一致（可能漏记/重记 premium_cashflow 事件）",
+            pool.balance_btc or 0.0, summary.balance_btc,
+        )
     pool.balance_btc = summary.balance_btc
     pool.total_earned_btc = summary.total_earned_btc
     pool.total_spent_btc = summary.total_spent_btc
@@ -55,6 +64,6 @@ def premium_events_from_pool_entries(entries: list[dict]) -> list[LedgerEvent]:
             event_type=EventType.PREMIUM_CASHFLOW,
             cashflow_btc=cashflow,
             reason=str(entry.get("reason", "")),
-            metadata={"source": "premium_pool", "entry_type": entry_type},
+            metadata={"source": "premium_pool", "entry_type": entry_type, "forced": bool(entry.get("forced"))},
         ))
     return events

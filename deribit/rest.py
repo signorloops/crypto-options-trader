@@ -136,9 +136,10 @@ class DeribitRest:
             raise TransientError(f"Deribit 连接错误: {exc}") from exc
         except requests.exceptions.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
-            # 5xx 视为瞬时（服务端/网关抖动）；429 已由 _RETRY 在传输层处理；
+            # 5xx + 可重试的瞬时 4xx（408 请求超时 / 425 Too Early / 429 限流）视为瞬时；
             # 其余 4xx 是客户端请求错误，归为 ApiError（致命）。
-            if status is not None and 500 <= status < 600:
+            transient_statuses = {408, 425, 429}
+            if status is not None and (500 <= status < 600 or status in transient_statuses):
                 raise TransientError(f"Deribit HTTP {status}: {exc}") from exc
             raise ApiError(f"Deribit HTTP {status}: {exc}") from exc
         except (requests.RequestException, ValueError) as exc:

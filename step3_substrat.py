@@ -524,6 +524,27 @@ def _apply_margin_controls(
     return pos, actions, logs, mm_btc, mm_pct, mm_limit
 
 
+def _atomic_tail_decisions(decisions: list) -> list:
+    """尾部滚动/切换必须原子：若旧腿 sell_tail 被风控拒绝，配对的 buy_tail 也不得成交。
+
+    否则会出现「旧腿未卖 + 新腿已买」的双尾目标持仓——exec_book / positions.csv /
+    实盘目标都会同时持有新旧两条尾部，而 wheel 不跟踪旧尾（仅本地变量）无法自纠，
+    导致实盘按错误成本基础双倍套保。
+    """
+    sell_tail_rejected = any(
+        not d.approved and d.intent.metadata.get("strategy_action_type") == "sell_tail"
+        for d in decisions
+    )
+    if not sell_tail_rejected:
+        return decisions
+    return [
+        replace(d, approved=False, reason="rejected_tail_roll_not_atomic")
+        if (d.approved and d.intent.metadata.get("strategy_action_type") == "buy_tail")
+        else d
+        for d in decisions
+    ]
+
+
 def _execute_strategy_target(
     *,
     st: WheelState,
@@ -568,6 +589,7 @@ def _execute_strategy_target(
         mm_limit_pct=mm_limit,
         metadata={"regime": regime, "phase": st.phase.value},
     )
+    decisions = _atomic_tail_decisions(decisions)
     for decision in decisions:
         ledger.record(decision.to_event())
     paper.execute(decisions, book=exec_book, ledger=ledger, cash_accounting=False)
@@ -665,7 +687,15 @@ def simulate_wheel_with_tail(
     premium_cursor = 0
 
     for i, date in enumerate(underlying_close.index):
-        snap = snap_by_date.get(date) or snapshots[-1]
+        snap = snap_by_date.get(date)
+        if snap is None:
+            # 缺当日快照：用最近的「已发生」快照（as-of），不用 snapshots[-1]
+            # （后者可能是未来快照，引入前视偏差）；若无任何已发生快照则用首张。
+            prior = [
+                s for s in snapshots
+                if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= date
+            ]
+            snap = prior[-1] if prior else snapshots[0]
         spot = float(underlying_close.loc[date, col])
         iv = float(_series_value(iv_rank, date, 0.0))
         atm_value = _series_value(iv_series, date, None)
@@ -810,6 +840,9 @@ def run_step3(
     logger.info(f"持仓 shape={positions.shape}")
     if persist:
         logger.info(f"策略事件账本: {STRATEGY_LEDGER_PATH}")
+    if not journal:
+        logger.warning("无交易日（cache 为空），跳过 step3 汇总")
+        return positions, journal
     last = journal[-1]
     logger.info(f"阶段: {last['phase']}")
     logger.info(f"溢价池: {last['premium_pool']:.4f} BTC "

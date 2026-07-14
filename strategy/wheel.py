@@ -334,10 +334,10 @@ def _check_daily_take_profit(
     for leg in list(st.shorts):
         if leg.tenor != "daily":
             continue
+        # 快照缺该腿时用 _refresh_short_quotes 已刷新的理论 mark，而非直接跳过——
+        # 否则盈利的日权腿（合约退市 / REST 不再返回）永远无法止盈。
         cur = _quote_from_snap(snap, leg.quote.raw_symbol)
-        if not cur:
-            continue
-        cur_mark = cur.mark
+        cur_mark = cur.mark if cur is not None else leg.quote.mark
         pct = _short_profit_pct(leg, cur_mark)
         if pct >= threshold:
             cost = cur_mark * leg.contracts

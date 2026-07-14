@@ -16,11 +16,12 @@ def iv_contract_multiplier(
     carcass_max_mult: float = 3.0,
 ) -> float:
     """
-    IV 档位（旺老师刻度）：
-      30–40% → 0.5×
-      50–70% → 1.0×
-      80–100% → 1.5×
-      ≥250%（捡尸体）→ carcass_max_mult
+    IV 档位（旺老师刻度）→ 卖权张数乘数：
+      [0, 30)    → 0.25×
+      [30, 50)   → 0.5×
+      [50, 80)   → 1.0×
+      [80, 250)  → 1.5×
+      ≥250 或捡尸体 → carcass_max_mult（默认 3.0×）
     """
     iv = _iv_percent(mark_iv)
     if carcass or iv >= 250:

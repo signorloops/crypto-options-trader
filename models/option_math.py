@@ -24,12 +24,26 @@ _RAW_RE = re.compile(
 )
 
 
+_MONTH_ABBR = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
+
 def normalize_expiry(expiry: str) -> str:
     expiry = expiry.strip().upper()
     if len(expiry) == 8 and expiry.isdigit():
         return expiry
     if len(expiry) == 6 and expiry.isdigit():
         return "20" + expiry
+    # DDMMMYY（Deribit 格式）：用显式英文月份表解析，避免依赖 LC_TIME——
+    # 非英文 locale 下 strptime("%d%b%y") 会因 %b 失配而崩溃（实盘部署风险）。
+    m = re.match(r"^(\d{1,2})([A-Z]{3})(\d{2})$", expiry)
+    if m:
+        month = _MONTH_ABBR.get(m.group(2))
+        if month is None:
+            raise ValueError(f"无法解析月份缩写: {expiry!r}")
+        return f"20{int(m.group(3)):02d}{month:02d}{int(m.group(1)):02d}"
     dt = datetime.strptime(expiry, "%d%b%y")
     return dt.strftime("%Y%m%d")
 

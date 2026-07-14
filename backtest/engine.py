@@ -10,6 +10,7 @@ import pandas as pd
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
 from models.instruments import PERP_COL
+from models.option_math import parse_option_symbol
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, get_perp_spec, get_perp_symbol, perp_pnl_btc
 
 
@@ -245,7 +246,9 @@ class BacktestEngine:
                 continue
             mark_price = float(marks.get(symbol, 0.0))
             trade_price = self._trade_price(mark_price, delta)
-            fee = abs(delta) * self.option_fee_btc_per_contract
+            # 到期日平仓 = Deribit 现金结算，无 taker 费；只对非到期的开/平收手续费。
+            expiry_settle = abs(desired) < 1e-12 and self._is_expiry(symbol, date)
+            fee = 0.0 if expiry_settle else abs(delta) * self.option_fee_btc_per_contract
             cashflow = -delta * trade_price - fee
             position_after = book.apply_delta(symbol, delta)
             ledger.record(LedgerEvent(
@@ -288,6 +291,11 @@ class BacktestEngine:
             return mark_price
         multiplier = 1.0 + self.option_slippage_pct if delta > 0 else 1.0 - self.option_slippage_pct
         return max(mark_price * multiplier, 0.0)
+
+    def _is_expiry(self, symbol: str, date: str) -> bool:
+        """date (YYYY-MM-DD) 是否为该期权合约的到期日（到期现金结算无手续费）。"""
+        parsed = parse_option_symbol(symbol)
+        return parsed is not None and parsed.expiry_str == date.replace("-", "")
 
     def _gross_exposure(
         self,
