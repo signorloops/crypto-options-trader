@@ -74,6 +74,9 @@ class ShortLeg:
     tenor: str
     option_type: str
     contracts: float = 1.0
+    # 开仓时写入的退出策略；之后不随当前 regime 失效。
+    exit_policy_id: str = "default"
+    take_profit_pct: float | None = None
 
 
 @dataclass
@@ -405,16 +408,17 @@ def _check_daily_take_profit(
     carcass: bool,
     actions: list[StrategyAction],
 ) -> list[str]:
+    """日权止盈按腿上持久化的 exit policy 执行，不依赖当前 regime。"""
     logs: list[str] = []
-    if regime != "volatile":
-        return logs
-    threshold = cfg.volatile_daily_take_profit_pct
-    if carcass:
-        threshold = min(threshold, cfg.carcass_take_profit_floor_pct)
+    _ = regime  # 保留参数以兼容调用方；exit policy 已与 regime 解耦
+    default_threshold = cfg.volatile_daily_take_profit_pct
 
     for leg in list(st.shorts):
         if leg.tenor != "daily":
             continue
+        threshold = leg.take_profit_pct if leg.take_profit_pct is not None else default_threshold
+        if carcass:
+            threshold = min(threshold, cfg.carcass_take_profit_floor_pct)
         # 快照缺该腿时用 _refresh_short_quotes 已刷新的理论 mark，而非直接跳过——
         # 否则盈利的日权腿（合约退市 / REST 不再返回）永远无法止盈。
         cur = _quote_from_snap(snap, leg.quote.raw_symbol)
@@ -432,7 +436,12 @@ def _check_daily_take_profit(
                 price_btc=cur_mark,
                 cashflow_btc=-cost,
                 reason=f"买回日权 {leg.quote.raw_symbol}",
-                metadata={"profit_pct": pct, "carcass": carcass},
+                metadata={
+                    "profit_pct": pct,
+                    "carcass": carcass,
+                    "exit_policy_id": leg.exit_policy_id,
+                    "take_profit_pct": threshold,
+                },
             ))
             _remove_leg(st, leg)
             tag = "捡尸体止盈" if carcass else "日权止盈"
@@ -464,12 +473,16 @@ def _open_short(
     *,
     spot: float | None = None,
     perp_spec: InversePerpSpec | None = None,
+    take_profit_pct: float | None = None,
+    exit_policy_id: str = "default",
 ) -> str:
     prem = quote.mark * contracts
     tag = "日权" if tenor == "daily" else "周期权"
     st.shorts.append(ShortLeg(
         quote=quote, entry_mark=quote.mark, tenor=tenor,
         option_type=option_type, contracts=contracts,
+        exit_policy_id=exit_policy_id,
+        take_profit_pct=take_profit_pct,
     ))
     # Covered Call：把名义分配到 synthetic lot（无 lot 时仅靠 capacity 上限约束）
     if option_type == "C" and contracts > 0 and st.lots:
@@ -490,6 +503,8 @@ def _open_short(
             "delta": quote.delta or 0.0,
             "spot": spot,
             "perp_symbol": perp_spec.symbol if perp_spec else None,
+            "exit_policy_id": exit_policy_id,
+            "take_profit_pct": take_profit_pct,
         },
     ))
     d = quote.delta or 0
@@ -650,6 +665,10 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
                 context.actions,
                 spot=context.spot,
                 perp_spec=context.perp_spec,
+                take_profit_pct=(
+                    cfg.volatile_daily_take_profit_pct if tenor == "daily" else None
+                ),
+                exit_policy_id="daily_take_profit" if tenor == "daily" else "default",
             )
         )
     return logs
@@ -689,6 +708,10 @@ def _sell_drawdown_candidates(
             context.actions,
             spot=context.spot,
             perp_spec=context.perp_spec,
+            take_profit_pct=(
+                cfg.volatile_daily_take_profit_pct if tenor == "daily" else None
+            ),
+            exit_policy_id="daily_take_profit" if tenor == "daily" else "default",
         )
         logs.append(f"{message} [下跌分批 {target_dte}D]")
     return logs

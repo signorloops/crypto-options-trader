@@ -1,6 +1,6 @@
-"""P1 风险不变量（交接文档 §7）：尾部风险、双边 wing、预算与退出纪律的最小复现。
+"""P1 风险不变量（交接文档 §7）：尾部风险、双边 wing、预算与退出纪律。
 
-Phase 4 已修复 P1-2（场景冲击进入 MM）。其余为 Phase 5，仍标记 xfail(strict=True)。
+Phase 4 修复 P1-2；Phase 5 修复 P1-3/P1-4/P1-5。
 """
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ import unittest
 from datetime import datetime, timezone
 
 import pandas as pd
-import pytest
 
 from models.margin import MarginConfig, ShortLegRef, estimate_portfolio_mm
 from models.option_math import option_payoff_btc
@@ -42,10 +41,6 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
             "尾部风险度量不得比真实崩盘赔付小一个数量级（span_lite ≈ 0.046 vs payoff 0.8）",
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="P1-3/Phase 5：双边 short 时 choose_tail_side 只选 Put，Call side 无保护",
-    )
     def test_two_sided_shorts_require_two_sided_wings(self) -> None:
         exposure = PortfolioExposure(has_short_put=True, has_short_call=True)
 
@@ -54,10 +49,6 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
 
         self.assertEqual(sides, {"P", "C"}, "双边 short 必须同时持有 Put/Call wings")
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="P1-5/Phase 5：can_afford 的 balance 分支绕过 premium_pct_to_tail 预算上限",
-    )
     def test_tail_budget_strictly_limits_normal_buys(self) -> None:
         now = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
         state = WheelState()
@@ -91,10 +82,6 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
         self.assertEqual(tail_buys, [])
         self.assertIsNone(transition.tail)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="P1-4/Phase 5：daily take-profit 被当前 regime 门控，exit policy 应随腿持久",
-    )
     def test_exit_policy_survives_regime_change(self) -> None:
         entry = OptionQuote(
             "BTC-260711-100000-P",

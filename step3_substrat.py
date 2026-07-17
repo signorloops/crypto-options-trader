@@ -46,6 +46,7 @@ from strategy.tail import (
     TailConfig,
     choose_tail_side,
     estimate_tail_cost,
+    normalize_tail_sides,
     pick_tail_leg,
     should_buy_tail,
 )
@@ -454,8 +455,9 @@ def _buy_required_tail(
     cost = estimate_tail_cost(candidate) * wing_qty
     forced = context.config.force_hedge_on_short_put and exposure.has_short_put
     budget = context.state.premium.allocate(cost, context.config.premium_pct_to_tail)
-    can_afford = budget >= cost or context.state.premium.balance_btc >= cost
-    if not forced and not can_afford:
+    # 正常拨款：严格受 premium_pct_to_tail 约束，不得用「余额够」绕过预算上限。
+    # forced_risk_hedge 可越过预算，但不得反过来授权新开短腿。
+    if not forced and budget < cost:
         transition.logs.append(f"尾部预算不足：需要 {cost:.4f} BTC，可用 {budget:.4f} BTC")
         return
 
@@ -513,11 +515,33 @@ def _manage_tail(
     _roll_expiring_tail(context, transition)
     exposure = _exposure(st)
     side = choose_tail_side(exposure)
-    _switch_tail_direction(context, transition, side)
-    _buy_required_tail(context, transition, side, exposure)
+    sides = normalize_tail_sides(side)
+    # 切换：当前 wing 方向不在所需集合内时卖旧换新
+    if transition.tail is not None and sides and transition.tail.option_type not in sides:
+        _switch_tail_direction(context, transition, sides[0])
+
+    # 单槽 tail：按所需顺序尝试买入第一个缺失方向（双边时优先 Put）
+    for needed in sides:
+        if transition.tail is not None:
+            if transition.tail.option_type == needed:
+                continue
+            transition.logs.append(
+                f"需要双边 wing {','.join(sides)}，当前仅持有 {transition.tail.option_type}；"
+                "单槽模型本轮无法同时持有两侧（后续可扩展多 wing）"
+            )
+            break
+        _buy_required_tail(context, transition, needed, exposure)
+
+    if not sides:
+        side_label: str | None = None
+    elif len(sides) == 1:
+        side_label = sides[0]
+    else:
+        side_label = ",".join(sides)
+
     return TailDayResult(
         transition.tail,
-        side,
+        side_label,
         transition.actions,
         transition.logs,
         transition.contracts if transition.tail else 0.0,

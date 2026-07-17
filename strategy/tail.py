@@ -1,14 +1,10 @@
 """
 尾部期权选型与建仓
 
-核心思路（用户）：
-  - Wheel 在中间收租 → 溢价池
-  - 用溢价买**远期 OTM Put** 作套保 → 压保证金、防尾部
-
-Call vs Put 选型规则：
-  1. 有卖 Put / 多 Perp / 卖 Covered Call → 买 **Put**（downside 尾 + 对冲卖 Put 保证金）
-  2. 纯裸卖 Call 且无底层多头 → 买 **Call**（upside 尾，本系统极少出现）
-  3. 默认 **Put**（BTC Wheel + Inverse Perp 标准形态）
+核心思路：
+  - 短波动组合收租 → 溢价池
+  - 用溢价买远期 OTM wing 套保 → 压保证金、防尾部
+  - 双边 short 时 Put/Call wings 分别需要（不得只保一边）
 """
 
 from __future__ import annotations
@@ -38,22 +34,31 @@ class PortfolioExposure:
     perp_contracts: float = 0.0
 
 
-def choose_tail_side(exp: PortfolioExposure) -> str | None:
-    """
-    决定买 Call 还是 Put 尾部。
+def normalize_tail_sides(side: str | tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
+    if side is None:
+        return ()
+    if isinstance(side, str):
+        return (side,)
+    return tuple(side)
 
-    | 持仓状态              | 尾部   | 原因                          |
-    |-----------------------|--------|-------------------------------|
-    | 卖 Put（含 Wheel CSP） | Put    | 对冲下行尾；长 Put 压卖 Put 保证金 |
-    | 多 Perp               | Put    | 对冲 Perp 暴跌                  |
-    | Perp + 卖 Call        | Put    | 上行被 Call 封顶，下行仍要保护   |
-    | 纯裸卖 Call、无 Perp  | Call   | 对冲无限上行（本系统少见）       |
-    | 空仓、无卖单           | None   | 不买尾部                        |
+
+def choose_tail_side(exp: PortfolioExposure) -> str | tuple[str, ...] | None:
     """
+    决定需要哪些方向的尾部 wing。
+
+    | 持仓状态                    | 尾部      | 原因 |
+    |-----------------------------|-----------|------|
+    | 双边 short Put+Call         | Put+Call  | 两侧尾部均需匹配 |
+    | 卖 Put / 多 Perp            | Put       | 下行尾 + 压卖 Put 保证金 |
+    | 纯裸卖 Call（无 Perp）      | Call      | 对冲无限上行 |
+    | Perp + 卖 Call（无 short Put）| Put      | Call 由 lot 覆盖时仍要保护下行 |
+    | 空仓                        | None      | 不买尾部 |
+    """
+    if exp.has_short_put and exp.has_short_call:
+        return ("P", "C")
     if exp.has_short_put or exp.has_long_perp:
         return "P"
     if exp.has_short_call:
-        # 走到这里 has_long_perp 必为 False（否则上一条已返回 P），即纯裸卖 Call → 买 Call。
         return "C"
     return None
 
@@ -86,14 +91,16 @@ def should_buy_tail(
     date_str: str,
     current_tail_dte: int | None = None,
 ) -> tuple[bool, str]:
-    side = choose_tail_side(exp)
-    if not cfg.enabled or side is None:
+    sides = normalize_tail_sides(choose_tail_side(exp))
+    if not cfg.enabled or not sides:
         return False, "无敞口需套保"
 
     dte = current_tail_dte if current_tail_dte is not None else (current_tail.dte if current_tail else None)
     if current_tail and dte is not None and dte >= cfg.rollover_dte:
-        if not (cfg.force_hedge_on_short_put and exp.has_short_put and current_tail.option_type != "P"):
-            return False, f"尾部未到期 (DTE={dte})"
+        # 已有 wing 方向仍覆盖所需时，可暂不滚；方向缺失（如只有 Call 却需要 Put）则继续买
+        if current_tail.option_type in sides:
+            if not (cfg.force_hedge_on_short_put and exp.has_short_put and current_tail.option_type != "P"):
+                return False, f"尾部未到期 (DTE={dte})"
 
     if exp.has_short_put and cfg.force_hedge_on_short_put:
         return True, "卖 Put 持仓：建/滚远期 Put 套保压保证金"

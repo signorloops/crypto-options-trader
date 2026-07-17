@@ -4,58 +4,51 @@
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–4 已完成；下一步为 Phase 5（策略信号和预算规则）。工作区原本已有未提交修改，必须保留。
+> 当前状态：Phase 0–5 已完成（交接 xfail 清零）；下一步为 Phase 6（回测与文档重建）。工作区原本已有未提交修改，必须保留。
 
 ---
 
-## 0. 进度交接（2026-07-17 第五轮：Phase 0–4 已完成）
+## 0. 进度交接（2026-07-17 第六轮：Phase 0–5 已完成）
 
 > 本节为实施进度更新，供下一位接手 Agent 优先阅读；下文 §1–§18 为原始审查结论，仍然有效。
 
 ### 0.1 已完成
 
-**Phase 0–3**：见前几轮（失败测试、精确结算、lot 数量守恒、依赖式执行/风控回滚/fee 净入账）。
+**Phase 0–4**：见前几轮（失败测试、精确结算、lot 守恒、执行依赖、场景冲击 MM）。
 
-**Phase 4（组合场景风险与 PM 校准）**：
+**Phase 5（策略信号和预算规则 — 本轮最小验收集）**：
 
-- `models/margin.py`：
-  - `scenario_shock_loss_btc`：对 spot 场景集（±15/25/40/60% 等）重估短腿 inverse payoff、长翼抵扣、Perp PnL；
-  - `estimate_portfolio_mm = max(span_lite, scenario_shock)`，崩盘 BTC 负债进入 MM；
-  - `new_risk_limit_calm/volatile` 与 `emergency_reduce_limit` 分离；volatile 默认新风险 5%（低于 calm）；
-  - `estimate_span_lite_mm` 保留旧 mark 压力，供回归与诊断。
-- `deribit/portfolio_margin.py`：本地与 `simulate_portfolio` 相对偏差超 `pm_divergence_tolerance` 时 fail closed（取 max）。
-- `config/default.yaml` / `schema.py`：接入上述新字段。
+- `strategy/tail.py`：双边 short 时 `choose_tail_side` 返回 `("P", "C")`；`normalize_tail_sides` 供调用方统一处理。
+- `step3_substrat.py`：正常 tail 买入严格受 `premium_pct_to_tail` 预算约束（移除 balance 绕过）；`_manage_tail` 按所需 sides 顺序买入。
+- `strategy/wheel.py`：`ShortLeg` 持久化 `exit_policy_id` / `take_profit_pct`；日权止盈不再门控于当前 regime。
+
+> 注：constant-maturity IV、implied vs realized edge、drawdown cooldown、多 wing 并行持仓等 Phase 5 扩展项仍可后续加深；本轮以 §0 xfail 清零为验收。
 
 ### 0.2 本轮验证证据
 
 ```text
-.venv/bin/python -m pytest        # 93 passed, 3 xfailed
+.venv/bin/python -m pytest        # 96 passed
 .venv/bin/ruff check .            # All checks passed!
 git diff --check                  # 无输出，退出码 0
 ```
 
-### 0.3 关键决策（后续 Phase 不要回退）
+### 0.3 关键决策（后续不要回退）
 
-- 日频决策时刻统一为 09:00 UTC（交割后）；tz-naive 时间戳一律按 UTC 显式归一化。
-- 到期是显式账本事件；交割价不得静默记 0。
-- Put → Perp → Call 按 lot 数量守恒；wing 按聚合短腿匹配。
-- mandatory hedge 未确认必须阻止 dependent shorts；风控拒绝须回滚 committed state。
-- 组合 MM 必须覆盖场景冲击损失；volatile 使用更低 `new_risk_limit`；PM 偏差超限取保守上界。
+- 日频 09:00 UTC；到期显式交割账本；Put/Perp/Call lot 守恒。
+- mandatory hedge 未确认阻止 dependent shorts；风控拒绝回滚 state。
+- MM = max(span_lite, scenario_shock)；volatile 使用更低 new_risk_limit。
+- 双边 short 需要双边 wing 信号；普通 tail 不得绕过 premium 预算；exit policy 随腿持久。
 
-### 0.4 下一步（Phase 5：策略信号和预算规则）
+### 0.4 下一步（Phase 6：回测与文档重建）
 
-按 §9 Phase 5 实施，验收即剩余 3 个 xfail：
-- `test_two_sided_shorts_require_two_sided_wings`（P1-3）
-- `test_tail_budget_strictly_limits_normal_buys`（P1-5）
-- `test_exit_policy_survives_regime_change`（P1-4）
-
-以及 constant-maturity IV、implied vs realized edge、drawdown cooldown 等。不要跨 Phase；修复后移除 xfail。
+按 §9 Phase 6：历史 chain/funding/delivery、完整 fees、双计价 NAV、benchmark/walk-forward、更新 `docs/PROJECT_GUIDE.md` 产品叙事。synthetic 结果仅标 smoke test。
 
 ### 0.5 仍未解决的风险
 
-- §7 P1-3/P1-4/P1-5 及信号/预算细则未修（3 个 xfail）。
-- 场景集目前主要覆盖 spot；vol/time/skew 联合重估可继续加深。
-- wheel 迟到结算仍用运行日 spot 近似；`dry_run: true` 未改。
+- 单槽 tail 尚不能同时持有 Put+Call wing（已日志提示）；多 wing 账本待扩展。
+- IV 信号仍偏 mark/近月；implied vs realized、可成交过滤未完整落地。
+- 场景集以 spot 为主；vol/time/skew 联合重估可继续加深。
+- `dry_run: true` 未改；未连接主网。
 
 ---
 
