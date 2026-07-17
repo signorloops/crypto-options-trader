@@ -1,7 +1,7 @@
 # Crypto Options Trader — 完整项目指南
 
 > 路径：`/home/linus/Documents/crypto_options_trader/`
-> 版本：与当前代码库同步（2026-07）  
+> 版本：与当前代码库同步（2026-07）
 > 受众：需要自己维护、扩展或实盘部署的开发者
 
 ---
@@ -33,22 +33,25 @@
 
 ## 1. 项目是什么
 
-**Crypto Options Trader** 是一个面向 **Deribit BTC 期权 + 币本位永续（BTC-PERPETUAL）** 的量化交易系统，核心策略是：
+**Crypto Options Trader** 是面向 **Deribit BTC inverse options + 币本位永续（BTC-PERPETUAL）** 的量化交易系统。产品定位是：
 
-- **引擎 A — Wheel 收租**：在中间波动区间反复卖期权收权利金（Cash-Secured Put → Inverse Perp 接货 → Covered Call → 循环）。
-- **引擎 B — 远期尾部套保**：用收来的权利金（溢价池）购买 **远期深 OTM Put**，压卖 Put 的 Portfolio Margin，并对冲 Perp / 暴跌尾部。
+> **BTC inverse synthetic short-vol**：以 BTC 为抵押与结算单位的短波动组合——卖出短期限期权获取 carry，用 inverse Perpetual 表达/管理由到期 Put 触发的合成方向敞口，并用更远期限、足量匹配的 Put/Call wings 限制尾部风险。
 
-项目采用 **「数据 → 因子 → 策略 → 执行/回测」** 四步流水线，工程结构与 `us_equity_trader` 相似，Deribit REST 由本项目自行封装。
+这不是美股式 Wheel（Cash-Secured Put → 实物接货 → Covered Call）。Deribit BTC 期权是**现金结算**的反向期权；ITM Put 到期以 BTC 支付损益，不会交割现货。Perp 是结算之后另行建立的杠杆合成敞口。
+
+兼容层仍保留 `strategy/wheel.py` / `WheelState` 等历史命名；新文档与日志优先使用：`short_vol`、`synthetic exposure lot`、`short premium leg`、`protective wing`、`settlement event`。
+
+项目采用 **「数据 → 因子 → 策略 → 执行/回测」** 四步流水线；工程结构与 `us_equity_trader` 相似，Deribit REST 由本项目自行封装。
 
 ### 1.1 设计目标
 
 | 目标 | 实现方式 |
 |------|----------|
-| 离线可研究 | 合成期权链 + 90 日模拟，`python run_all.py` 无需 API |
-| 实盘可部署 | `run_trade.py` 拉真链、算目标持仓、Deribit 调仓 |
-| 贴合个人交易习惯 | 权利金 ≥ 0.01 BTC；平时周权；波动期日权+双边；日权 80% 止盈 |
-| 保证金可控 | 平时 MM ≤ 10%，波动 ≤ 30%；远期 Put 套保折扣 |
-| 笔记功能落地 | IV 档位、趋势减腿、捡尸体、下跌分批、尾部滚动等 |
+| 离线可研究 | 合成期权链 + 日历日模拟，`python run_all.py` 无需 API；结果标为 **smoke test** |
+| 实盘可部署 | `run_trade.py` 拉真链、算目标持仓、Deribit 调仓（默认 `dry_run: true`） |
+| 贴合个人交易习惯 | 权利金门槛；平时周权；波动期日权+双边；日权止盈随腿持久 |
+| 保证金可控 | MM = max(span_lite, scenario_shock)；volatile 更低开仓限额 |
+| 数量守恒 | Put 到期按合约数开 Perp；Call cover 封顶；wing 按聚合短腿匹配 |
 
 ### 1.2 技术栈
 
@@ -60,43 +63,43 @@
 
 ## 2. 策略思想
 
-### 2.1 Wheel（备兑收租）
+### 2.1 Synthetic short-vol（兼容名：Wheel 状态机）
 
-经典 Wheel 四阶段：
+经济循环（现金结算语义）：
 
 ```
-CASH ──卖 Put──► SHORT_PUT ──Put 到期 ITM──► LONG_PERP ──备兑卖 Call──► SHORT_CALL
-  ▲                                                                      │
-  └──────────────────── Call 到期 ITM，平 Perp ─────────────────────────┘
+CASH ──卖 Put──► SHORT_PUT ──Put 到期 ITM 结算──► 开 synthetic Perp lot
+  ▲                                                      │
+  │                                                      ▼
+  └──────── Call ITM 结算按比例关 Perp ──────── SHORT_CALL（cover 封顶）
 ```
 
-**术语说明（重要）**：
+**关键术语**：
 
-- **备兑（口语常写作「背对」）**：手里**先有底仓**（现金 / Perp / 现货），再卖期权。
-  - **Cash-Secured Put**：备好现金，卖 Put。
-  - **Covered Call**：持多（本系统用 Inverse Perp），卖 Call。
-- **波动期双边卖权**：`volatile` 时同时卖 Put + Call（日权 + 周权），这是 **Short Strangle 式收租**，与备兑 Wheel **不是同一概念**，不要混称「背对」。
+- **Short premium leg**：短期限卖出期权，收取权利金。
+- **Synthetic exposure lot**：由某笔到期 Put 对应开出的 Perp 批次；后续 Call 必须分配到具体 lot。
+- **Protective wing**：与风险腿数量/方向/期限匹配的远端保护期权（非固定一张假装全覆盖）。
+- **Settlement**：交易所交割事件；不要写成 assignment / 接货。
 
-### 2.2 为什么用 Inverse Perp 而不是现货
+**波动期双边卖权**：`volatile` 时可同时卖 Put + Call（日权 + 周权），这是 short-strangle 式收租，与「先有底仓再备兑」不是同一概念。
 
-Deribit BTC 期权以 BTC 现金结算。本系统在周 Put 到期 ITM 后，用多头 Inverse Perp 模拟 Wheel 的「接货」敞口：
+### 2.2 为什么用 Inverse Perp
 
-- 本系统用 **BTC-PERPETUAL（币本位，$10/张）** 模拟「接货」。
-- 张数公式：`contracts = btc_amount × spot / 10`
-- 多头 PnL（BTC）：`contracts × 10 × (1/P₀ − 1/P₁)`
+- 期权以 BTC 现金结算；ITM Put 产生 BTC 损益，不产生现货库存。
+- 用 **BTC-PERPETUAL（$10/张）** 延续方向敞口：`contracts = btc_amount × spot / 10`。
+- 多头 PnL（BTC）：`contracts × 10 × (1/P₀ − 1/P₁)`。
 
-### 2.3 双引擎：收租 + 套保
+### 2.3 双引擎：短端收租 + 尾部保护
 
 ```
 ┌─────────────────────────────────────────┐
-│  Wheel 短端卖权 → 权利金进入 PremiumPool │
+│  短端卖权 → 权利金进入 PremiumPool       │
 └──────────────────┬──────────────────────┘
-                   │ 拨款（或强制套保）
+                   │ premium_pct_to_tail（严格预算）
                    ▼
 ┌─────────────────────────────────────────┐
-│  买 ~60D / ~12Δ 远期 Put                 │
-│  · 对冲下行尾部                          │
-│  · 降低卖 Put 的 Portfolio Margin        │
+│  买远期 Put/Call wing（可双边）           │
+│  · 对冲尾部 · 压 Portfolio Margin         │
 └─────────────────────────────────────────┘
 ```
 
@@ -104,10 +107,12 @@ Deribit BTC 期权以 BTC 现金结算。本系统在周 Put 到期 ITM 后，�
 
 | 维度 | 平时 (`normal`) | 急剧波动 (`volatile`) |
 |------|-----------------|----------------------|
-| 卖什么 | 周 Put 或周 Covered Call | Put + Call，日权 ≤3D + 周权 |
-| MM 上限 | 10% 权益 | 30% 权益 |
-| 平仓 | 持有至到期；ITM 到期后现金结算并切换 Wheel 阶段 | 日权盈利 ≥80% 止盈 |
+| 卖什么 | 周 Put 或周 Call（有 Perp 时） | Put + Call，日权 ≤3D + 周权 |
+| 开仓风险 | new_risk_limit 较高 | 更低 new_risk_limit |
+| 平仓 | 持有至到期；ITM 结算切换阶段 / lot | 日权止盈按腿上持久阈值 |
 | 额外逻辑 | — | 趋势减逆风腿、捡尸体、IV 档位加仓 |
+
+**趋势与代码一致**：上涨平/不开逆风 **Call**；下跌平/不开逆风 **Put**（与 `_trim_wind_legs` / `_sell_candidates` 一致）。
 
 ---
 
@@ -174,7 +179,8 @@ crypto_options_trader/
 │   ├── premium.py          # 从事件账本推导溢价池视图
 │   └── portfolio.py        # 持仓视图
 ├── backtest/
-│   └── engine.py           # 事件驱动回测引擎
+│   ├── engine.py           # 事件驱动回测引擎
+│   └── metrics.py          # 双计价 NAV / CAGR / smoke 标签
 ├── execution/
 │   ├── paper.py            # Intent/RiskDecision → Fill
 │   ├── orders.py           # 实盘订单成交确认与超时取消
@@ -184,7 +190,8 @@ crypto_options_trader/
 │   ├── symbols.py          # OptionQuote, OptionChainSnapshot
 │   ├── option_math.py      # DTE, payoff, Black-Scholes, delta fallback
 │   ├── instruments.py      # PERP_COL 等品种常量
-│   ├── margin.py           # 离线 MM（span_lite）、张数定仓
+│   ├── margin.py           # 离线 MM（span_lite + scenario_shock）、张数定仓
+│   ├── fees.py             # Deribit 费率（trade/delivery/funding，带生效日）
 │   └── perp.py             # 币本位永续公式（张数/PnL 换算）
 ├── strategy/
 │   ├── wheel.py            # ★ Wheel 主引擎
@@ -217,7 +224,7 @@ crypto_options_trader/
 
 ## 5. 流水线 Step 1：数据
 
-**文件**：`step1_data.py`  
+**文件**：`step1_data.py`
 **入口**：`run_step1(cfg)`
 
 ### 5.1 两种数据源
@@ -239,9 +246,9 @@ crypto_options_trader/
 
 ### 5.3 真链数据
 
-1. `public/get_instruments` — 合约元数据  
-2. `public/get_book_summary_by_currency` — mark、bid/ask、OI  
-3. `public/get_index_price` — BTC index  
+1. `public/get_instruments` — 合约元数据
+2. `public/get_book_summary_by_currency` — mark、bid/ask、OI
+3. `public/get_index_price` — BTC index
 
 ### 5.4 落盘
 
@@ -265,9 +272,9 @@ crypto_options_trader/
 
 ## 6. 流水线 Step 2：因子
 
-**文件**：`step2_factor.py`  
-**入口**：`run_step2(cfg)`  
-**输入**：Step 1 的 cache  
+**文件**：`step2_factor.py`
+**入口**：`run_step2(cfg)`
+**输入**：Step 1 的 cache
 **输出**：`output/factor/`
 
 ### 6.1 计算的因子
@@ -290,15 +297,15 @@ crypto_options_trader/
 
 ### 6.3 为什么单独一层因子
 
-1. **卖权需要时机**：IV 相对历史偏低时权利金薄，不宜盲目卖。  
-2. **同一 Wheel 两种节奏**：平静收周租 vs 波动激进收租。  
+1. **卖权需要时机**：IV 相对历史偏低时权利金薄，不宜盲目卖。
+2. **同一 Wheel 两种节奏**：平静收周租 vs 波动激进收租。
 3. **可审计**：`factor_detail.csv` 可单独检查门控是否合理，无需重跑 Wheel。
 
 ---
 
 ## 7. 流水线 Step 3：策略
 
-**文件**：`step3_substrat.py`  
+**文件**：`step3_substrat.py`
 **入口**：`run_step3(cfg)`
 
 ### 7.1 主循环 `simulate_wheel_with_tail`
@@ -346,34 +353,35 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 
 ## 8. 流水线 Step 4：回测
 
-**文件**：`step4_backtest.py`  
-**入口**：`run_step4()`  
+**文件**：`step4_backtest.py`
+**入口**：`run_step4()`
 **核心引擎**：`backtest/engine.py`
 
 ### 8.1 PnL 计算
 
-- **期权**：事件账本先记录带手续费/滑点的开平仓现金流，再按 `Σ (持仓 × mark 今日变动)` 做 MTM  
-- **Perp**：账本按 `contracts × 10 × (1/P_{t-1} − 1/P_t)` 记录每日 variation PnL，并可按 `perp_funding_rate_daily` 扣 funding  
+- **期权**：`models/fees.py` 按生效日计 trade fee（`MIN(flat, cap×price)×amount`）与滑点；到期走独立 settlement 账本，非 daily 另扣 delivery fee
+- **Perp**：variation PnL + trade fee（bps×名义）+ funding（`rate_8h/8 × hours` 连续计提；旧 `perp_funding_rate_daily` 按 `/3` 换算）
 - **策略收益率**：`daily_pnl / 昨日账户权益`
-- **NAV**：`现金 + 期权持仓 mark 价值`；Perp PnL 每日进入现金
+- **双计价 NAV**：BTC NAV = 现金 + 期权 mark；USD NAV = BTC NAV × spot（见 `backtest/metrics.py`）
 
 ### 8.2 输出指标
 
-- 累计 PnL、基于 NAV 的累计收益率、最大回撤、近似 Sharpe  
-- `output/backtest/pnl.csv`
-- `output/backtest/ledger.csv`：逐事件账本，包含 option trade、option MTM、perp MTM、perp funding、perp rebalance、NAV snapshot
+- BTC/USD：累计收益、CAGR、最大回撤、尾部损失（5%）、Sharpe；以及 BTC buy-and-hold 对照
+- `data.source=synthetic` 时日志与报告标为 **smoke_test**，不得当作收益结论
+- `output/backtest/pnl.csv`（含 `equity_usd` 等）
+- `output/backtest/ledger.csv`：option trade/settlement/MTM、perp MTM/funding/rebalance、NAV snapshot
 
 ### 8.3 局限
 
-- 成交成本仍是简化模型：期权用固定每张手续费和 mark 百分比滑点；Perp funding 用日频固定比例近似  
-- 期权按日频 mark-to-market；到期日按 BTC 现金结算 payoff，未模拟盘中路径  
-- 合成数据回撤浅，部分路径（下跌分批）可能很少触发
+- synthetic 链无真实 funding/跳空/深度；正式 research 需历史 chain + funding 序列
+- 期权日频 MTM；交割价默认要求显式 delivery（或 smoke 开启 proxy）
+- 单槽 wing 尚不能同时持有 Put+Call（见交接文档）
 
 ---
 
 ## 9. Wheel 引擎详解
 
-**文件**：`strategy/wheel.py`  
+**文件**：`strategy/wheel.py`
 **核心函数**：`run_wheel_day(st, date, snap, spot, iv_rank, cfg, regime, ...)`
 
 ### 9.1 单日处理顺序
@@ -418,20 +426,20 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 | LONG_PERP | 周/日 Call + 周/日 Put |
 | SHORT_CALL | 日 Call + 周/日 Put |
 
-**趋势过滤**：
+**趋势过滤**（与代码一致）：
 
-- `up`：去掉所有 Put 候选（保留 Call）  
-- `down`：去掉所有 Call 候选（备兑周 Call 在 Perp 多头时例外保留）
+- `up`：去掉所有 **Call** 候选（保留 Put）；同时 `_trim_wind_legs` 平逆风 Call
+- `down`：去掉所有 **Put** 候选（保留 Call；备兑周 Call 在 Perp 多头时例外保留）；同时平逆风 Put
 
 ### 9.4 选合约 `strategy/calendar.py`
 
 `pick_sell_leg(quotes, option_type, tenor=..., mode="premium", ...)`：
 
-1. **日权**：DTE ≤ `daily_max_dte`（默认 3），从最短 DTE 试起  
-2. **周权**：目标 DTE ≈ 7，备选 10、14  
-3. 过滤：`mark_price >= min_sell_premium_btc`（默认 0.01 BTC）  
-4. 过滤：`|delta| <= max_sell_delta`（默认 0.35）  
-5. 在合格池中选最接近 `put_delta` / `call_delta`（默认 0.25）的合约  
+1. **日权**：DTE ≤ `daily_max_dte`（默认 3），从最短 DTE 试起
+2. **周权**：目标 DTE ≈ 7，备选 10、14
+3. 过滤：`mark_price >= min_sell_premium_btc`（默认 0.01 BTC）
+4. 过滤：`|delta| <= max_sell_delta`（默认 0.35）
+5. 在合格池中选最接近 `put_delta` / `call_delta`（默认 0.25）的合约
 
 **备兑约束**：`LONG_PERP` 卖周 Call 时，`strike >= basis_strike`。
 
@@ -472,8 +480,8 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 ### 10.1 PremiumPool（`strategy/premium.py`）
 
-- `credit(amount)`：卖权收权利金  
-- `debit(amount)`：买回平仓、买尾部（余额不足时 `debit` 失败）  
+- `credit(amount)`：卖权收权利金
+- `debit(amount)`：买回平仓、买尾部（余额不足时 `debit` 失败）
 - `allocate(max_amount, pct)`：单次拨款上限 = `balance × premium_pct_to_tail`（默认 50%）
 - Step3 会把 `PremiumPool.ledger` 增量转换成 `premium_cashflow` 事件；最终展示的 `premium_pool / earned / spent` 由 `accounting/premium.py` 从事件账本回推。
 
@@ -492,17 +500,17 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 ### 10.3 建仓条件 `should_buy_tail`
 
-1. **强制套保**：有卖 Put 且 `force_hedge_on_short_put=true` → 即使溢价池不足也建仓（可透支 balance）  
-2. **常规**：溢价池 ≥ `min_premium_btc`（0.005 BTC）且存在需套保敞口  
+1. **强制套保**：有卖 Put 且 `force_hedge_on_short_put=true` → 即使溢价池不足也建仓（可透支 balance）
+2. **常规**：溢价池 ≥ `min_premium_btc`（0.005 BTC）且存在需套保敞口
 3. **扣款**：一旦买入完整尾部仓位，溢价池按完整估算成本扣款；`premium_pct_to_tail` 只用于预算判断，不会只扣部分成本却记录完整仓位。
 
 ### 10.4 滚动（`strategy/rollover.py`）
 
 当尾部 DTE < `rollover_dte`（14）时，候选新腿需通过：
 
-1. **盘口**：spread ≤ 12%  
-2. **定价**：新腿 mark 不超过旧腿 2.5 倍  
-3. **资金**：滚动成本 ≤ 溢价池余额  
+1. **盘口**：spread ≤ 12%
+2. **定价**：新腿 mark 不超过旧腿 2.5 倍
+3. **资金**：滚动成本 ≤ 溢价池余额
 
 ---
 
@@ -519,9 +527,9 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 对每条短腿计算压力 mark（价格冲击 + Vega 抬升 + contingency），求和：
 
-- **ITM 卖 Put**：MM × `itm_put_mm_factor`（0.45），近似 Deribit「≈ -F」  
-- **已有 ITM 卖 Put 再卖 OTM Put**：超出部分按 `covered_put_spread_factor`（0.15）计价差保证金  
-- **有远期长 Put 套保**：OTM 卖 Put 的 MM × `(1 - tail_mm_offset)`，默认减 35%  
+- **ITM 卖 Put**：MM × `itm_put_mm_factor`（0.45），近似 Deribit「≈ -F」
+- **已有 ITM 卖 Put 再卖 OTM Put**：超出部分按 `covered_put_spread_factor`（0.15）计价差保证金
+- **有远期长 Put 套保**：OTM 卖 Put 的 MM × `(1 - tail_mm_offset)`，默认减 35%
 - **Perp**：`|contracts| × 10 / spot × perp_mm_rate`
 
 ### 11.3 MM 上限
@@ -563,8 +571,8 @@ volatile → max_mm_pct_volatile = 30%
 
 ### 12.2 捡尸体（`carcass.py`）
 
-- ATM IV ≥ 100%  
-- 近 ATM 周 Put spread ≥ 8%  
+- ATM IV ≥ 100%
+- 近 ATM 周 Put spread ≥ 8%
 - 效果：放宽最低权利金（×0.5）、`premium_only` 选最贵腿、IV 乘数最高 3×、日权止盈 65%
 
 ---
@@ -573,9 +581,9 @@ volatile → max_mm_pct_volatile = 30%
 
 ### 13.1 `DeribitRest`（`deribit/rest.py`）
 
-- JSON-RPC over HTTP，`/api/v2/{method}`  
-- `testnet: true` → `https://test.deribit.com`  
-- 私有接口：HMAC-SHA256 签名  
+- JSON-RPC over HTTP，`/api/v2/{method}`
+- `testnet: true` → `https://test.deribit.com`
+- 私有接口：HMAC-SHA256 签名
 
 ### 13.2 主要 API 调用
 
@@ -617,23 +625,23 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 
 ### 14.2 执行流程 `run_strategy`
 
-1. 获取 `output/live/execution.lock` 非阻塞进程锁；已有实盘进程时立即停止  
-2. 查询永续合约规格、账户权益、期权与永续实际持仓；失败时真实执行直接停止  
-3. 将真实 `equity` 注入配置，再执行 Step1(deribit) → Step2 → Step3  
-4. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`  
-5. 调用 `simulate_portfolio(add_positions=false, simulated_positions=target)`，检查 `projected_maintenance_margin`  
-6. 增加永续敞口时先成交永续；期权按平空头→买保护→卖旧保护→开空头执行；减少永续时最后执行  
-7. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；取消失败同样判定为未完成  
+1. 获取 `output/live/execution.lock` 非阻塞进程锁；已有实盘进程时立即停止
+2. 查询永续合约规格、账户权益、期权与永续实际持仓；失败时真实执行直接停止
+3. 将真实 `equity` 注入配置，再执行 Step1(deribit) → Step2 → Step3
+4. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`
+5. 调用 `simulate_portfolio(add_positions=false, simulated_positions=target)`，检查 `projected_maintenance_margin`
+6. 增加永续敞口时先成交永续；期权按平空头→买保护→卖旧保护→开空头执行；减少永续时最后执行
+7. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；取消失败同样判定为未完成
 8. 最后重新查询完整仓位，保存 confirmed/partial 状态、成交明细与累计期权成交现金流；默认同一 UTC 日期不重复生成目标
 
 ### 14.3 OptionsRebalancer
 
-- 对比交易所 `current` vs `target`，生成买卖订单  
-- 限价单：mid ± `limit_offset_pct`（默认 2%）  
-- 按交易所 `min_trade_amount` 与 tick size 校验数量、对齐价格  
-- 顺序：平短仓、买保护腿、卖旧长腿、开新短仓；多空反转拆成平仓与开仓两笔  
-- 相关挂单存在时停止；下单响应必须确认 `filled`，提交成功不等于调仓成功  
-- `execution.dry_run: true`（默认）只打印计划  
+- 对比交易所 `current` vs `target`，生成买卖订单
+- 限价单：mid ± `limit_offset_pct`（默认 2%）
+- 按交易所 `min_trade_amount` 与 tick size 校验数量、对齐价格
+- 顺序：平短仓、买保护腿、卖旧长腿、开新短仓；多空反转拆成平仓与开仓两笔
+- 相关挂单存在时停止；下单响应必须确认 `filled`，提交成功不等于调仓成功
+- `execution.dry_run: true`（默认）只打印计划
 - 真实执行失败后保存 partial 实际状态，下次运行先做状态核对。
 
 ### 14.4 凭证配置
@@ -727,9 +735,17 @@ execution:
 
 ```yaml
 backtest:
-  option_fee_btc_per_contract: 0.0003
+  option_trade_fee_btc: 0.0003
+  option_trade_fee_cap_pct: 0.125
+  option_fee_btc_per_contract: 0.0003   # 旧别名
   option_slippage_pct: 0.02
-  perp_funding_rate_daily: 0.0
+  option_delivery_rate: 0.00015
+  option_delivery_cap_pct: 0.125
+  perp_trade_fee_bps: 5.0
+  perp_funding_rate_8h: 0.0
+  perp_funding_rate_daily: 0.0          # 旧别名 → 8h = daily/3
+  decision_hour_utc: 9
+  allow_delivery_price_proxy: true      # 仅 synthetic smoke
 ```
 
 ---
@@ -807,11 +823,11 @@ python run_trade.py --execute
 | 项目 | 关系 |
 |------|------|
 | **us_equity_trader** | 兄弟项目，结构相似（step1–4 + common.py）；美股 IBKR vs 本系统 Deribit |
-| **crypto_options_trader** | 独立的 BTC 期权 Wheel 实现，不依赖兄弟项目运行 |
+| **crypto_options_trader** | 独立的 BTC inverse short-vol 实现，不依赖兄弟项目运行 |
 
 ```
 四步流水线 ──► us_equity_trader（美股现货）
-             └──► crypto_options_trader（BTC 期权 Wheel）
+             └──► crypto_options_trader（BTC inverse short-vol）
 ```
 
 ---
@@ -820,19 +836,20 @@ python run_trade.py --execute
 
 | 术语 | 含义 |
 |------|------|
-| Wheel | 卖 Put → 接货 → 备兑卖 Call → 循环 |
-| 备兑 / Covered | 有底仓再卖期权（口语「背对」多为此意） |
-| CSP | Cash-Secured Put，现金担保卖 Put |
-| Covered Call | 持多卖 Call |
-| IV Rank | 当前 IV 在近期历史中的分位数 |
+| Synthetic short-vol | 本策略产品名：短端卖权 + 合成 Perp + wing |
+| Wheel（兼容名） | 历史状态机文件名；经济含义见 short-vol，非美股接货 Wheel |
+| Synthetic exposure lot | 到期 Put 对应开出的 Perp 批次 |
+| Short premium leg | 收取权利金的短期卖出期权 |
+| Protective wing | 与短腿匹配的远端保护期权 |
+| Settlement | 交易所现金交割事件（非 assignment） |
+| IV Rank / percentile | 近窗分位数；勿与经典 (cur-low)/(high-low) 混用 |
 | Regime | 市场状态：normal / volatile |
 | 日权 / 周权 | DTE ≤3 / ~7 天的卖单 |
-| 溢价池 | PremiumPool，累计权利金用于买尾部 |
-| 尾部 | 远期深 OTM Put 套保腿 |
+| 溢价池 | PremiumPool，累计权利金按预算买尾部 |
 | 捡尸体 | 极高 IV + 薄盘口时激进卖贵权 |
-| MM | Maintenance Margin，维持保证金 |
+| MM | max(span_lite, scenario_shock) 维持保证金近似 |
 | Inverse Perp | 币本位永续，盈亏以 BTC 结算 |
-| span_lite | 本项目离线 MM 近似，非 Deribit 官方 PME |
+| smoke test | synthetic 回测标签；非收益结论 |
 
 ---
 
@@ -840,12 +857,12 @@ python run_trade.py --execute
 
 ### 20.1 当前限制
 
-1. **回测简化**：已有固定手续费、滑点和 funding 近似；到期结算仍按日频收盘价近似。  
-2. **合成数据**：回撤偏浅，下跌分批 / 捡尸体日志可能很少。  
-3. **单标的**：默认仅 BTC；ETH 需扩展 universe 与 perp 配置。  
-4. **非 git 子项目**：整个 `crypto_options_trader` 目录目前无独立 git 历史。  
-5. **Greeks**：Deribit 链缺 Delta 时用 mark IV 和 Black-Scholes 近似；实盘高精度可开启逐合约 ticker 或改用交易所 greeks。
-6. **实盘验证**：执行适配层有接口契约与模拟成交测试，但发布前仍必须使用 Deribit testnet 做端到端订单与 PM 验证。
+1. **回测**：费率表已落地，但正式 research 仍缺完整历史 chain/funding；synthetic 仅 smoke。
+2. **合成数据**：回撤偏浅，下跌分批 / 捡尸体日志可能很少。
+3. **单标的**：默认仅 BTC；ETH 需扩展 universe 与 perp 配置。
+4. **Wing 单槽**：尚不能同时持有 Put+Call wing。
+5. **Greeks**：Deribit 链缺 Delta 时用 mark IV 和 Black-Scholes 近似。
+6. **实盘**：默认 `dry_run: true`；上线前须 testnet 端到端验证。
 
 ### 20.2 扩展建议
 

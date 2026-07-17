@@ -9,6 +9,7 @@ import pandas as pd
 
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
+from models.fees import FeeSchedule, is_daily_option_expiry
 from models.instruments import PERP_COL
 from models.option_math import (
     expiry_date,
@@ -53,6 +54,8 @@ class BacktestEngine:
         self.spec = spec or get_perp_spec(perp_symbol, self.cfg)
         self.initial_equity_btc = float(self.cfg.get("account", {}).get("equity_btc", 1.0))
         backtest_cfg = self.cfg.get("backtest", {})
+        self.fees = FeeSchedule.from_config(self.cfg)
+        # 保留旧字段供测试/诊断读取；实际计费走 self.fees
         self.option_fee_btc_per_contract = float(backtest_cfg.get("option_fee_btc_per_contract", 0.0))
         self.option_slippage_pct = float(backtest_cfg.get("option_slippage_pct", 0.0))
         self.perp_funding_rate_daily = float(backtest_cfg.get("perp_funding_rate_daily", 0.0))
@@ -121,7 +124,7 @@ class BacktestEngine:
 
             nav_before_rebalance = self._nav(ledger, book, curr_marks)
             self._rebalance_options(ledger, book, date_str, target, curr_marks, opt_cols)
-            self._rebalance_perp(ledger, book, date_str, target)
+            self._rebalance_perp(ledger, book, date_str, target, curr_spot)
             gross = self._gross_exposure(book, curr_marks, curr_spot)
             nav = self._nav(ledger, book, curr_marks)
 
@@ -228,7 +231,13 @@ class BacktestEngine:
                 symbol, parsed.expiry_str, delivery_prices, raw_spot, curr_spot,
             )
             payoff = option_payoff_btc(price, parsed.strike, parsed.option_type)
-            cashflow = qty * payoff  # long 收、short 付（BTC 现金交割）
+            delivery_fee = self.fees.option_delivery_fee_btc(
+                amount=qty,
+                option_price_btc=payoff,
+                is_daily=is_daily_option_expiry(parsed.expiry_str),
+                as_of=date,
+            )
+            cashflow = qty * payoff - delivery_fee  # long 收、short 付；交割费恒为成本
             position_after = book.apply_delta(symbol, -qty)
             ledger.record(LedgerEvent(
                 date=date,
@@ -246,6 +255,8 @@ class BacktestEngine:
                     "expiration_timestamp": expiration.isoformat(),
                     "delivery_price": price,
                     "delivery_price_proxy": is_proxy,
+                    "delivery_fee_btc": delivery_fee,
+                    "is_daily_expiry": is_daily_option_expiry(parsed.expiry_str),
                     "settlement_event_id": f"{symbol}|{parsed.expiry_str}",
                 },
             ))
@@ -292,17 +303,17 @@ class BacktestEngine:
         elapsed_days: float = 1.0,
     ) -> float:
         contracts = book.get(self.perp_col)
-        if (
-            contracts == 0
-            or curr_spot <= 0
-            or self.perp_funding_rate_daily == 0
-            or elapsed_days <= 0
-        ):
+        if contracts == 0 or curr_spot <= 0 or elapsed_days <= 0:
             return 0.0
         signed_notional_btc = btc_exposure_from_contracts(contracts, curr_spot, self.spec)
-        funding = -signed_notional_btc * self.perp_funding_rate_daily * elapsed_days
+        funding = self.fees.perp_funding_btc(
+            signed_notional_btc,
+            elapsed_days=elapsed_days,
+            as_of=date,
+        )
         if abs(funding) < 1e-12:
             return 0.0
+        tier = self.fees.tier_for(date)
         ledger.record(LedgerEvent(
             date=date,
             event_type=EventType.PERP_FUNDING,
@@ -311,10 +322,10 @@ class BacktestEngine:
             cashflow_btc=funding,
             pnl_btc=funding,
             position_after=contracts,
-            reason="daily_perp_funding",
+            reason="continuous_perp_funding",
             metadata={
                 "spot": curr_spot,
-                "funding_rate_daily": self.perp_funding_rate_daily,
+                "funding_rate_8h": tier.perp_funding_rate_8h,
                 "elapsed_days": elapsed_days,
             },
         ))
@@ -365,9 +376,12 @@ class BacktestEngine:
                 continue
             mark_price = float(marks.get(symbol, 0.0))
             trade_price = self._trade_price(mark_price, delta)
-            # 到期日平仓 = Deribit 现金结算，无 taker 费；只对非到期的开/平收手续费。
+            # 到期日平仓 = Deribit 现金结算，走 settlement 路径；此处仅非到期开/平收交易费。
             expiry_settle = abs(desired) < 1e-12 and self._is_expiry(symbol, date)
-            fee = 0.0 if expiry_settle else abs(delta) * self.option_fee_btc_per_contract
+            fee = (
+                0.0 if expiry_settle
+                else self.fees.option_trade_fee_btc(trade_price, delta, date)
+            )
             cashflow = -delta * trade_price - fee
             position_after = book.apply_delta(symbol, delta)
             ledger.record(LedgerEvent(
@@ -386,13 +400,34 @@ class BacktestEngine:
                 },
             ))
 
-    def _rebalance_perp(self, ledger: Ledger, book: PositionBook, date: str, target: pd.Series) -> None:
+    def _rebalance_perp(
+        self,
+        ledger: Ledger,
+        book: PositionBook,
+        date: str,
+        target: pd.Series,
+        spot: float,
+    ) -> None:
         desired = float(target.get(self.perp_col, 0.0))
         current = book.get(self.perp_col)
         delta = desired - current
         if abs(delta) < 1e-12:
             return
+        notional = abs(btc_exposure_from_contracts(delta, spot, self.spec)) if spot > 0 else 0.0
+        fee = self.fees.perp_trade_fee_btc(notional, date)
         position_after = book.apply_delta(self.perp_col, delta)
+        if abs(fee) > 1e-12:
+            ledger.record(LedgerEvent(
+                date=date,
+                event_type=EventType.PERP_REBALANCE,
+                instrument=self.spec.symbol,
+                quantity=0.0,
+                cashflow_btc=-fee,
+                pnl_btc=-fee,
+                position_after=position_after,
+                reason="perp_trade_fee",
+                metadata={"fee_btc": fee, "notional_btc": notional, "spot": spot},
+            ))
         ledger.record(LedgerEvent(
             date=date,
             event_type=EventType.PERP_REBALANCE,
@@ -400,6 +435,7 @@ class BacktestEngine:
             quantity=delta,
             position_after=position_after,
             reason="rebalance_perp_target",
+            metadata={"fee_btc": fee, "spot": spot},
         ))
 
     def _nav(self, ledger: Ledger, book: PositionBook, marks: pd.Series) -> float:

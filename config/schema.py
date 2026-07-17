@@ -113,7 +113,13 @@ SCHEMA: dict[str, dict[str, str]] = {
     },
     "backtest": {
         "option_fee_btc_per_contract": "nonnegative",
+        "option_trade_fee_btc": "nonnegative",
+        "option_trade_fee_cap_pct": "pct_lt1",
         "option_slippage_pct": "pct_lt1",
+        "option_delivery_rate": "nonnegative",
+        "option_delivery_cap_pct": "pct_lt1",
+        "perp_trade_fee_bps": "nonnegative",
+        "perp_funding_rate_8h": "number",
         "perp_funding_rate_daily": "number",
         "decision_hour_utc": "nonnegative",
         "allow_delivery_price_proxy": "bool",

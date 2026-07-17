@@ -1,0 +1,137 @@
+"""回测绩效：双计价 NAV、benchmark、smoke 标签。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+
+@dataclass(frozen=True)
+class PerformanceReport:
+    mode: str  # "smoke_test" | "research"
+    trading_days: int
+    cagr_btc: float
+    cagr_usd: float
+    max_drawdown_btc: float
+    max_drawdown_usd: float
+    tail_loss_btc: float
+    tail_loss_usd: float
+    sharpe_btc: float
+    total_return_btc: float
+    total_return_usd: float
+    buy_hold_cagr_btc: float
+    buy_hold_cagr_usd: float
+    buy_hold_max_drawdown_usd: float
+
+    def as_dict(self) -> dict:
+        return {
+            "mode": self.mode,
+            "trading_days": self.trading_days,
+            "cagr_btc": self.cagr_btc,
+            "cagr_usd": self.cagr_usd,
+            "max_drawdown_btc": self.max_drawdown_btc,
+            "max_drawdown_usd": self.max_drawdown_usd,
+            "tail_loss_btc": self.tail_loss_btc,
+            "tail_loss_usd": self.tail_loss_usd,
+            "sharpe_btc": self.sharpe_btc,
+            "total_return_btc": self.total_return_btc,
+            "total_return_usd": self.total_return_usd,
+            "buy_hold_cagr_btc": self.buy_hold_cagr_btc,
+            "buy_hold_cagr_usd": self.buy_hold_cagr_usd,
+            "buy_hold_max_drawdown_usd": self.buy_hold_max_drawdown_usd,
+        }
+
+
+def _max_drawdown(equity: pd.Series) -> float:
+    if equity.empty:
+        return 0.0
+    return float((equity / equity.cummax() - 1.0).min())
+
+
+def _cagr(equity: pd.Series, *, periods_per_year: float = 365.0) -> float:
+    if len(equity) < 2:
+        return 0.0
+    start = float(equity.iloc[0])
+    end = float(equity.iloc[-1])
+    if start <= 0 or end <= 0:
+        return 0.0
+    years = max(len(equity) - 1, 1) / periods_per_year
+    if years <= 0:
+        return 0.0
+    return float((end / start) ** (1.0 / years) - 1.0)
+
+
+def _tail_loss(returns: pd.Series, quantile: float = 0.05) -> float:
+    clean = returns.dropna()
+    if clean.empty:
+        return 0.0
+    return float(clean.quantile(quantile))
+
+
+def _sharpe(returns: pd.Series, *, periods_per_year: float = 365.0) -> float:
+    clean = returns.dropna()
+    if clean.empty or clean.std() <= 0:
+        return 0.0
+    return float(clean.mean() / clean.std() * np.sqrt(periods_per_year))
+
+
+def attach_usd_nav(pnl: pd.DataFrame, spot: pd.Series) -> pd.DataFrame:
+    """在 BTC NAV 上附加 USD NAV（equity_btc × spot）。"""
+    out = pnl.copy()
+    aligned = spot.reindex(out.index).ffill()
+    out["spot"] = aligned
+    out["equity_usd"] = out["equity_btc"] * aligned
+    if len(out) > 0 and out["equity_usd"].iloc[0] > 0:
+        out["cumulative_return_usd"] = out["equity_usd"] / out["equity_usd"].iloc[0] - 1.0
+        out["strategy_return_usd"] = out["equity_usd"].pct_change().fillna(0.0)
+    else:
+        out["cumulative_return_usd"] = 0.0
+        out["strategy_return_usd"] = 0.0
+    return out
+
+
+def buy_hold_equity(spot: pd.Series, initial_btc: float = 1.0) -> pd.DataFrame:
+    """无杠杆 BTC buy-and-hold：持有 initial_btc，USD NAV = BTC × spot。"""
+    s = spot.dropna()
+    if s.empty:
+        return pd.DataFrame(columns=["equity_btc", "equity_usd", "spot"])
+    eq_btc = pd.Series(initial_btc, index=s.index, dtype=float)
+    return pd.DataFrame({
+        "equity_btc": eq_btc,
+        "equity_usd": eq_btc * s,
+        "spot": s,
+    })
+
+
+def build_performance_report(
+    pnl: pd.DataFrame,
+    spot: pd.Series,
+    *,
+    initial_equity_btc: float = 1.0,
+    data_source: str = "synthetic",
+) -> PerformanceReport:
+    mode = "smoke_test" if str(data_source).lower() in {"synthetic", "smoke", "smoke_test"} else "research"
+    frame = attach_usd_nav(pnl, spot)
+    bh = buy_hold_equity(spot.reindex(frame.index).ffill(), initial_btc=initial_equity_btc)
+
+    ret_btc = frame["strategy_return"] if "strategy_return" in frame else frame["equity_btc"].pct_change().fillna(0.0)
+    ret_usd = frame["strategy_return_usd"]
+
+    return PerformanceReport(
+        mode=mode,
+        trading_days=len(frame),
+        cagr_btc=_cagr(frame["equity_btc"]),
+        cagr_usd=_cagr(frame["equity_usd"]),
+        max_drawdown_btc=_max_drawdown(frame["equity_btc"]),
+        max_drawdown_usd=_max_drawdown(frame["equity_usd"]),
+        tail_loss_btc=_tail_loss(ret_btc),
+        tail_loss_usd=_tail_loss(ret_usd),
+        sharpe_btc=_sharpe(ret_btc),
+        total_return_btc=float(frame["cumulative_return"].iloc[-1]) if len(frame) else 0.0,
+        total_return_usd=float(frame["cumulative_return_usd"].iloc[-1]) if len(frame) else 0.0,
+        buy_hold_cagr_btc=_cagr(bh["equity_btc"]) if len(bh) else 0.0,
+        buy_hold_cagr_usd=_cagr(bh["equity_usd"]) if len(bh) else 0.0,
+        buy_hold_max_drawdown_usd=_max_drawdown(bh["equity_usd"]) if len(bh) else 0.0,
+    )

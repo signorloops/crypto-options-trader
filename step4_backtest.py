@@ -1,5 +1,7 @@
 """
 Step 4 — 回测（期权 mark + Inverse Perp PnL）
+
+synthetic 数据源的结果一律标为 smoke_test，不得当作收益结论。
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ import logging
 import pandas as pd
 
 from backtest.engine import BacktestEngine, BacktestResult
+from backtest.metrics import attach_usd_nav, build_performance_report
 from common import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs, load_config, log_setup
 from models.instruments import PERP_COL
 from models.option_math import dte_at, parse_option_symbol, theoretical_mark_btc
@@ -105,6 +108,7 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     snapshots = cache["snapshots"]
     spot = cache["underlying_close"].iloc[:, 0]
     spec = get_perp_spec(get_perp_symbol(cfg), cfg)
+    data_source = str(cfg.get("data", {}).get("source", "synthetic"))
 
     if positions is None:
         positions = pd.read_csv(WEIGHTS_PATH, index_col=0, parse_dates=True) if WEIGHTS_PATH.exists() else run_step3(cfg)[0]
@@ -117,28 +121,47 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     if pnl.empty:
         logger.warning("step4: 空 pnl（无交易日/数据），跳过汇总")
         return pnl
+
+    pnl = attach_usd_nav(pnl, spot)
+    report = build_performance_report(
+        pnl,
+        spot,
+        initial_equity_btc=float(cfg.get("account", {}).get("equity_btc", 1.0)),
+        data_source=data_source,
+    )
+
     ensure_output_dirs()
     pnl.to_csv(PNL_PATH)
     result.events.to_csv(LEDGER_PATH, index=False)
 
-    total_return = pnl["cumulative_return"].iloc[-1]
-    total_pnl = pnl["cumulative_pnl"].iloc[-1]
-    max_dd = (pnl["equity_btc"] / pnl["equity_btc"].cummax() - 1.0).min()
-    sharpe = (
-        pnl["strategy_return"].mean() / pnl["strategy_return"].std() * (365 ** 0.5)
-        if pnl["strategy_return"].std() > 0 else 0.0
-    )
+    mode_tag = "SMOKE TEST（synthetic，非收益结论）" if report.mode == "smoke_test" else "research"
+    logger.info(f"回测模式: {mode_tag}")
     logger.info(f"Perp: inverse {spec.symbol} (${spec.contract_size_usd}/张, 结算 {spec.settle_ccy})")
-    logger.info(f"回测交易日: {len(pnl)}")
+    logger.info(f"回测交易日: {report.trading_days}")
     logger.info(f"期权 PnL 合计: {pnl['opt_pnl'].sum():.6f} BTC")
     logger.info(f"Perp PnL 合计: {pnl['perp_pnl_btc'].sum():.6f} BTC")
     if "perp_funding_btc" in pnl:
         logger.info(f"Perp Funding 合计: {pnl['perp_funding_btc'].sum():.6f} BTC")
-    logger.info(f"累计 PnL: {total_pnl:.6f} BTC")
-    logger.info(f"累计收益率 (NAV): {total_return:.2%}")
-    logger.info(f"最大回撤: {max_dd:.2%}")
-    logger.info(f"Sharpe (近似): {sharpe:.2f}")
+    logger.info(f"累计 PnL: {pnl['cumulative_pnl'].iloc[-1]:.6f} BTC")
+    logger.info(
+        f"累计收益 BTC/USD: {report.total_return_btc:.2%} / {report.total_return_usd:.2%}"
+    )
+    logger.info(
+        f"CAGR BTC/USD: {report.cagr_btc:.2%} / {report.cagr_usd:.2%}"
+    )
+    logger.info(
+        f"最大回撤 BTC/USD: {report.max_drawdown_btc:.2%} / {report.max_drawdown_usd:.2%}"
+    )
+    logger.info(
+        f"尾部损失(5%%) BTC/USD: {report.tail_loss_btc:.4%} / {report.tail_loss_usd:.4%}"
+    )
+    logger.info(f"Sharpe (BTC, 365d): {report.sharpe_btc:.2f}")
+    logger.info(
+        f"Buy&Hold CAGR BTC/USD: {report.buy_hold_cagr_btc:.2%} / {report.buy_hold_cagr_usd:.2%}"
+    )
     logger.info(f"事件账本: {LEDGER_PATH}")
+    if report.mode == "smoke_test":
+        logger.warning("synthetic 回测仅为 smoke test，请勿据此宣称策略收益")
     return pnl
 
 

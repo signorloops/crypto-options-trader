@@ -4,49 +4,51 @@
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–5 已完成（交接 xfail 清零）；下一步为 Phase 6（回测与文档重建）。工作区原本已有未提交修改，必须保留。
+> 当前状态：Phase 0–6 已完成；工作区原本已有未提交修改，必须保留。`dry_run: true` 未改。
 
 ---
 
-## 0. 进度交接（2026-07-17 第六轮：Phase 0–5 已完成）
+## 0. 进度交接（2026-07-17 第七轮：Phase 6 回测与文档）
 
 > 本节为实施进度更新，供下一位接手 Agent 优先阅读；下文 §1–§18 为原始审查结论，仍然有效。
 
 ### 0.1 已完成
 
-**Phase 0–4**：见前几轮（失败测试、精确结算、lot 守恒、执行依赖、场景冲击 MM）。
+**Phase 0–5**：结算、lot 守恒、执行依赖、场景 MM、双边 wing / 严格 premium / 持久 exit（见前几轮）。
 
-**Phase 5（策略信号和预算规则 — 本轮最小验收集）**：
+**Phase 6（回测与文档重建 — 本轮）**：
 
-- `strategy/tail.py`：双边 short 时 `choose_tail_side` 返回 `("P", "C")`；`normalize_tail_sides` 供调用方统一处理。
-- `step3_substrat.py`：正常 tail 买入严格受 `premium_pct_to_tail` 预算约束（移除 balance 绕过）；`_manage_tail` 按所需 sides 顺序买入。
-- `strategy/wheel.py`：`ShortLeg` 持久化 `exit_policy_id` / `take_profit_pct`；日权止盈不再门控于当前 regime。
-
-> 注：constant-maturity IV、implied vs realized edge、drawdown cooldown、多 wing 并行持仓等 Phase 5 扩展项仍可后续加深；本轮以 §0 xfail 清零为验收。
+- `models/fees.py`：带生效日的 option trade（price cap）、daily/非 daily delivery、perp trade bps、8h funding 连续计提；旧扁平字段兼容。
+- `backtest/engine.py`：接线 FeeSchedule（trade/delivery/funding/perp fee）。
+- `backtest/metrics.py` + `step4_backtest.py`：双计价 NAV、CAGR/回撤/尾部损失、buy-and-hold；`synthetic` → `smoke_test` 标签。
+- `config/default.yaml` / `schema.py`：费率字段。
+- `docs/PROJECT_GUIDE.md`：产品叙事改为 inverse synthetic short-vol；趋势说明与代码对齐。
 
 ### 0.2 本轮验证证据
 
 ```text
-.venv/bin/python -m pytest        # 96 passed
+.venv/bin/python -m pytest        # 103 passed
 .venv/bin/ruff check .            # All checks passed!
 git diff --check                  # 无输出，退出码 0
 ```
 
 ### 0.3 关键决策（后续不要回退）
 
-- 日频 09:00 UTC；到期显式交割账本；Put/Perp/Call lot 守恒。
-- mandatory hedge 未确认阻止 dependent shorts；风控拒绝回滚 state。
-- MM = max(span_lite, scenario_shock)；volatile 使用更低 new_risk_limit。
-- 双边 short 需要双边 wing 信号；普通 tail 不得绕过 premium 预算；exit policy 随腿持久。
+- synthetic 回测只标 smoke test，不作收益结论。
+- delivery fee 区分 daily（启发式：非周五）与非 daily；正式回测应读 instrument kind。
+- funding 用 8h rate 连续计提；`perp_funding_rate_daily / 3` 仅作旧配置桥接。
+- 文档不再使用 cash-secured / assignment / 实物接货表述。
 
-### 0.4 下一步（Phase 6：回测与文档重建）
+### 0.4 下一步（可选深化）
 
-按 §9 Phase 6：历史 chain/funding/delivery、完整 fees、双计价 NAV、benchmark/walk-forward、更新 `docs/PROJECT_GUIDE.md` 产品叙事。synthetic 结果仅标 smoke test。
+- 历史 chain / funding / delivery adapter（真正 research 模式）。
+- walk-forward；多 wing 并行账本；implied vs realized edge。
+- 保持 `dry_run: true`，不连主网。
 
 ### 0.5 仍未解决的风险
 
-- 单槽 tail 尚不能同时持有 Put+Call wing（已日志提示）；多 wing 账本待扩展。
-- IV 信号仍偏 mark/近月；implied vs realized、可成交过滤未完整落地。
+- 单槽 tail 尚不能同时持有 Put+Call wing。
+- IV 信号仍偏 mark/近月；可成交过滤未完整落地。
 - 场景集以 spot 为主；vol/time/skew 联合重估可继续加深。
 - `dry_run: true` 未改；未连接主网。
 
@@ -997,20 +999,12 @@ git status --short
 ```text
 你正在接手 /home/linus/Documents/crypto_options_trader。
 
-先完整阅读 docs/AI_AGENT_HANDOFF.md（特别是 §0 进度交接：Phase 0–4 已完成），
-再执行 git status --short、git diff --stat、git diff --check，并逐个检查准备修改文件的
-现有 diff。当前工作区已有用户的未提交修改，严禁 reset、checkout 或覆盖它们。
+先完整阅读 docs/AI_AGENT_HANDOFF.md（特别是 §0：Phase 0–5 已完成，xfail 清零），
+再执行 git status --short、git diff --stat、git diff --check。严禁 reset/checkout 覆盖用户修改。
 
-目标不是传统 Wheel，而是 BTC inverse synthetic short-vol。Phase 0–4 已完成；从 Phase 5
-（策略信号和预算规则：双边 wing、严格 premium 预算、持久 exit policy 等）开始，
-不要一次跨多个 Phase，不要连接主网，不要把 synthetic backtest 当作策略有效性证明。
-
-tests/ 下仍有 3 个 xfail(strict=True) 测试刻画 Phase 5 的已知缺陷：完成对应 Phase 后
-移除 marker 并确认通过。每完成一个阶段，运行窄测试、全量 pytest、ruff 和
-git diff --check；报告命令输出、新增 diff、保留的原有 diff，以及尚未解决的经济风险。
-任何 mandatory hedge 未确认时，必须阻止 dependent short；任何 Put/Perp/Call 数量关系
-都必须按 lot 守恒；任何到期头寸都必须产生一次且仅一次、带 delivery price 的
-settlement ledger event。
+目标是 BTC inverse synthetic short-vol。Phase 0–6 已完成。可选深化：历史 chain/funding
+adapter、walk-forward、多 wing 账本。不要连接主网，保持 `dry_run: true`。
+不要把 synthetic backtest 当作收益结论。每阶段跑全量 pytest、ruff、git diff --check。
 ```
 
 ## 18. 最终完成定义

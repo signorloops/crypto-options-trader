@@ -86,9 +86,17 @@ execution:
   one_decision_per_day: true
 
 backtest:
-  option_fee_btc_per_contract: 0.0003
+  # 交易费：MIN(flat, cap_pct × price) × |amount|（BTC）
+  option_trade_fee_btc: 0.0003
+  option_trade_fee_cap_pct: 0.125
+  option_fee_btc_per_contract: 0.0003   # 旧别名，与 option_trade_fee_btc 等价
   option_slippage_pct: 0.02
-  perp_funding_rate_daily: 0.0
+  # 交割费：daily=0；非 daily 按 rate×|amount|，受 cap_pct×payoff 限制
+  option_delivery_rate: 0.00015
+  option_delivery_cap_pct: 0.125
+  perp_trade_fee_bps: 5.0              # 相对 BTC 名义
+  perp_funding_rate_8h: 0.0            # 正式回测应接入历史 8h rate
+  perp_funding_rate_daily: 0.0         # 旧别名；未设 8h 时按 daily/3 换算
   decision_hour_utc: 9                 # 回测行决策时刻（08:00 UTC 交割之后）
   # 交割价缺失时允许用结算行 spot 作 proxy（metadata 标记 delivery_price_proxy）。
   # 仅 synthetic smoke test 应开启；正式回测必须关闭（缺失即报错停止）。
