@@ -39,6 +39,7 @@ from step1_data import load_cache
 from step2_factor import build_factor_frame, run_step2
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.intents import intents_from_target_positions
+from strategy.lots import aggregate_short_contracts
 from strategy.rollover import should_roll_tail
 from strategy.tail import (
     PortfolioExposure,
@@ -245,6 +246,7 @@ class TailDayResult:
     side: str | None
     actions: list[StrategyAction]
     logs: list[str]
+    contracts: float = 0.0
 
 
 @dataclass
@@ -299,6 +301,7 @@ class _TailContext:
 class _TailTransition:
     tail: OptionQuote | None
     dte: int | None
+    contracts: float = 0.0
     actions: list[StrategyAction] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
 
@@ -307,7 +310,8 @@ def _settle_expired_tail(context: _TailContext, transition: _TailTransition) -> 
     tail = transition.tail
     if tail is None or transition.dte != 0:
         return
-    settlement = option_payoff_btc(context.spot, tail.strike, tail.option_type) * context.contracts
+    qty = transition.contracts
+    settlement = option_payoff_btc(context.spot, tail.strike, tail.option_type) * qty
     reason = f"尾部到期结算 {tail.raw_symbol}"
     if settlement > 0:
         context.state.premium.credit(settlement, reason, context.date_string)
@@ -315,9 +319,9 @@ def _settle_expired_tail(context: _TailContext, transition: _TailTransition) -> 
         date=context.date_string,
         action_type=StrategyActionType.TAIL_SETTLEMENT,
         symbol=tail.raw_symbol,
-        quantity_delta=-context.contracts,
+        quantity_delta=-qty,
         target_quantity=0.0,
-        price_btc=_unit_price_btc(settlement, context.contracts),
+        price_btc=_unit_price_btc(settlement, qty),
         cashflow_btc=settlement,
         reason=reason,
         metadata={"option_type": tail.option_type, "strike": tail.strike, "spot": context.spot},
@@ -325,6 +329,7 @@ def _settle_expired_tail(context: _TailContext, transition: _TailTransition) -> 
     transition.logs.append(f"尾部 {tail.raw_symbol} 到期现金结算 {settlement:.4f} BTC")
     transition.tail = None
     transition.dte = None
+    transition.contracts = 0.0
 
 
 def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> None:
@@ -332,6 +337,7 @@ def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> N
     if tail is None or transition.dte is None or transition.dte >= context.config.rollover_dte:
         return
 
+    qty = transition.contracts
     target_delta = context.config.put_delta if tail.option_type == "P" else context.config.call_delta
     candidate = pick_tail_leg(
         context.snapshot.quotes,
@@ -343,15 +349,15 @@ def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> N
         transition.logs.append("尾部临近到期，暂不滚动：无候选腿")
         return
 
-    roll_cost = estimate_tail_cost(candidate) * context.contracts
+    roll_cost = estimate_tail_cost(candidate) * qty
     old_value = _tail_value_btc(
         tail,
         context.snapshot,
         context.spot,
         context.date,
-        context.contracts,
+        qty,
     )
-    roll_current = replace(tail, mark_price=old_value / context.contracts) if context.contracts > 0 else tail
+    roll_current = replace(tail, mark_price=old_value / qty) if qty > 0 else tail
     ok, reason = should_roll_tail(
         roll_current,
         candidate,
@@ -372,12 +378,13 @@ def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> N
         context.spot,
         context.date,
         context.date_string,
-        context.contracts,
+        qty,
         f"卖旧尾部 {tail.raw_symbol}",
         {"roll_reason": reason, "candidate": candidate.raw_symbol},
     ))
     transition.tail = None
     transition.dte = None
+    transition.contracts = 0.0
 
 
 def _switch_tail_direction(
@@ -395,13 +402,20 @@ def _switch_tail_direction(
         context.spot,
         context.date,
         context.date_string,
-        context.contracts,
+        transition.contracts,
         f"切换尾部卖旧腿 {tail.raw_symbol}",
         {"new_side": side},
     ))
     transition.logs.append(f"尾部方向切换：卖旧 {tail.raw_symbol}，准备买 {side}")
     transition.tail = None
     transition.dte = None
+    transition.contracts = 0.0
+
+
+def _wing_quantity_for_side(state: WheelState, side: str, fallback: float) -> float:
+    """Wing 数量按同向聚合短腿匹配；无短腿（如仅 Perp）时回退到配置张数。"""
+    qty = aggregate_short_contracts(state.shorts, side)
+    return qty if qty > 0 else fallback
 
 
 def _buy_required_tail(
@@ -432,7 +446,12 @@ def _buy_required_tail(
         transition.logs.append(f"需要 {side} 尾部套保，但当前链无有效候选腿")
         return
 
-    cost = estimate_tail_cost(candidate) * context.contracts
+    wing_qty = _wing_quantity_for_side(context.state, side, context.contracts)
+    if wing_qty <= 0:
+        transition.logs.append(f"需要 {side} 尾部套保，但风险量为 0")
+        return
+
+    cost = estimate_tail_cost(candidate) * wing_qty
     forced = context.config.force_hedge_on_short_put and exposure.has_short_put
     budget = context.state.premium.allocate(cost, context.config.premium_pct_to_tail)
     can_afford = budget >= cost or context.state.premium.balance_btc >= cost
@@ -449,9 +468,9 @@ def _buy_required_tail(
         date=context.date_string,
         action_type=StrategyActionType.BUY_TAIL,
         symbol=candidate.raw_symbol,
-        quantity_delta=context.contracts,
-        target_quantity=context.contracts,
-        price_btc=_unit_price_btc(cost, context.contracts),
+        quantity_delta=wing_qty,
+        target_quantity=wing_qty,
+        price_btc=_unit_price_btc(cost, wing_qty),
         cashflow_btc=-cost,
         reason=reason,
         metadata={
@@ -460,15 +479,17 @@ def _buy_required_tail(
             "budget_btc": budget,
             "estimated_cost_btc": cost,
             "trigger": trigger,
+            "aggregate_short_contracts": aggregate_short_contracts(context.state.shorts, side),
         },
     ))
     forced_note = ", 强制套保" if forced else ""
     transition.logs.append(
         f"买远期 {side} 套保 {candidate.raw_symbol} "
-        f"({cost:.4f} BTC, ×{context.contracts:.2f}, {trigger}{forced_note})"
+        f"({cost:.4f} BTC, ×{wing_qty:.2f}, {trigger}{forced_note})"
     )
     transition.tail = candidate
     transition.dte = _expiry_dte(candidate.expiry_str, context.date)
+    transition.contracts = wing_qty
 
 
 def _manage_tail(
@@ -486,6 +507,7 @@ def _manage_tail(
     transition = _TailTransition(
         tail=tail,
         dte=_expiry_dte(tail.expiry_str, date) if tail else None,
+        contracts=opt_size if tail else 0.0,
     )
     _settle_expired_tail(context, transition)
     _roll_expiring_tail(context, transition)
@@ -493,7 +515,13 @@ def _manage_tail(
     side = choose_tail_side(exposure)
     _switch_tail_direction(context, transition, side)
     _buy_required_tail(context, transition, side, exposure)
-    return TailDayResult(transition.tail, side, transition.actions, transition.logs)
+    return TailDayResult(
+        transition.tail,
+        side,
+        transition.actions,
+        transition.logs,
+        transition.contracts if transition.tail else 0.0,
+    )
 
 
 def _apply_margin_controls(
@@ -545,6 +573,40 @@ def _atomic_tail_decisions(decisions: list) -> list:
     ]
 
 
+def _rollback_rejected_opens(
+    st: WheelState,
+    actions: list[StrategyAction],
+    decisions: list,
+    ds: str,
+) -> None:
+    """风险拒绝开仓后回滚已 mutation 的 committed strategy state。
+
+    run_wheel_day 会在风控前改写 shorts/premium；若 opening-risk intent 被拒，
+    必须撤销对应状态，避免「订单没下、状态已前进」。
+    """
+    rejected = {
+        d.intent.symbol
+        for d in decisions
+        if (not d.approved) and d.intent.is_opening_risk
+    }
+    if not rejected:
+        return
+
+    for action in reversed(actions):
+        if action.action_type != StrategyActionType.SELL_TO_OPEN_OPTION:
+            continue
+        if action.symbol not in rejected:
+            continue
+        st.shorts = [leg for leg in st.shorts if leg.quote.raw_symbol != action.symbol]
+        credit = float(action.cashflow_btc or 0.0)
+        if credit > 0:
+            st.premium.force_debit(credit, f"风控拒绝回滚 {action.symbol}", ds)
+        if st.lots and action.metadata.get("option_type") == "C":
+            from strategy.lots import OPTION_CONTRACT_SIZE_BTC, release_call_cover
+            release_call_cover(st.lots, abs(float(action.quantity_delta)) * OPTION_CONTRACT_SIZE_BTC)
+    sync_phase(st)
+
+
 def _execute_strategy_target(
     *,
     st: WheelState,
@@ -590,6 +652,7 @@ def _execute_strategy_target(
         metadata={"regime": regime, "phase": st.phase.value},
     )
     decisions = _atomic_tail_decisions(decisions)
+    _rollback_rejected_opens(st, actions, decisions, ds)
     for decision in decisions:
         ledger.record(decision.to_event())
     paper.execute(decisions, book=exec_book, ledger=ledger, cash_accounting=False)
@@ -673,10 +736,15 @@ def simulate_wheel_with_tail(
     tcfg = _tail_config(cfg)
     opt_size = wcfg.margin.contracts_per_leg if wcfg.margin else 1.0
     col = underlying_close.columns[0]
+    # 日频决策时刻：Deribit 08:00 UTC 交割之后（默认 09:00），到期腿在决策时
+    # 已由交易所完成现金交割；早于 08:00 的决策时刻会把当日到期腿误判为未到期。
+    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
 
     snap_by_date = {pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s for s in snapshots}
     st = WheelState()
     tail: OptionQuote | None = None
+    # 实际持有的 wing 张数（按聚合短腿匹配，不再固定为 contracts_per_leg）
+    tail_contracts = 0.0
     all_cols: set[str] = set()
     rows: list[dict] = []
     journal: list[dict] = []
@@ -708,19 +776,22 @@ def simulate_wheel_with_tail(
             tail = _refresh_option_quote(tail, snap, spot, date)
 
         st, pos, wlogs, wactions = run_wheel_day(
-            st, date, snap, spot, iv, wcfg, regime=regime,
-            tail=tail, tail_contracts=opt_size if tail else 0.0,
+            st, date + pd.Timedelta(hours=decision_hour_utc), snap, spot, iv, wcfg, regime=regime,
+            tail=tail, tail_contracts=tail_contracts if tail else 0.0,
             price_history=price_hist, atm_iv=atm_iv,
             return_actions=True,
         )
         structured_actions = list(wactions)
         tlogs: list[str] = []
 
+        # 买入时的 fallback 张数仍用配置；实际 wing 量由聚合短腿决定并写回 tail_contracts
         tail_result = _manage_tail(
-            st, tail, snap, spot, date, ds, opt_size, tcfg, cfg,
+            st, tail, snap, spot, date, ds,
+            tail_contracts if tail else opt_size, tcfg, cfg,
         )
         tail = tail_result.tail
         side = tail_result.side
+        tail_contracts = tail_result.contracts if tail else 0.0
         structured_actions.extend(tail_result.actions)
         tlogs.extend(tail_result.logs)
 
@@ -731,7 +802,7 @@ def simulate_wheel_with_tail(
             spot,
             date,
             ds,
-            opt_size,
+            tail_contracts if tail else opt_size,
             wcfg,
             regime,
             cfg.get("risk", {}).get("strict", True),

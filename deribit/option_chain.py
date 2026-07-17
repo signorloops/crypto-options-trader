@@ -37,6 +37,9 @@ def parse_deribit_instrument(row: dict) -> SymbolMeta | None:
         tick_size=float(row.get("tick_size", 0.0005)),
         contract_size=float(row.get("contract_size", 1.0)),
         is_active=row.get("is_active", True),
+        expiration_timestamp=datetime.fromtimestamp(
+            row["expiration_timestamp"] / 1000, tz=timezone.utc,
+        ),
     )
 
 
@@ -116,6 +119,7 @@ def fetch_deribit_option_chain(
             bid_size=_f(ticker.get("best_bid_amount")),
             ask_size=_f(ticker.get("best_ask_amount")),
             timestamp=now,
+            expiration_timestamp=meta.expiration_timestamp,
         ))
 
     quotes.sort(key=lambda q: (q.expiry_str, q.strike, q.option_type))

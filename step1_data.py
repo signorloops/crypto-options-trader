@@ -33,7 +33,8 @@ def generate_synthetic_option_chain(
 ) -> tuple[pd.DataFrame, list[OptionChainSnapshot]]:
     """生成合成标的日线 + 每日期权链快照。"""
     rng = np.random.default_rng(seed)
-    dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=trading_days)
+    # BTC/Deribit 7×24 交易：用自然日而非 business days，否则周末到期无法建模。
+    dates = pd.date_range(end=pd.Timestamp.today().normalize(), periods=trading_days)
 
     if spot is None:
         spot = 95000.0 if underlying == "BTC" else 3500.0

@@ -61,7 +61,12 @@ def iv_rank_factor(iv_series: pd.Series, window: int = 20) -> pd.Series:
         if len(x) < 2:
             return 0.5
         cur = x.iloc[-1]
-        return (x < cur).sum() / (len(x) - 1)
+        below = (x < cur).sum()
+        if below == 0 and (x == cur).all():
+            # 窗口完全平坦（多为 ffill 重复的停滞 IV）：视为中性 0.5 而非最低 0.0，
+            # 避免健康的扁平 IV 被冻住、错误关闭卖单门控（本该收租时不开卖）。
+            return 0.5
+        return below / (len(x) - 1)
     # min_periods 至少半窗口：min_periods=2 会让序列开头两点产生退化 0/1，
     # 单日上跳即判 volatile 并触发卖单门控；提高门槛让历史不足时 fail-closed（NaN→不开卖）。
     return iv_series.rolling(window, min_periods=max(window // 2, 2)).apply(_rank, raw=False)

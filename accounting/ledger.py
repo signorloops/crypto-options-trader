@@ -13,6 +13,7 @@ import pandas as pd
 class EventType(str, Enum):
     OPTION_TRADE = "option_trade"
     OPTION_MTM = "option_mtm"
+    OPTION_SETTLEMENT = "option_settlement"
     PREMIUM_CASHFLOW = "premium_cashflow"
     STRATEGY_ACTION = "strategy_action"
     TRADE_INTENT = "trade_intent"

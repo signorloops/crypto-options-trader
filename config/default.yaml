@@ -28,6 +28,10 @@ account:
 margin:
   max_mm_pct_calm: 0.10
   max_mm_pct_volatile: 0.30
+  new_risk_limit_calm: 0.10
+  new_risk_limit_volatile: 0.05   # Phase 4：波动市降低新开风险
+  emergency_reduce_limit: 1.0     # 减仓通道不受 new_risk 卡住
+  pm_divergence_tolerance: 0.50
   contracts_per_leg: 1.0
   min_contracts: 0.1
   contingency_btc: 0.01
@@ -54,6 +58,8 @@ wheel:
   drawdown_size_multiplier: 0.8        # 下跌分批卖 Put 的张数折扣
   trend_lookback: 10
   perp_size_btc: 1.0
+  decision_hour_utc: 9                 # 日频决策时刻（Deribit 08:00 UTC 交割之后）
+  min_hours_to_expiry: 0.0             # 开仓 cutoff：距交割不足该小时数不可开新腿
 
 tail:
   enabled: true
@@ -83,6 +89,10 @@ backtest:
   option_fee_btc_per_contract: 0.0003
   option_slippage_pct: 0.02
   perp_funding_rate_daily: 0.0
+  decision_hour_utc: 9                 # 回测行决策时刻（08:00 UTC 交割之后）
+  # 交割价缺失时允许用结算行 spot 作 proxy（metadata 标记 delivery_price_proxy）。
+  # 仅 synthetic smoke test 应开启；正式回测必须关闭（缺失即报错停止）。
+  allow_delivery_price_proxy: true
 
 data:
   source: synthetic

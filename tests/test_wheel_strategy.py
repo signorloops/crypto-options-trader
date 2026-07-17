@@ -48,9 +48,9 @@ class WheelStrategyTest(unittest.TestCase):
         self.assertEqual(state.perp_contracts, 0.0)
         self.assertEqual(positions[quote.raw_symbol], -1.0)
 
-        snap2 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 2, tzinfo=timezone.utc), [])
+        snap2 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc), [])
         state, positions, logs, actions = run_wheel_day(
-            state, pd.Timestamp("2026-01-02"), snap2, 90_000, 0.0, cfg,
+            state, pd.Timestamp("2026-01-02 09:00:00"), snap2, 90_000, 0.0, cfg,
             return_actions=True,
         )
         self.assertGreater(state.perp_contracts, 0.0)
@@ -152,7 +152,6 @@ class WheelStrategyTest(unittest.TestCase):
         )
         state = WheelState(shorts=[ShortLeg(entry, 0.01, "weekly", "P", 1.0)])
         cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig(max_mm_pct_calm=1.0))
-        before = portfolio_margin_btc(state, 100_000, cfg=cfg)[0]
 
         run_wheel_day(
             state,
@@ -165,7 +164,13 @@ class WheelStrategyTest(unittest.TestCase):
         after = portfolio_margin_btc(state, 100_000, cfg=cfg)[0]
 
         self.assertEqual(state.shorts[0].quote.mark_price, 0.10)
-        self.assertGreater(after, before)
+        # 场景冲击地板可能主导总 MM；span_lite 仍须对刷新后的 mark 敏感。
+        from models.margin import ShortLegRef, estimate_span_lite_mm
+
+        span_entry = estimate_span_lite_mm([ShortLegRef(entry, 1.0)], spot=100_000, mc=cfg.margin)
+        span_current = estimate_span_lite_mm([ShortLegRef(current, 1.0)], spot=100_000, mc=cfg.margin)
+        self.assertGreater(span_current, span_entry)
+        self.assertGreater(after, 0.0)
 
     def test_trend_filter_avoids_adverse_short_option_side(self) -> None:
         self.assertEqual(

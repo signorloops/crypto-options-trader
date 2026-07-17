@@ -6,6 +6,7 @@ Wheel 收租引擎
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from enum import Enum
 
@@ -22,21 +23,41 @@ from models.margin import (
 )
 from models.option_math import (
     black_scholes_delta,
-    dte_at,
+    coerce_date,
+    expiry_date,
     option_payoff_btc,
+    settlement_due,
     theoretical_mark_btc,
     years_to_expiry,
 )
-from models.perp import PERP_INSTRUMENT, InversePerpSpec, contracts_for_btc_exposure, get_perp_spec, get_perp_symbol
+from models.perp import (
+    PERP_INSTRUMENT,
+    InversePerpSpec,
+    btc_exposure_from_contracts,
+    contracts_for_btc_exposure,
+    get_perp_spec,
+    get_perp_symbol,
+)
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.calendar import pick_sell_leg, pick_sell_leg_at_dte
 from strategy.carcass import carcass_min_premium, detect_carcass
 from strategy.drawdown_puts import drawdown_pct, drawdown_put_targets
 from strategy.iv_sizing import iv_contract_multiplier
+from strategy.lots import (
+    OPTION_CONTRACT_SIZE_BTC,
+    SyntheticExposureLot,
+    allocate_call_cover,
+    call_cover_capacity_btc,
+    open_synthetic_lot,
+    reduce_lots_on_itm_call,
+    release_call_cover,
+)
 from strategy.premium import PremiumPool
 from strategy.trend import detect_trend
 from strategy.vol_attribute import prefer_tenor, vol_tenor_bias
+
+logger = logging.getLogger(__name__)
 
 
 class WheelPhase(str, Enum):
@@ -62,6 +83,8 @@ class WheelState:
     perp_contracts: float = 0.0
     basis_strike: float = 0.0
     premium: PremiumPool = field(default_factory=PremiumPool)
+    # Put 结算产生的合成敞口批次；Call 必须分配到具体 lot，合计不得超过剩余量。
+    lots: list[SyntheticExposureLot] = field(default_factory=list)
 
 
 @dataclass
@@ -83,6 +106,7 @@ class WheelConfig:
     carcass_take_profit_floor_pct: float = 0.65
     drawdown_size_multiplier: float = 0.8
     trend_lookback: int = 10
+    min_hours_to_expiry: float = 0.0
     margin: MarginConfig | None = None
 
 
@@ -148,6 +172,9 @@ def sync_phase(st: WheelState) -> None:
 
 
 def _remove_leg(st: WheelState, leg: ShortLeg) -> None:
+    # OTM/主动平仓的 short Call 只释放 lot allocation；ITM 关仓另见 settlement。
+    if leg.option_type == "C" and leg.contracts > 0 and st.lots:
+        release_call_cover(st.lots, leg.contracts * OPTION_CONTRACT_SIZE_BTC)
     st.shorts = [s for s in st.shorts if s is not leg]
 
 
@@ -167,22 +194,36 @@ def _settle_expired_legs(
     actions: list[StrategyAction],
 ) -> list[str]:
     logs: list[str] = []
-    expired = [leg for leg in st.shorts if dte_at(leg.quote.expiry_str, date) <= 0]
+    # perp_size_btc 不再用于 Put takeover 定仓（数量由到期 Put 合约数决定）。
+    _ = cfg
+    # 精确到交割时刻（到期日 08:00 UTC）：之前 date-only 的 dte<=0 会在到期日
+    # 08:00 之前把旧腿提前结算，还可能再开一笔同日到期腿。
+    expired = [leg for leg in st.shorts if settlement_due(leg.quote.expiration_utc, date)]
     if not expired:
         return logs
 
     # 用结算前的 perp 状态决定生命周期，避免逐腿交替开/平导致的顺序依赖
     # （同日周 Put + 周 Call 都 ITM 时，结果曾随 st.shorts 插入顺序而变）。
     pre_perp = st.perp_contracts
-    put_takeover: tuple[ShortLeg, float] | None = None   # 周 Put ITM 且结算前无 Perp → 开仓
-    call_close_settle: float | None = None               # 周 Call ITM 且结算前有 Perp → 平仓
+    # 周 Put ITM 且结算前无 Perp → 按实际合约数开合成敞口（可多笔 lot）
+    put_takeovers: list[tuple[ShortLeg, float, str]] = []
+    # 周 Call ITM 且结算前有 Perp → 仅关闭该 Call 对应比例的 Perp
+    call_close_btc = 0.0
+    call_close_settle = 0.0
 
     # Phase 1：批量现金结算所有到期腿，记录唯一的 perp 转移意图。
     for leg in expired:
+        if expiry_date(leg.quote.expiry_str) < coerce_date(date):
+            # 数据缺口/周末导致晚于到期日才结算：按运行日 spot 近似，可能偏离真实到期结算价。
+            logger.warning(
+                "腿 %s 到期日 %s 迟至 %s 才结算，按当日 spot 近似 payoff",
+                leg.quote.raw_symbol, leg.quote.expiry_str, ds,
+            )
         payoff = option_payoff_btc(spot, leg.quote.strike, leg.option_type)
         settlement = payoff * leg.contracts
         if settlement > 0:
             st.premium.force_debit(settlement, f"到期结算 {leg.quote.raw_symbol}", ds)
+        settlement_event_id = f"settle:{ds}:{leg.quote.raw_symbol}:{leg.contracts}"
         actions.append(StrategyAction(
             date=ds,
             action_type=StrategyActionType.OPTION_SETTLEMENT,
@@ -192,41 +233,74 @@ def _settle_expired_legs(
             price_btc=payoff,
             cashflow_btc=-settlement,
             reason=f"到期结算 {leg.quote.raw_symbol}",
-            metadata={"option_type": leg.option_type, "tenor": leg.tenor, "strike": leg.quote.strike},
+            metadata={
+                "option_type": leg.option_type,
+                "tenor": leg.tenor,
+                "strike": leg.quote.strike,
+                "settlement_event_id": settlement_event_id,
+            },
         ))
 
         itm = settlement > 0
         if leg.tenor == "weekly" and leg.option_type == "P" and itm and pre_perp <= 0:
-            put_takeover = (leg, settlement)
+            put_takeovers.append((leg, settlement, settlement_event_id))
         elif leg.tenor == "weekly" and leg.option_type == "C" and itm and pre_perp > 0:
-            call_close_settle = settlement
+            call_close_btc += leg.contracts * OPTION_CONTRACT_SIZE_BTC
+            call_close_settle += settlement
         else:
             tag = "日权" if leg.tenor == "daily" else "周期权"
             state = "ITM" if itm else "OTM"
             logs.append(f"{tag} {leg.option_type} {leg.quote.raw_symbol} 到期 {state}，现金结算 {settlement:.4f} BTC")
         _remove_leg(st, leg)
 
-    # Phase 2：据结算前状态一次性施加 perp 转移——call 平仓（持 Perp → CASH）优先于 put 开仓。
-    if call_close_settle is not None and pre_perp > 0:
-        old_perp = pre_perp
-        st.perp_contracts = 0.0
-        st.basis_strike = 0.0
+    # Phase 2：据结算前状态一次性施加 perp 转移——call 平仓优先于 put 开仓。
+    # ITM Call 只关闭对应比例的合成敞口；OTM Call 已在 _remove_leg 中释放 allocation。
+    if call_close_btc > 0 and pre_perp > 0:
+        open_btc = btc_exposure_from_contracts(pre_perp, spot, spec)
+        close_btc = min(call_close_btc, open_btc)
+        if st.lots:
+            close_btc = reduce_lots_on_itm_call(st.lots, close_btc)
+        perp_delta = -contracts_for_btc_exposure(spot, close_btc, spec)
+        st.perp_contracts = max(0.0, st.perp_contracts + perp_delta)
+        if st.perp_contracts <= 1e-12:
+            st.perp_contracts = 0.0
+            st.basis_strike = 0.0
         actions.append(StrategyAction(
             date=ds,
             action_type=StrategyActionType.PERP_REBALANCE,
             symbol=PERP_COL,
-            quantity_delta=-old_perp,
-            target_quantity=0.0,
+            quantity_delta=perp_delta,
+            target_quantity=st.perp_contracts,
             reason="weekly_call_itm_close_perp",
-            metadata={"spot": spot},
+            metadata={"spot": spot, "closed_synthetic_btc": close_btc},
         ))
         logs.append(
-            f"周期 Call 到期 ITM 现金结算 {call_close_settle:.4f} BTC → 平 Perp，回到 CASH"
+            f"周期 Call 到期 ITM 现金结算 {call_close_settle:.4f} BTC "
+            f"→ 平 Perp 敞口 {close_btc:.4f} BTC"
         )
-    elif put_takeover is not None and pre_perp <= 0:
-        leg, settlement = put_takeover
-        st.perp_contracts = contracts_for_btc_exposure(spot, cfg.perp_size_btc, spec)
-        st.basis_strike = leg.quote.strike
+    elif put_takeovers and pre_perp <= 0:
+        total_synth = 0.0
+        total_settlement = 0.0
+        basis = 0.0
+        for leg, settlement, event_id in put_takeovers:
+            synth = leg.contracts * OPTION_CONTRACT_SIZE_BTC
+            perp_contracts = contracts_for_btc_exposure(spot, synth, spec)
+            lot = open_synthetic_lot(
+                source_put_symbol=leg.quote.raw_symbol,
+                settlement_event_id=event_id,
+                option_contracts=leg.contracts,
+                perp_instrument=spec.symbol,
+                perp_contracts=perp_contracts,
+                perp_reference_price=spot,
+                basis_strike_usd=leg.quote.strike,
+                opened_at=leg.quote.expiration_utc,
+            )
+            st.lots.append(lot)
+            total_synth += synth
+            total_settlement += settlement
+            basis = leg.quote.strike
+        st.perp_contracts = contracts_for_btc_exposure(spot, total_synth, spec)
+        st.basis_strike = basis
         actions.append(StrategyAction(
             date=ds,
             action_type=StrategyActionType.PERP_REBALANCE,
@@ -234,11 +308,18 @@ def _settle_expired_legs(
             quantity_delta=st.perp_contracts,
             target_quantity=st.perp_contracts,
             reason="weekly_put_itm_takeover",
-            metadata={"basis_strike": st.basis_strike, "spot": spot},
+            metadata={
+                "basis_strike": st.basis_strike,
+                "spot": spot,
+                "synthetic_btc": total_synth,
+                "source_put_contracts": sum(leg.contracts for leg, _, _ in put_takeovers),
+                "lot_ids": [lot.lot_id for lot in st.lots[-len(put_takeovers):]],
+            },
         ))
         logs.append(
-            f"周期 Put 到期 ITM 现金结算 {settlement:.4f} BTC "
-            f"→ 多 Perp {st.perp_contracts:.0f} 张 (basis {st.basis_strike:.0f})"
+            f"周期 Put 到期 ITM 现金结算 {total_settlement:.4f} BTC "
+            f"→ 多 Perp {st.perp_contracts:.0f} 张 "
+            f"(synthetic {total_synth:.4f} BTC, basis {st.basis_strike:.0f})"
         )
 
     return logs
@@ -380,6 +461,9 @@ def _open_short(
     contracts: float,
     ds: str,
     actions: list[StrategyAction],
+    *,
+    spot: float | None = None,
+    perp_spec: InversePerpSpec | None = None,
 ) -> str:
     prem = quote.mark * contracts
     tag = "日权" if tenor == "daily" else "周期权"
@@ -387,6 +471,9 @@ def _open_short(
         quote=quote, entry_mark=quote.mark, tenor=tenor,
         option_type=option_type, contracts=contracts,
     ))
+    # Covered Call：把名义分配到 synthetic lot（无 lot 时仅靠 capacity 上限约束）
+    if option_type == "C" and contracts > 0 and st.lots:
+        allocate_call_cover(st.lots, contracts * OPTION_CONTRACT_SIZE_BTC)
     st.premium.credit(prem, f"卖 {tag} {option_type} {quote.raw_symbol}", ds)
     actions.append(StrategyAction(
         date=ds,
@@ -397,7 +484,13 @@ def _open_short(
         price_btc=quote.mark,
         cashflow_btc=prem,
         reason=f"卖 {tag} {option_type} {quote.raw_symbol}",
-        metadata={"option_type": option_type, "tenor": tenor, "delta": quote.delta or 0.0},
+        metadata={
+            "option_type": option_type,
+            "tenor": tenor,
+            "delta": quote.delta or 0.0,
+            "spot": spot,
+            "perp_symbol": perp_spec.symbol if perp_spec else None,
+        },
     ))
     d = quote.delta or 0
     return (
@@ -508,6 +601,7 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
             target_delta=target_delta,
             min_premium_btc=context.min_premium,
             max_delta=cfg.max_sell_delta,
+            minimum_hours_to_expiry=cfg.min_hours_to_expiry,
         )
         if quote is None:
             continue
@@ -522,6 +616,15 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
             continue
 
         contracts = _candidate_size(context, quote)
+        # 数量守恒：有合成敞口时，未 wing 的 short Call 合计不得超过 lot 剩余量。
+        # IV multiplier 只能在可分配 cover 内缩小，不能把 covered 放大成裸空。
+        if option_type == "C" and st.perp_contracts > 0:
+            capacity = call_cover_capacity_btc(
+                st.lots, st.shorts, st.perp_contracts, context.spot, context.perp_spec,
+            )
+            contracts = min(contracts, capacity)
+            if contracts < context.margin.min_contracts:
+                contracts = 0.0
         if contracts <= 0:
             _, utilization, limit = portfolio_margin_btc(
                 st,
@@ -531,7 +634,10 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
                 cfg,
                 context.regime,
             )
-            logs.append(f"跳过卖 {option_type} {tenor}：MM 上限 ({utilization:.0%}/{limit:.0%})")
+            if option_type == "C" and st.perp_contracts > 0:
+                logs.append(f"跳过卖 {option_type} {tenor}：无剩余 synthetic cover")
+            else:
+                logs.append(f"跳过卖 {option_type} {tenor}：MM 上限 ({utilization:.0%}/{limit:.0%})")
             continue
         logs.append(
             _open_short(
@@ -542,6 +648,8 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
                 contracts,
                 context.date_string,
                 context.actions,
+                spot=context.spot,
+                perp_spec=context.perp_spec,
             )
         )
     return logs
@@ -563,6 +671,7 @@ def _sell_drawdown_candidates(
             target_delta=cfg.put_delta,
             min_premium_btc=context.min_premium,
             max_delta=cfg.max_sell_delta,
+            minimum_hours_to_expiry=cfg.min_hours_to_expiry,
         )
         if quote is None:
             continue
@@ -578,6 +687,8 @@ def _sell_drawdown_candidates(
             contracts,
             context.date_string,
             context.actions,
+            spot=context.spot,
+            perp_spec=context.perp_spec,
         )
         logs.append(f"{message} [下跌分批 {target_dte}D]")
     return logs
@@ -696,5 +807,6 @@ def wheel_config_from_dict(cfg: dict) -> WheelConfig:
         carcass_take_profit_floor_pct=w.get("carcass_take_profit_floor_pct", 0.65),
         drawdown_size_multiplier=w.get("drawdown_size_multiplier", 0.8),
         trend_lookback=w.get("trend_lookback", 10),
+        min_hours_to_expiry=w.get("min_hours_to_expiry", 0.0),
         margin=margin_config_from_dict(cfg),
     )

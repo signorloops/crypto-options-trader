@@ -38,7 +38,11 @@ class LiveExecutionTest(unittest.TestCase):
     def test_live_context_injects_exchange_equity_and_contract_spec(self) -> None:
         class FakeRebalancer:
             def __init__(self, cfg):
-                self.rest = object()
+                class _FakeRest:
+                    def assert_clock_synced(self, *, max_drift_seconds: float = 60.0) -> None:
+                        return None
+
+                self.rest = _FakeRest()
 
             def get_account_summary(self):
                 return {"equity": 0.25}

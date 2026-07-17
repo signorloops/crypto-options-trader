@@ -125,7 +125,7 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     total_pnl = pnl["cumulative_pnl"].iloc[-1]
     max_dd = (pnl["equity_btc"] / pnl["equity_btc"].cummax() - 1.0).min()
     sharpe = (
-        pnl["strategy_return"].mean() / pnl["strategy_return"].std() * (252 ** 0.5)
+        pnl["strategy_return"].mean() / pnl["strategy_return"].std() * (365 ** 0.5)
         if pnl["strategy_return"].std() > 0 else 0.0
     )
     logger.info(f"Perp: inverse {spec.symbol} (${spec.contract_size_usd}/张, 结算 {spec.settle_ccy})")

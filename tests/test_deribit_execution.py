@@ -100,7 +100,7 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertAlmostEqual(result["confirmed_contracts"], 5.0)
 
     def test_portfolio_margin_fallback_imports_estimator(self) -> None:
-        self.assertEqual(portfolio_mm_btc([], {}, spot=100_000), (0.0, "span_lite"))
+        self.assertEqual(portfolio_mm_btc([], {}, spot=100_000), (0.0, "scenario_span"))
 
     def test_deribit_rest_signs_the_exact_get_uri(self) -> None:
         class FakeResponse:

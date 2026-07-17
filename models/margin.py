@@ -1,16 +1,22 @@
 """
 Deribit 保证金估算（Portfolio Margin 近似）
 
-Deribit 实盘用 PME 情景矩阵算 MM；离线 span_lite + ITM Put≈-F 备兑组合识别。
+离线模型 = max(span_lite 标记压力, 全组合 spot 场景冲击损失)。
+短 inverse Put 的崩盘 BTC payoff 必须进入 shock loss，不能被小额 mark multiplier 掩盖。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from models.option_math import expiry_date
-from models.perp import InversePerpSpec, btc_exposure_from_contracts
+from models.option_math import expiry_date, option_payoff_btc
+from models.perp import InversePerpSpec, btc_exposure_from_contracts, perp_pnl_btc
 from models.symbols import OptionQuote
+
+# 交接文档 §9 Phase 4 最小场景集（spot 维）；vol/time/skew 后续可扩展。
+DEFAULT_SPOT_SHOCKS: tuple[float, ...] = (
+    -0.60, -0.40, -0.25, -0.15, 0.0, 0.15, 0.30, 0.60,
+)
 
 
 @dataclass
@@ -18,6 +24,11 @@ class MarginConfig:
     equity_btc: float = 1.0
     max_mm_pct_calm: float = 0.10
     max_mm_pct_volatile: float = 0.30
+    # Phase 4：新开风险与紧急减仓上限分离；volatile 降低新风险而非放大。
+    new_risk_limit_calm: float = 0.10
+    new_risk_limit_volatile: float = 0.05
+    emergency_reduce_limit: float = 1.0
+    pm_divergence_tolerance: float = 0.50  # |api-local|/max > 此值则取保守上界
     contracts_per_leg: float = 1.0
     min_contracts: float = 0.1
     contingency_btc: float = 0.01
@@ -31,19 +42,48 @@ class MarginConfig:
     covered_put_spread_factor: float = 0.15
 
     def max_mm_pct_for(self, regime: str = "normal") -> float:
+        """开仓/新风险门控：使用 new_risk_limit（volatile 更紧）。"""
         if regime == "volatile":
-            return self.max_mm_pct_volatile
-        return self.max_mm_pct_calm
+            return self.new_risk_limit_volatile
+        return self.new_risk_limit_calm
+
+    def reduce_mm_pct_for(self, regime: str = "normal") -> float:
+        """紧急减仓容许上限：不低于 new_risk_limit，默认可到 emergency_reduce_limit。"""
+        return max(self.max_mm_pct_for(regime), self.emergency_reduce_limit)
+
+    def __post_init__(self) -> None:
+        # 兼容测试/旧调用：只抬高 max_mm_pct_* 时同步 new_risk_limit，避免门控仍用默认 5%/10%。
+        default_calm = 0.10
+        default_volatile = 0.30
+        default_new_calm = 0.10
+        default_new_volatile = 0.05
+        if (
+            self.max_mm_pct_calm != default_calm
+            and self.new_risk_limit_calm == default_new_calm
+        ):
+            self.new_risk_limit_calm = self.max_mm_pct_calm
+        if (
+            self.max_mm_pct_volatile != default_volatile
+            and self.new_risk_limit_volatile == default_new_volatile
+        ):
+            self.new_risk_limit_volatile = self.max_mm_pct_volatile
 
 
 def margin_config_from_dict(cfg: dict) -> MarginConfig:
     m = cfg.get("margin", {})
     a = cfg.get("account", {})
     w = cfg.get("wheel", {})
+    calm = m.get("max_mm_pct_calm", m.get("max_mm_pct", 0.10))
+    volatile = m.get("max_mm_pct_volatile", 0.30)
     return MarginConfig(
         equity_btc=a.get("equity_btc", 1.0),
-        max_mm_pct_calm=m.get("max_mm_pct_calm", m.get("max_mm_pct", 0.10)),
-        max_mm_pct_volatile=m.get("max_mm_pct_volatile", 0.30),
+        max_mm_pct_calm=calm,
+        max_mm_pct_volatile=volatile,
+        new_risk_limit_calm=m.get("new_risk_limit_calm", calm),
+        # 默认 volatile 新风险低于 calm；若配置显式给出则尊重配置。
+        new_risk_limit_volatile=m.get("new_risk_limit_volatile", min(float(volatile), 0.05)),
+        emergency_reduce_limit=m.get("emergency_reduce_limit", 1.0),
+        pm_divergence_tolerance=m.get("pm_divergence_tolerance", 0.50),
         contracts_per_leg=m.get("contracts_per_leg", w.get("contracts", 1.0)),
         min_contracts=m.get("min_contracts", 0.1),
         contingency_btc=m.get("contingency_btc", 0.01),
@@ -162,7 +202,7 @@ class ShortLegRef:
     contracts: float
 
 
-def estimate_portfolio_mm(
+def estimate_span_lite_mm(
     shorts: list[ShortLegRef],
     *,
     spot: float,
@@ -172,6 +212,7 @@ def estimate_portfolio_mm(
     spec: InversePerpSpec | None = None,
     mc: MarginConfig | None = None,
 ) -> float:
+    """旧 span_lite：基于 mark multiplier 的压力近似（不含到期 payoff 场景）。"""
     mc = mc or MarginConfig()
     mm = _perp_mm(perp_contracts, spot, spec, mc) if spec else 0.0
 
@@ -193,6 +234,75 @@ def estimate_portfolio_mm(
         mm += _long_option_mm(tail, tail_contracts)
 
     return max(mm, 0.0)
+
+
+def scenario_shock_loss_btc(
+    shorts: list[ShortLegRef],
+    *,
+    spot: float,
+    perp_contracts: float = 0.0,
+    tail: OptionQuote | None = None,
+    tail_contracts: float = 0.0,
+    spec: InversePerpSpec | None = None,
+    spot_shocks: tuple[float, ...] = DEFAULT_SPOT_SHOCKS,
+) -> float:
+    """全组合在 spot 场景下的最大 BTC 冲击损失（短腿 payoff − 长翼 − Perp PnL）。"""
+    if spot <= 0:
+        return 0.0
+
+    worst = 0.0
+    for shock in spot_shocks:
+        shocked = spot * (1.0 + shock)
+        if shocked <= 0:
+            continue
+        loss = 0.0
+        for leg in shorts:
+            # 短腿：冲击下的到期 BTC 负债（inverse payoff）
+            loss += option_payoff_btc(shocked, leg.quote.strike, leg.quote.option_type) * leg.contracts
+        if tail is not None and tail_contracts > 0:
+            # 长翼抵扣同场景 payoff
+            loss -= option_payoff_btc(shocked, tail.strike, tail.option_type) * tail_contracts
+        if spec is not None and perp_contracts != 0.0:
+            # 多头 Perp 在下跌场景亏损 → 增加 shock loss
+            pnl = perp_pnl_btc(perp_contracts, spot, shocked, spec)
+            loss -= pnl
+        worst = max(worst, max(loss, 0.0))
+    return worst
+
+
+def estimate_portfolio_mm(
+    shorts: list[ShortLegRef],
+    *,
+    spot: float,
+    perp_contracts: float = 0.0,
+    tail: OptionQuote | None = None,
+    tail_contracts: float = 0.0,
+    spec: InversePerpSpec | None = None,
+    mc: MarginConfig | None = None,
+) -> float:
+    """组合 MM = max(span_lite, scenario shock loss)。
+
+    确保 short inverse Put 在深度下跌时的真实 BTC payoff 进入风险度量。
+    """
+    mc = mc or MarginConfig()
+    span = estimate_span_lite_mm(
+        shorts,
+        spot=spot,
+        perp_contracts=perp_contracts,
+        tail=tail,
+        tail_contracts=tail_contracts,
+        spec=spec,
+        mc=mc,
+    )
+    shock = scenario_shock_loss_btc(
+        shorts,
+        spot=spot,
+        perp_contracts=perp_contracts,
+        tail=tail,
+        tail_contracts=tail_contracts,
+        spec=spec,
+    )
+    return max(span, shock)
 
 
 def mm_headroom_btc(mc: MarginConfig, current_mm: float, regime: str = "normal") -> float:
@@ -233,12 +343,25 @@ def size_short_leg(
 
     trial = list(shorts)
     available_tail_contracts = max(tail_contracts - _tail_contracts_used(trial, tail), 0.0)
+    base = estimate_portfolio_mm(
+        trial, spot=spot, perp_contracts=perp_contracts,
+        tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
+    )
+    trial_with = trial + [ShortLegRef(quote, 1.0)]
     if quote.option_type == "P":
-        unit_mm = _tail_hedged_short_put_mm(
+        unit_span = _tail_hedged_short_put_mm(
             quote, spot, 1.0, mc, trial, tail, available_tail_contracts,
         )
     else:
-        unit_mm = _short_option_stress_mm(quote, spot, 1.0, mc, shorts=trial)
+        unit_span = _short_option_stress_mm(quote, spot, 1.0, mc, shorts=trial)
+    unit_shock = max(
+        0.0,
+        estimate_portfolio_mm(
+            trial_with, spot=spot, perp_contracts=perp_contracts,
+            tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
+        ) - base,
+    )
+    unit_mm = max(unit_span, unit_shock)
     if unit_mm <= 0:
         return 0.0
 

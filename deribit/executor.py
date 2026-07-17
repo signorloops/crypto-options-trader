@@ -28,6 +28,8 @@ class OrderPlan:
     reason: str = ""
     reduce_only: bool = False
     label: str = ""
+    # A 平短/降风险 → B 买 mandatory hedge → C 卖旧 long hedge → D 开新短腿
+    phase: str = "D"
 
 
 @dataclass
@@ -42,6 +44,9 @@ class RebalanceResult:
     confirmed_positions: dict[str, float] = field(default_factory=dict)
     confirmed_order_ids: list[str] = field(default_factory=list)
     confirmed_orders: list[dict] = field(default_factory=list)
+    planning_errors: list[str] = field(default_factory=list)
+    unexecutable_instruments: list[str] = field(default_factory=list)
+    blocked_dependents: list[str] = field(default_factory=list)
 
 
 class OptionsRebalancer:
@@ -185,7 +190,11 @@ class OptionsRebalancer:
             return None, f"跳过 {symbol} {label}: 数量 {amount:.6f} < 最小 {min_amount:g}"
         notional = amount * mid
         if notional < self.min_order_value:
-            return None, f"跳过 {symbol} {label}: 名义金额 {notional:.6f} < 最小 {self.min_order_value}"
+            return None, (
+                f"跳过 {symbol} {label}: 名义金额 {notional:.6f} < 配置门槛 min_order_value "
+                f"{self.min_order_value:g}（便宜的保护/尾部腿可能被跳过、导致无套保；"
+                "如需成交请在 execution.min_order_value 调低）"
+            )
 
         action = "buy" if order_delta > 0 else "sell"
         limit_price = None
@@ -209,6 +218,7 @@ class OptionsRebalancer:
             reason=f"{label}: 持仓 {current:+.1f} → {target:+.1f}",
             reduce_only=is_close,
             label=self._order_label(symbol, action, amount, target),
+            phase=self._phase_for(action, is_close),
         ), None
 
     def _account_snapshot(
@@ -265,14 +275,87 @@ class OptionsRebalancer:
         return orders, messages
 
     @staticmethod
+    def _phase_for(action: str, reduce_only: bool) -> str:
+        if reduce_only and action == "buy":
+            return "A"
+        if not reduce_only and action == "buy":
+            return "B"
+        if reduce_only and action == "sell":
+            return "C"
+        return "D"
+
+    @staticmethod
     def _order_priority(order: OrderPlan) -> int:
-        if order.reduce_only and order.action == "buy":
-            return 0
-        if not order.reduce_only and order.action == "buy":
-            return 1
-        if order.reduce_only and order.action == "sell":
-            return 2
-        return 3
+        return {"A": 0, "B": 1, "C": 2, "D": 3}.get(order.phase, 3)
+
+    def _required_phase_b_instruments(
+        self,
+        current_dict: dict[str, float],
+        target_positions: dict[str, float],
+        threshold: float,
+    ) -> list[str]:
+        """需要新开/加仓 long（mandatory hedge）的合约。"""
+        required: list[str] = []
+        for sym in sorted(set(current_dict) | set(target_positions)):
+            current = float(current_dict.get(sym, 0.0))
+            target = float(target_positions.get(sym, 0.0))
+            if abs(target - current) < threshold:
+                continue
+            for order_delta, _label, is_close in self._order_slices(current, target):
+                if order_delta > 0 and not is_close:
+                    required.append(sym)
+                    break
+        return required
+
+    def _apply_hedge_dependency_gate(
+        self,
+        orders: list[OrderPlan],
+        *,
+        current_dict: dict[str, float],
+        target_positions: dict[str, float],
+        threshold: float,
+        messages: list[str],
+    ) -> tuple[list[OrderPlan], list[str], list[str], list[str]]:
+        """Phase B mandatory hedge 不可执行时，从计划中移除 Phase D dependent shorts。"""
+        required_hedges = self._required_phase_b_instruments(
+            current_dict, target_positions, threshold,
+        )
+        planned_hedges = {
+            order.instrument
+            for order in orders
+            if order.phase == "B"
+        }
+        unexecutable = [sym for sym in required_hedges if sym not in planned_hedges]
+        planning_errors: list[str] = []
+        blocked: list[str] = []
+        if not unexecutable:
+            return orders, planning_errors, unexecutable, blocked
+
+        for sym in unexecutable:
+            err = f"mandatory hedge 不可执行: {sym}"
+            planning_errors.append(err)
+            messages.append(err)
+
+        kept: list[OrderPlan] = []
+        for order in orders:
+            if order.phase == "D":
+                blocked.append(order.instrument)
+                msg = (
+                    f"阻止 dependent short {order.instrument}: "
+                    f"mandatory hedge 未进入可执行计划 ({', '.join(unexecutable)})"
+                )
+                messages.append(msg)
+                planning_errors.append(msg)
+                continue
+            kept.append(order)
+        # 去重但保序
+        seen: set[str] = set()
+        blocked_unique: list[str] = []
+        for sym in blocked:
+            if sym not in seen:
+                seen.add(sym)
+                blocked_unique.append(sym)
+        return kept, planning_errors, unexecutable, blocked_unique
 
     def plan_rebalance(
         self,
@@ -298,6 +381,14 @@ class OptionsRebalancer:
             orders.extend(instrument_orders)
             messages.extend(instrument_messages)
 
+        orders, planning_errors, unexecutable, blocked = self._apply_hedge_dependency_gate(
+            orders,
+            current_dict=current_dict,
+            target_positions=target_positions,
+            threshold=threshold,
+            messages=messages,
+        )
+
         return RebalanceResult(
             currency=self.currency,
             equity_btc=equity,
@@ -306,6 +397,9 @@ class OptionsRebalancer:
             orders=sorted(orders, key=self._order_priority),
             executed=False,
             messages=messages,
+            planning_errors=planning_errors,
+            unexecutable_instruments=unexecutable,
+            blocked_dependents=blocked,
         )
 
     def execute_rebalance(
@@ -343,7 +437,17 @@ class OptionsRebalancer:
 
         successes = 0
         failures = 0
+        # Phase B barrier：任一 mandatory hedge 失败/部分成交/未确认 → 阻止 Phase C/D
+        hedge_barrier_ok = True
         for order in plan.orders:
+            if order.phase in {"C", "D"} and not hedge_barrier_ok:
+                plan.blocked_dependents.append(order.instrument)
+                plan.messages.append(
+                    f"阻止 {order.phase} 腿 {order.instrument}: mandatory hedge 未确认"
+                )
+                failures += 1
+                continue
+
             params = {
                 "instrument_name": order.instrument,
                 "amount": order.amount,
@@ -360,9 +464,37 @@ class OptionsRebalancer:
                 filled = wait_for_order_fill(
                     self.rest,
                     result,
-                    timeout_seconds=float(getattr(self, "fill_timeout_seconds", 15.0)),
-                    poll_interval_seconds=float(getattr(self, "fill_poll_interval_seconds", 0.5)),
+                    timeout_seconds=float(getattr(self, "fills_timeout_seconds",
+                                                   getattr(self, "fill_timeout_seconds", 15.0))),
+                    poll_interval_seconds=float(getattr(self, "fills_poll_interval_seconds",
+                                                         getattr(self, "fill_poll_interval_seconds", 0.5))),
                 )
+                filled_amount = float(filled.get("filled_amount", order.amount) or 0.0)
+                # 首版：mandatory hedge 部分成交视为未确认，阻止全部 dependent shorts
+                if order.phase == "B" and filled_amount + 1e-9 < order.amount:
+                    hedge_barrier_ok = False
+                    failures += 1
+                    plan.messages.append(
+                        f"mandatory hedge 部分成交 {order.instrument}: "
+                        f"{filled_amount:.6g}/{order.amount:.6g}，阻止后续短腿"
+                    )
+                    plan.confirmed_order_ids.append(str(filled.get("order_id", "")))
+                    plan.confirmed_orders.append({
+                        "instrument": order.instrument,
+                        "action": order.action,
+                        "requested_amount": order.amount,
+                        "order_id": str(filled.get("order_id", "")),
+                        "order_state": str(filled.get("order_state", "filled")),
+                        "filled_amount": filled_amount,
+                        "average_price": float(
+                            filled.get("average_price", filled.get("price", 0.0)) or 0.0
+                        ),
+                        "reduce_only": order.reduce_only,
+                        "reason": order.reason,
+                        "partial_hedge": True,
+                    })
+                    continue
+
                 plan.messages.append(
                     f"已成交 {order.action} {order.amount} {order.instrument} "
                     f"order_id={filled.get('order_id', '?')}"
@@ -374,31 +506,55 @@ class OptionsRebalancer:
                     "requested_amount": order.amount,
                     "order_id": str(filled.get("order_id", "")),
                     "order_state": str(filled.get("order_state", "filled")),
-                    "filled_amount": float(filled.get("filled_amount", order.amount)),
-                    "average_price": float(filled.get("average_price", filled.get("price", 0.0)) or 0.0),
+                    "filled_amount": filled_amount,
+                    "average_price": float(
+                        filled.get("average_price", filled.get("price", 0.0)) or 0.0
+                    ),
                     "reduce_only": order.reduce_only,
                     "reason": order.reason,
                 })
                 successes += 1
             except TransientError as exc:
                 # 提交侧瞬时错误：订单可能已落地但未拿到 order_id。按 label 对账取消可能
-                # 落地的挂单，满足「成交或取消」，再跳过该腿继续后续调仓。
+                # 落地的挂单，满足「成交或取消」，再按 phase 决定是否阻断后续短腿。
                 cancelled = reconcile_after_transient(
                     self.rest, instrument=order.instrument, label=order.label,
                 )
                 note = f"已取消可能落地的挂单 {cancelled}" if cancelled else "未发现可取消的挂单"
                 plan.messages.append(f"瞬时错误，跳过 {order.instrument}: {exc}（{note}）")
                 failures += 1
+                if order.phase == "B":
+                    hedge_barrier_ok = False
+                    plan.messages.append(
+                        f"mandatory hedge 失败 {order.instrument}，阻止后续 dependent shorts"
+                    )
                 continue
             except OrderNotConfirmed as exc:
-                # 限价单超时/轮询失败后已干净取消（契约已满足）：跳过该腿，不一错即中止整轮。
+                # 限价单超时/轮询失败后已干净取消（契约已满足）：跳过该腿。
                 plan.messages.append(f"未成交/已取消 {order.instrument}: {exc}")
                 failures += 1
+                if order.phase == "B":
+                    hedge_barrier_ok = False
+                    plan.messages.append(
+                        f"mandatory hedge 未确认 {order.instrument}，阻止后续 dependent shorts"
+                    )
                 continue
             except RuntimeError as exc:
                 plan.messages.append(f"下单失败 {order.instrument}: {exc}")
                 failures += 1
+                if order.phase == "B":
+                    hedge_barrier_ok = False
                 break
+
+        # 去重 blocked_dependents
+        if plan.blocked_dependents:
+            seen: set[str] = set()
+            unique_blocked: list[str] = []
+            for sym in plan.blocked_dependents:
+                if sym not in seen:
+                    seen.add(sym)
+                    unique_blocked.append(sym)
+            plan.blocked_dependents = unique_blocked
 
         try:
             plan.confirmed_positions = self.get_positions().to_dict()

@@ -14,9 +14,24 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+
 # 429 = 被限流，请求未到达撮合引擎，对所有方法（含下单）重试都安全；
 # 5xx/超时具有歧义（订单可能已生效），不在此自动重试，交由调用方按 TransientError 处理。
-_RETRY = Retry(
+class _CappedRetry(Retry):
+    """Retry that caps the honored Retry-After header (5s), so a 429 with a large
+    Retry-After can't stall the process — and the execute/adopt-state lock — for
+    minutes while holding the lock."""
+
+    MAX_RETRY_AFTER_SECONDS = 5.0
+
+    def get_retry_after(self, response):  # type: ignore[override]
+        value = super().get_retry_after(response)
+        if value is None:
+            return None
+        return min(float(value), self.MAX_RETRY_AFTER_SECONDS)
+
+
+_RETRY = _CappedRetry(
     total=3,
     backoff_factor=0.3,
     status_forcelist=[429],
@@ -82,6 +97,29 @@ class DeribitRest:
 
     def private_get(self, method: str, params: dict | None = None) -> Any:
         return self._call(method, params or {}, auth=True)
+
+    def server_time_ms(self) -> float:
+        """Deribit public/get_time 返回的服务器毫秒时间戳。"""
+        result = self.public_get("public/get_time", {})
+        try:
+            return float(result)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def assert_clock_synced(self, *, max_drift_seconds: float = 60.0) -> None:
+        """本地时钟与 Deribit 服务器对齐校验；偏差过大会让私有接口签名被拒，提前失败。"""
+        try:
+            server_ms = self.server_time_ms()
+        except RuntimeError as exc:
+            raise RuntimeError(f"无法获取 Deribit 服务器时间以校准时钟: {exc}") from exc
+        if server_ms <= 0:
+            return
+        drift_seconds = abs(time.time() * 1000.0 - server_ms) / 1000.0
+        if drift_seconds > max_drift_seconds:
+            raise RuntimeError(
+                f"本地时钟与 Deribit 服务器相差 {drift_seconds:.1f}s（>{max_drift_seconds:g}s），"
+                "私有接口签名会被拒；请校准系统时钟（NTP）后重试"
+            )
 
     @staticmethod
     def _normalize_params(params: dict) -> dict:

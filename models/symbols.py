@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
-from models.option_math import normalize_expiry_or_none
+from models.option_math import (
+    coerce_utc,
+    expiry_timestamp_utc,
+    hours_to_expiry,
+    normalize_expiry_or_none,
+)
 
 
 @dataclass(frozen=True)
@@ -22,6 +27,15 @@ class SymbolMeta:
     tick_size: float = 0.0005
     contract_size: float = 1.0
     is_active: bool = True
+    # 交易所 instrument metadata 的交割时刻（tz-aware UTC）；缺失时由
+    # expiration_utc 回退到 expiry_str 的 Deribit 标准 08:00 UTC。
+    expiration_timestamp: datetime | None = None
+
+    @property
+    def expiration_utc(self) -> datetime:
+        if self.expiration_timestamp is not None:
+            return coerce_utc(self.expiration_timestamp)
+        return expiry_timestamp_utc(self.expiry_str)
 
 
 @dataclass
@@ -50,6 +64,21 @@ class OptionQuote:
     volume: float | None = None
     open_interest: float | None = None
     timestamp: datetime | None = None
+    # 交易所 instrument metadata 的交割时刻（tz-aware UTC）；缺失时回退
+    # expiry_str 的 Deribit 标准 08:00 UTC（见 expiration_utc）。
+    expiration_timestamp: datetime | None = None
+
+    @property
+    def expiration_utc(self) -> datetime:
+        if self.expiration_timestamp is not None:
+            return coerce_utc(self.expiration_timestamp)
+        return expiry_timestamp_utc(self.expiry_str)
+
+    @property
+    def hours_to_expiry(self) -> float:
+        """距交割的小时数（按 quote timestamp；已交割为负值）。"""
+        now = self.timestamp or datetime.now(timezone.utc)
+        return hours_to_expiry(self.expiration_utc, now)
 
     @property
     def mid_price(self) -> float | None:
@@ -103,3 +132,13 @@ def _compact(s: str) -> str:
 
 def _matches_underlying(a: str, b: str) -> bool:
     return _compact(a) == _compact(b) or _compact(a).startswith(_compact(b))
+
+
+def quote_spread_pct(q: OptionQuote) -> float | None:
+    """(ask - bid) / mid。bid/ask 缺失或非正时返回 None——由调用方决定缺簿如何对待
+    （捡尸体视为最紧 0.0 不触发；滚动视为最宽 1.0 不滚动）。集中于此避免两份哨兵相反的副本。"""
+    if q.bid_price and q.ask_price and q.bid_price > 0 and q.ask_price > 0:
+        mid = (q.bid_price + q.ask_price) / 2
+        if mid > 0:
+            return (q.ask_price - q.bid_price) / mid
+    return None

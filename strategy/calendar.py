@@ -64,6 +64,18 @@ def _pool_by_dte(
     return pool
 
 
+def _drop_near_expiry(
+    quotes: list[OptionQuote],
+    minimum_hours_to_expiry: float,
+) -> list[OptionQuote]:
+    """剔除距交割不足 cutoff 的合约（含已交割，hours_to_expiry <= 0）。
+
+    已交割合约不是可交易标的；cutoff 之内开仓会立即进入交割窗口，
+    交易所实际可持仓时间远小于策略假设的 DTE。
+    """
+    return [q for q in quotes if q.hours_to_expiry > minimum_hours_to_expiry]
+
+
 def _pick_from_pool(
     sub: list[OptionQuote],
     option_type: str,
@@ -102,9 +114,14 @@ def pick_sell_leg_at_dte(
     target_delta: float = 0.25,
     min_premium_btc: float = 0.01,
     max_delta: float = 0.35,
+    minimum_hours_to_expiry: float = 0.0,
 ) -> OptionQuote | None:
     """指定目标 DTE（下跌分批卖 Put）。"""
-    sub = _pool_by_dte(quotes, option_type, target_dte=target_dte)
+    sub = _pool_by_dte(
+        _drop_near_expiry(quotes, minimum_hours_to_expiry),
+        option_type,
+        target_dte=target_dte,
+    )
     return _pick_from_pool(
         sub, option_type, mode=mode, target_delta=target_delta,
         min_premium_btc=min_premium_btc, max_delta=max_delta,
@@ -122,6 +139,7 @@ def pick_sell_leg(
     target_delta: float = 0.25,
     min_premium_btc: float = 0.01,
     max_delta: float = 0.35,
+    minimum_hours_to_expiry: float = 0.0,
 ) -> OptionQuote | None:
     """
     选 Wheel 卖腿。
@@ -129,7 +147,11 @@ def pick_sell_leg(
     tenor:
       daily  — DTE ≤ daily_max_dte，从最短到期试起
       weekly — 目标 weekly_dte（~7 天），不够则试 10D、14D
+
+    minimum_hours_to_expiry: 开仓 cutoff，距交割不足该小时数的合约不可选
+    （已交割合约 hours_to_expiry <= 0，恒被剔除）。
     """
+    quotes = _drop_near_expiry(quotes, minimum_hours_to_expiry)
     if tenor == "daily":
         pool = [q for q in quotes if q.option_type == option_type and q.dte <= daily_max_dte]
         if not pool:

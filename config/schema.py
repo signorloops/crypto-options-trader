@@ -58,6 +58,10 @@ SCHEMA: dict[str, dict[str, str]] = {
         "itm_put_mm_factor": "bounded",
         "covered_put_spread_factor": "bounded",
         "strangle_extra_put_factor": "bounded",  # legacy alias
+        "new_risk_limit_calm": "bounded",
+        "new_risk_limit_volatile": "bounded",
+        "emergency_reduce_limit": "bounded",
+        "pm_divergence_tolerance": "bounded",
     },
     "risk": {
         "strict": "bool",
@@ -79,6 +83,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         "drawdown_size_multiplier": "bounded",
         "trend_lookback": "positive_int",
         "perp_size_btc": "nonnegative",
+        "decision_hour_utc": "nonnegative",
+        "min_hours_to_expiry": "nonnegative",
     },
     "tail": {
         "enabled": "bool",
@@ -109,6 +115,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         "option_fee_btc_per_contract": "nonnegative",
         "option_slippage_pct": "pct_lt1",
         "perp_funding_rate_daily": "number",
+        "decision_hour_utc": "nonnegative",
+        "allow_delivery_price_proxy": "bool",
     },
     "data": {
         "source": "choice:synthetic,deribit",

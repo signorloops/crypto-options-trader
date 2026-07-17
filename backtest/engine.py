@@ -10,8 +10,22 @@ import pandas as pd
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
 from models.instruments import PERP_COL
-from models.option_math import parse_option_symbol
+from models.option_math import (
+    expiry_date,
+    expiry_timestamp_utc,
+    option_payoff_btc,
+    parse_option_symbol,
+    settlement_due,
+)
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, get_perp_spec, get_perp_symbol, perp_pnl_btc
+
+
+class DeliveryPriceMissingError(RuntimeError):
+    """到期头寸缺少交割价（delivery price）。
+
+    交割 payoff 绝不允许静默记 0：必须用历史交割价，或显式开启
+    backtest.allow_delivery_price_proxy 接受带 proxy 标记的近似价。
+    """
 
 
 @dataclass
@@ -42,13 +56,20 @@ class BacktestEngine:
         self.option_fee_btc_per_contract = float(backtest_cfg.get("option_fee_btc_per_contract", 0.0))
         self.option_slippage_pct = float(backtest_cfg.get("option_slippage_pct", 0.0))
         self.perp_funding_rate_daily = float(backtest_cfg.get("perp_funding_rate_daily", 0.0))
+        # 回测行的决策时刻：与 step3 一致取 Deribit 08:00 UTC 交割之后（默认 09:00）。
+        self.decision_hour_utc = int(backtest_cfg.get("decision_hour_utc", 9))
+        # 交割价缺失时是否允许用结算行 spot 作显式 proxy（默认禁止：payoff 不得静默记 0）。
+        self.allow_delivery_price_proxy = bool(backtest_cfg.get("allow_delivery_price_proxy", False))
 
     def run(
         self,
         target_positions: pd.DataFrame,
         option_marks: pd.DataFrame,
         spot: pd.Series,
+        *,
+        delivery_prices: dict[str, float] | pd.Series | None = None,
     ) -> BacktestResult:
+        raw_spot = spot
         positions = target_positions.copy().sort_index().fillna(0.0)
         spot = spot.reindex(positions.index).ffill()
         opt_cols = [c for c in positions.columns if c != self.perp_col]
@@ -72,7 +93,17 @@ class BacktestEngine:
             curr_marks = marks.loc[date] if opt_cols else pd.Series(dtype=float)
             curr_spot = float(spot.loc[date]) if pd.notna(spot.loc[date]) else 0.0
 
-            gross = self._gross_exposure(book, prev_marks, prev_spot)
+            # 独立 settlement 扫描先行：任何仍持有但已过交割时刻的期权先入账
+            # settlement ledger（幂等，仓位归零后不会重复结算），再做 MTM/调仓。
+            row_ts = pd.Timestamp(date)
+            decision_ts = (
+                row_ts if row_ts != row_ts.normalize()
+                else row_ts + pd.Timedelta(hours=self.decision_hour_utc)
+            )
+            self._settle_expired_options(
+                ledger, book, date_str, decision_ts, delivery_prices, raw_spot, curr_spot,
+            )
+
             opt_pnl = self._record_option_mtm(ledger, book, date_str, prev_marks, curr_marks)
             perp_pnl = self._record_perp_mtm(ledger, book, date_str, prev_spot, curr_spot)
             current_date = pd.Timestamp(date)
@@ -91,6 +122,7 @@ class BacktestEngine:
             nav_before_rebalance = self._nav(ledger, book, curr_marks)
             self._rebalance_options(ledger, book, date_str, target, curr_marks, opt_cols)
             self._rebalance_perp(ledger, book, date_str, target)
+            gross = self._gross_exposure(book, curr_marks, curr_spot)
             nav = self._nav(ledger, book, curr_marks)
 
             daily_pnl = nav - prev_nav
@@ -130,6 +162,93 @@ class BacktestEngine:
 
         pnl = pd.DataFrame(rows, index=positions.index)
         return BacktestResult(pnl=pnl, ledger=ledger, positions=positions)
+
+    def _resolve_delivery_price(
+        self,
+        symbol: str,
+        expiry_str: str,
+        delivery_prices: dict[str, float] | pd.Series | None,
+        raw_spot: pd.Series | None,
+        fallback_spot: float,
+    ) -> tuple[float, bool]:
+        """交割价解析顺序：显式 delivery_prices → 到期日原始 spot → 显式 proxy。
+
+        返回 (price, is_proxy)。全部不可用时抛 DeliveryPriceMissingError——
+        payoff 绝不静默记 0。
+        """
+        expiry_day = pd.Timestamp(expiry_date(expiry_str))
+        if delivery_prices is not None:
+            if isinstance(delivery_prices, pd.Series):
+                idx = pd.DatetimeIndex(delivery_prices.index).normalize()
+                hit = delivery_prices[idx == expiry_day]
+                if len(hit) and pd.notna(hit.iloc[-1]):
+                    return float(hit.iloc[-1]), False
+            else:
+                value = delivery_prices.get(symbol)
+                if value is not None:
+                    return float(value), False
+        if raw_spot is not None and len(raw_spot):
+            idx = pd.DatetimeIndex(raw_spot.index).normalize()
+            hit = raw_spot[idx == expiry_day]
+            if len(hit) and pd.notna(hit.iloc[-1]):
+                return float(hit.iloc[-1]), False
+        if self.allow_delivery_price_proxy and fallback_spot > 0:
+            return float(fallback_spot), True
+        raise DeliveryPriceMissingError(
+            f"缺少 {symbol}（到期 {expiry_str}）的交割价 delivery_price："
+            "请提供 delivery_prices、补齐到期日 spot，或显式开启 "
+            "backtest.allow_delivery_price_proxy 使用带标记的 proxy"
+        )
+
+    def _settle_expired_options(
+        self,
+        ledger: Ledger,
+        book: PositionBook,
+        date: str,
+        decision_ts: pd.Timestamp,
+        delivery_prices: dict[str, float] | pd.Series | None,
+        raw_spot: pd.Series | None,
+        curr_spot: float,
+    ) -> None:
+        """扫描所有仍持有但已过交割时刻的期权，入账 settlement ledger event。
+
+        到期是显式账本事件，不能靠「目标仓位不再出现该 symbol」隐式处理；
+        结算后仓位归零，迟到/重复行情不会造成二次结算（幂等）。
+        """
+        for symbol, qty in list(book.to_dict().items()):
+            if symbol == self.perp_col or qty == 0:
+                continue
+            parsed = parse_option_symbol(symbol)
+            if parsed is None:
+                continue
+            expiration = expiry_timestamp_utc(parsed.expiry_str)
+            if not settlement_due(expiration, decision_ts):
+                continue
+            price, is_proxy = self._resolve_delivery_price(
+                symbol, parsed.expiry_str, delivery_prices, raw_spot, curr_spot,
+            )
+            payoff = option_payoff_btc(price, parsed.strike, parsed.option_type)
+            cashflow = qty * payoff  # long 收、short 付（BTC 现金交割）
+            position_after = book.apply_delta(symbol, -qty)
+            ledger.record(LedgerEvent(
+                date=date,
+                event_type=EventType.OPTION_SETTLEMENT,
+                instrument=symbol,
+                quantity=-qty,
+                price_btc=payoff,
+                cashflow_btc=cashflow,
+                pnl_btc=cashflow,
+                position_after=position_after,
+                reason=f"到期交割 {symbol}",
+                metadata={
+                    "strike": parsed.strike,
+                    "option_type": parsed.option_type,
+                    "expiration_timestamp": expiration.isoformat(),
+                    "delivery_price": price,
+                    "delivery_price_proxy": is_proxy,
+                    "settlement_event_id": f"{symbol}|{parsed.expiry_str}",
+                },
+            ))
 
     def _record_option_mtm(
         self,

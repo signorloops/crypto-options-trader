@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 from math import erf, log, sqrt
 from typing import Any
+
+# Deribit 标准交割时间：到期日 08:00 UTC（交割价为 07:30–08:00 UTC 指数 TWAP）。
+DERIBIT_SETTLEMENT_HOUR_UTC = 8
 
 
 @dataclass(frozen=True)
@@ -99,6 +102,43 @@ def is_after_expiry(expiry_str: str, valuation_date: Any) -> bool:
 
 def is_expiry_date(expiry_str: str, valuation_date: Any) -> bool:
     return coerce_date(valuation_date) == expiry_date(expiry_str)
+
+
+def coerce_utc(value: Any) -> datetime:
+    """归一化为 timezone-aware UTC datetime。
+
+    项目内 tz-naive 时间戳一律按 UTC 语义显式归一化（ pd.Timestamp normalize
+    产生的午夜、datetime.combine 等），带时区的输入转换到 UTC。
+    """
+    if hasattr(value, "to_pydatetime"):
+        value = value.to_pydatetime()
+    if isinstance(value, date) and not isinstance(value, datetime):
+        value = datetime.combine(value, time.min)
+    if not isinstance(value, datetime):
+        value = datetime.fromisoformat(str(value))
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def expiry_timestamp_utc(expiry_str: str) -> datetime:
+    """到期日的 Deribit 标准交割时刻（08:00 UTC）。
+
+    仅为 fallback：实盘应以交易所 instrument metadata 的 expiration_timestamp
+    为准（SymbolMeta/OptionQuote.expiration_timestamp），不要只从 symbol 推日期。
+    """
+    d = expiry_date(expiry_str)
+    return datetime.combine(d, time(DERIBIT_SETTLEMENT_HOUR_UTC), tzinfo=timezone.utc)
+
+
+def settlement_due(expiration_ts: Any, now: Any) -> bool:
+    """交割时刻是否已到（>=）。expiration_ts 为交易所确认的交割时间戳。"""
+    return coerce_utc(now) >= coerce_utc(expiration_ts)
+
+
+def hours_to_expiry(expiration_ts: Any, now: Any) -> float:
+    """距交割的小时数；已交割为负值。"""
+    return (coerce_utc(expiration_ts) - coerce_utc(now)).total_seconds() / 3600.0
 
 
 def norm_cdf(x: float) -> float:

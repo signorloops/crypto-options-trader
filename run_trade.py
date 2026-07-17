@@ -138,30 +138,46 @@ def _actual_positions(rebalancer: OptionsRebalancer, perp: PerpExecutor) -> dict
 
 
 def _new_unique_fills(existing: list[dict], incoming: list[dict]) -> list[dict]:
-    known_ids = {
-        str(fill.get("order_id"))
-        for fill in existing
-        if fill.get("order_id")
-    }
+    def _key(fill: dict):
+        # order_id 优先；空 order_id（get_order_state 未返回 id）时用复合键，
+        # 否则无 id 的成交每次持久化都被重复 append、重复计入现金流。
+        oid = str(fill.get("order_id") or "")
+        if oid:
+            return ("id", oid)
+        return (
+            "comp",
+            str(fill.get("instrument", "")),
+            str(fill.get("action", "")),
+            round(float(fill.get("filled_amount", 0.0) or 0.0), 8),
+            round(float(fill.get("average_price", 0.0) or 0.0), 8),
+        )
+
+    known = {_key(fill) for fill in existing}
     unique: list[dict] = []
     for fill in incoming:
-        order_id = str(fill.get("order_id", ""))
-        if order_id and order_id in known_ids:
+        key = _key(fill)
+        if key in known:
             continue
         unique.append(fill)
-        if order_id:
-            known_ids.add(order_id)
+        known.add(key)
     return unique
 
 
 def _option_cashflow(fills: list[dict]) -> float:
-    return sum(
-        (-1.0 if fill.get("action") == "buy" else 1.0)
-        * float(fill.get("filled_amount", 0.0))
-        * float(fill.get("average_price", 0.0))
-        for fill in fills
-        if not str(fill.get("instrument", "")).endswith("-PERPETUAL")
-    )
+    """期权成交净现金流：权利金方向 × 数量 × 均价 − 交易所手续费。"""
+    total = 0.0
+    for fill in fills:
+        if str(fill.get("instrument", "")).endswith("-PERPETUAL"):
+            continue
+        signed = -1.0 if fill.get("action") == "buy" else 1.0
+        gross = (
+            signed
+            * float(fill.get("filled_amount", 0.0) or 0.0)
+            * float(fill.get("average_price", 0.0) or 0.0)
+        )
+        fee = abs(float(fill.get("fee", 0.0) or 0.0))
+        total += gross - fee
+    return total
 
 
 def _persist_live_state(
@@ -229,6 +245,9 @@ def _prepare_live_context(
     rebalancer = OptionsRebalancer(cfg)
     perp_sym = get_perp_symbol(cfg)
     perp = PerpExecutor(rebalancer.rest, perp_sym, cfg)
+    if execute:
+        # 时钟偏差过大会让私有接口签名被拒，提前失败（由 run_strategy 捕获为前置检查失败）。
+        rebalancer.rest.assert_clock_synced()
     try:
         api_spec = perp.fetch_spec_from_api()
         cfg["perp"] = dict(cfg.get("perp", {}))

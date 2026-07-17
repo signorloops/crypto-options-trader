@@ -5,7 +5,9 @@ from __future__ import annotations
 import pandas as pd
 
 
-def drawdown_pct(price_history: pd.Series, spot: float, lookback: int = 60) -> float:
+def drawdown_pct(price_history: pd.Series, spot: float, lookback: int = 252) -> float:
+    # 用较长窗口（约 1 年）近似持久高水位：纯 60 日 trailing 会遗忘更早的高点，
+    # 在长熊市中把仍深的回撤读成浅回撤、欠套保。历史不足时 tail 自然取全部可用。
     if price_history is None or len(price_history) < 2:
         return 0.0
     hist = price_history.dropna().tail(lookback)

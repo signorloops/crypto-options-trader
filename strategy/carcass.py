@@ -3,20 +3,14 @@
 from __future__ import annotations
 
 from models.symbols import OptionChainSnapshot, OptionQuote
-
-
-def _iv_pct(iv: float | None) -> float:
-    if iv is None or iv <= 0:
-        return 0.0
-    return iv * 100.0 if iv < 5.0 else iv
+from models.symbols import quote_spread_pct as _raw_spread
+from strategy.iv_sizing import iv_percent
 
 
 def quote_spread_pct(q: OptionQuote) -> float:
-    if q.bid_price and q.ask_price and q.bid_price > 0:
-        mid = (q.bid_price + q.ask_price) / 2
-        if mid > 0:
-            return (q.ask_price - q.bid_price) / mid
-    return 0.0
+    # 缺簿视为最紧（0.0）：detect_carcass 不会因无盘口而误判为捡尸体。
+    spread = _raw_spread(q)
+    return 0.0 if spread is None else spread
 
 
 def detect_carcass(
@@ -28,7 +22,7 @@ def detect_carcass(
     spread_min_pct: float = 0.08,
 ) -> bool:
     """盘口薄 + ATM IV 极高 → 捡尸体模式。"""
-    if _iv_pct(atm_iv) < iv_min_pct:
+    if iv_percent(atm_iv, default=0.0) < iv_min_pct:
         return False
     if not snap.quotes:
         return False

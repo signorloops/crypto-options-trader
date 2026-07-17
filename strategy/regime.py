@@ -8,7 +8,8 @@ import pandas as pd
 
 def realized_vol(close: pd.Series, window: int = 5) -> pd.Series:
     log_ret = np.log(close / close.shift(1))
-    return log_ret.rolling(window, min_periods=2).std() * np.sqrt(252)
+    # BTC 7×24：日频年化用 sqrt(365)，不是股市的 sqrt(252)。
+    return log_ret.rolling(window, min_periods=2).std() * np.sqrt(365)
 
 
 def detect_regime(

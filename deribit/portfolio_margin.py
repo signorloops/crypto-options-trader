@@ -79,7 +79,15 @@ def portfolio_mm_btc(
     rest: DeribitRest | None = None,
     currency: str = "BTC",
 ) -> tuple[float, str]:
-    """返回 (mm_btc, source) source=deribit_api|span_lite。"""
+    """返回 (mm_btc, source) source=deribit_api|scenario_span|pm_divergence_conservative。"""
+    mc = mc or MarginConfig()
+    perp = positions.get(PERP_COL, 0.0)
+    local_mm = estimate_portfolio_mm(
+        shorts, spot=spot, perp_contracts=perp,
+        tail=tail, tail_contracts=tail_contracts,
+        spec=spec or get_perp_spec(PERP_INSTRUMENT), mc=mc,
+    )
+
     if rest and positions:
         api_mm = simulate_portfolio_mm(
             rest,
@@ -88,12 +96,11 @@ def portfolio_mm_btc(
             spec=spec,
         )
         if api_mm is not None:
+            scale = max(abs(api_mm), abs(local_mm), 1e-9)
+            divergence = abs(api_mm - local_mm) / scale
+            if divergence > mc.pm_divergence_tolerance:
+                # 偏差超限：fail closed，取更保守（更大）的 MM，阻止低估风险开仓
+                return max(api_mm, local_mm), "pm_divergence_conservative"
             return api_mm, "deribit_api"
 
-    perp = positions.get(PERP_COL, 0.0)
-    mm = estimate_portfolio_mm(
-        shorts, spot=spot, perp_contracts=perp,
-        tail=tail, tail_contracts=tail_contracts,
-        spec=spec or get_perp_spec(PERP_INSTRUMENT), mc=mc,
-    )
-    return mm, "span_lite"
+    return local_mm, "scenario_span"
