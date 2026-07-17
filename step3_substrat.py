@@ -53,6 +53,7 @@ from strategy.tail import (
 from strategy.wheel import (
     PERP_COL,
     WheelState,
+    _remove_leg,
     portfolio_margin_btc,
     run_wheel_day,
     sync_phase,
@@ -201,7 +202,8 @@ def _force_reduce_margin(
         cost = price * leg.contracts
         reason = f"MM 超限强制买回 {leg.quote.raw_symbol}"
         st.premium.force_debit(cost, reason, ds)
-        st.shorts = [s for s in st.shorts if s is not leg]
+        # 与 _trim_wind_legs / take-profit / rollback 对称：关 Call 必须释放 lot allocation
+        _remove_leg(st, leg)
         actions.append(StrategyAction(
             date=ds,
             action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
@@ -597,6 +599,15 @@ def _atomic_tail_decisions(decisions: list) -> list:
     ]
 
 
+def _tail_action_rejected(decisions: list) -> bool:
+    """sell_tail / buy_tail 任一被拒（含原子配对拒绝）。"""
+    return any(
+        (not d.approved)
+        and d.intent.metadata.get("strategy_action_type") in {"sell_tail", "buy_tail"}
+        for d in decisions
+    )
+
+
 def _rollback_rejected_opens(
     st: WheelState,
     actions: list[StrategyAction],
@@ -605,29 +616,41 @@ def _rollback_rejected_opens(
 ) -> None:
     """风险拒绝开仓后回滚已 mutation 的 committed strategy state。
 
-    run_wheel_day 会在风控前改写 shorts/premium；若 opening-risk intent 被拒，
-    必须撤销对应状态，避免「订单没下、状态已前进」。
+    run_wheel_day / _manage_tail 会在风控前改写 shorts/premium/tail；若
+    opening-risk 或 tail 动作被拒，必须撤销对应状态，避免「订单没下、状态已前进」。
     """
     rejected = {
         d.intent.symbol
         for d in decisions
-        if (not d.approved) and d.intent.is_opening_risk
+        if (not d.approved) and (
+            d.intent.is_opening_risk
+            or d.intent.metadata.get("strategy_action_type") in {"sell_tail", "buy_tail"}
+        )
     }
     if not rejected:
         return
 
     for action in reversed(actions):
-        if action.action_type != StrategyActionType.SELL_TO_OPEN_OPTION:
-            continue
         if action.symbol not in rejected:
             continue
-        st.shorts = [leg for leg in st.shorts if leg.quote.raw_symbol != action.symbol]
-        credit = float(action.cashflow_btc or 0.0)
-        if credit > 0:
-            st.premium.force_debit(credit, f"风控拒绝回滚 {action.symbol}", ds)
-        if st.lots and action.metadata.get("option_type") == "C":
-            from strategy.lots import OPTION_CONTRACT_SIZE_BTC, release_call_cover
-            release_call_cover(st.lots, abs(float(action.quantity_delta)) * OPTION_CONTRACT_SIZE_BTC)
+        if action.action_type == StrategyActionType.SELL_TO_OPEN_OPTION:
+            st.shorts = [leg for leg in st.shorts if leg.quote.raw_symbol != action.symbol]
+            credit = float(action.cashflow_btc or 0.0)
+            if credit > 0:
+                st.premium.force_debit(credit, f"风控拒绝回滚 {action.symbol}", ds)
+            if st.lots and action.metadata.get("option_type") == "C":
+                from strategy.lots import OPTION_CONTRACT_SIZE_BTC, release_call_cover
+                release_call_cover(
+                    st.lots, abs(float(action.quantity_delta)) * OPTION_CONTRACT_SIZE_BTC,
+                )
+        elif action.action_type == StrategyActionType.SELL_TAIL:
+            credit = float(action.cashflow_btc or 0.0)
+            if credit > 0:
+                st.premium.force_debit(credit, f"风控拒绝回滚 sell_tail {action.symbol}", ds)
+        elif action.action_type == StrategyActionType.BUY_TAIL:
+            cost = abs(float(action.cashflow_btc or 0.0))
+            if cost > 0:
+                st.premium.credit(cost, f"风控拒绝回滚 buy_tail {action.symbol}", ds)
     sync_phase(st)
 
 
@@ -650,9 +673,7 @@ def _execute_strategy_target(
     risk: RiskManager,
     paper: PaperBroker,
 ) -> TargetExecutionResult:
-    premium_cursor = _record_new_premium_events(ledger, st.premium.ledger, premium_cursor)
-    premium_summary = PremiumSummary.from_ledger(ledger)
-    sync_pool_from_summary(st.premium, premium_summary)
+    # 先审批与回滚，再冻结 premium cursor/summary，避免被拒权利金进入当日 journal（A9）。
     for action in actions:
         ledger.record(action.to_event())
     reason_by_symbol, metadata_by_symbol = _action_maps(actions)
@@ -677,6 +698,9 @@ def _execute_strategy_target(
     )
     decisions = _atomic_tail_decisions(decisions)
     _rollback_rejected_opens(st, actions, decisions, ds)
+    premium_cursor = _record_new_premium_events(ledger, st.premium.ledger, premium_cursor)
+    premium_summary = PremiumSummary.from_ledger(ledger)
+    sync_pool_from_summary(st.premium, premium_summary)
     for decision in decisions:
         ledger.record(decision.to_event())
     paper.execute(decisions, book=exec_book, ledger=ledger, cash_accounting=False)
@@ -809,6 +833,8 @@ def simulate_wheel_with_tail(
         tlogs: list[str] = []
 
         # 买入时的 fallback 张数仍用配置；实际 wing 量由聚合短腿决定并写回 tail_contracts
+        # 快照：_manage_tail 在风控前 mutation；被拒时必须恢复本地 tail 指针（A3）
+        tail_snapshot = (tail, tail_contracts)
         tail_result = _manage_tail(
             st, tail, snap, spot, date, ds,
             tail_contracts if tail else opt_size, tcfg, cfg,
@@ -852,6 +878,8 @@ def simulate_wheel_with_tail(
             risk=risk,
             paper=paper,
         )
+        if _tail_action_rejected(execution.decisions):
+            tail, tail_contracts = tail_snapshot
         premium_cursor = execution.premium_cursor
         premium_summary = execution.premium_summary
         intents = execution.intents

@@ -469,7 +469,11 @@ class OptionsRebalancer:
                     poll_interval_seconds=float(getattr(self, "fills_poll_interval_seconds",
                                                          getattr(self, "fill_poll_interval_seconds", 0.5))),
                 )
-                filled_amount = float(filled.get("filled_amount", order.amount) or 0.0)
+                # 缺 filled_amount → fail-closed 视为 0（不可默认成请求全量，否则 Phase B 屏障失效）
+                if "filled_amount" in filled and filled.get("filled_amount") is not None:
+                    filled_amount = float(filled.get("filled_amount") or 0.0)
+                else:
+                    filled_amount = 0.0
                 # 首版：mandatory hedge 部分成交视为未确认，阻止全部 dependent shorts
                 if order.phase == "B" and filled_amount + 1e-9 < order.amount:
                     hedge_barrier_ok = False

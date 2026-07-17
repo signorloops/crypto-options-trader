@@ -49,6 +49,7 @@ from strategy.lots import (
     SyntheticExposureLot,
     allocate_call_cover,
     call_cover_capacity_btc,
+    close_lots_when_perp_flat,
     open_synthetic_lot,
     reduce_lots_on_itm_call,
     release_call_cover,
@@ -268,6 +269,8 @@ def _settle_expired_legs(
         if st.perp_contracts <= 1e-12:
             st.perp_contracts = 0.0
             st.basis_strike = 0.0
+            # inverse perp BTC 敞口随 spot 上涨缩小；全平后 lot 可能仍有剩余 → 幽灵 cover
+            close_lots_when_perp_flat(st.lots)
         actions.append(StrategyAction(
             date=ds,
             action_type=StrategyActionType.PERP_REBALANCE,

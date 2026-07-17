@@ -79,11 +79,17 @@ def aggregate_short_contracts(shorts: list, option_type: str) -> float:
 
 
 def open_synthetic_btc(lots: list[SyntheticExposureLot], perp_contracts: float, spot: float, spec: InversePerpSpec) -> float:
-    """当前可用作 Call cover 的合成 BTC 总量。"""
+    """当前可用作 Call cover 的合成 BTC 总量。
+
+    lot 以固定 BTC 记账，inverse perp 的 BTC 等价随 spot 漂移；必须以实际
+    perp 敞口为硬上限，避免 rally 后「幽灵 lot」虚增 cover。
+    """
+    perp_btc = btc_exposure_from_contracts(perp_contracts, spot, spec)
     open_lots = [lot for lot in lots if lot.status != "closed"]
-    if open_lots:
-        return sum(max(0.0, lot.remaining_synthetic_btc) for lot in open_lots)
-    return btc_exposure_from_contracts(perp_contracts, spot, spec)
+    if not open_lots:
+        return perp_btc
+    lot_btc = sum(max(0.0, lot.remaining_synthetic_btc) for lot in open_lots)
+    return min(lot_btc, perp_btc)
 
 
 def call_cover_capacity_btc(
@@ -96,12 +102,26 @@ def call_cover_capacity_btc(
     option_contract_size_btc: float = OPTION_CONTRACT_SIZE_BTC,
 ) -> float:
     """尚未被 short Call 占用的 cover 容量（BTC）。"""
+    perp_btc = btc_exposure_from_contracts(perp_contracts, spot, spec)
     open_lots = [lot for lot in lots if lot.status != "closed"]
     if open_lots:
-        return sum(lot.unmatched_btc for lot in open_lots)
-    open_btc = open_synthetic_btc(lots, perp_contracts, spot, spec)
+        unmatched = sum(lot.unmatched_btc for lot in open_lots)
+        return min(unmatched, perp_btc)
     matched = aggregate_short_contracts(shorts, "C") * option_contract_size_btc
-    return max(0.0, open_btc - matched)
+    return max(0.0, perp_btc - matched)
+
+
+def close_lots_when_perp_flat(lots: list[SyntheticExposureLot]) -> int:
+    """perp 已全平后强制关闭全部 open lot，消除 spot 漂移留下的幽灵剩余。"""
+    closed = 0
+    for lot in lots:
+        if lot.status == "closed":
+            continue
+        lot.remaining_synthetic_btc = 0.0
+        lot.matched_short_call_btc = 0.0
+        lot.status = "closed"
+        closed += 1
+    return closed
 
 
 def allocate_call_cover(lots: list[SyntheticExposureLot], call_btc: float) -> float:

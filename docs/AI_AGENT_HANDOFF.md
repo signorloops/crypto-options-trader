@@ -52,6 +52,42 @@ git diff --check                  # 无输出，退出码 0
 - 场景集以 spot 为主；vol/time/skew 联合重估可继续加深。
 - `dry_run: true` 未改；未连接主网。
 
+### 0.6 第八轮（2026-07-17）：对抗式深度审计 — 发现 Phase 6 后残留缺陷（未改代码）
+
+> **本轮只做审查、不改代码。** 工作区在写入本节前后均保持 clean（`git diff --stat` 无输出）。下一位接手 Agent **优先阅读本节与 §19**。
+
+Phase 0–6 的脚手架（lot 模型、Phase A/B/C/D 执行依赖、expiration_timestamp、双计价 NAV、费率表）已落地，但用一条 7 维度对抗式审计工作流（每条 finding 3 个 adversarial verifier）+ 2 个专项 agent（会计账本、测试覆盖）+ 全量源码 trace + Deribit 官方文档校验，发现 **13 条残留缺陷**——它们全部在现有 103 个测试下静默通过（不变量零覆盖）。
+
+验证基线（审查时）：
+
+```text
+.venv/bin/python -m pytest     # 103 passed
+.venv/bin/ruff check .         # All checks passed!
+git diff --stat                # (empty)
+```
+
+严重度摘要（详见 §19）：
+
+| 编号 | 严重度 | 位置 | 一句话 |
+|------|--------|------|--------|
+| A1 | 🔴 Critical | `strategy/lots.py` + `wheel.py:261-283` | rally 中备兑 Call ITM 结算后留「幽灵 lot」→ 静默裸卖 Call |
+| A2 | 🟠 High | `step3_substrat.py:204` | `_force_reduce_margin` 强平备兑 Call 不释放 lot allocation |
+| A3 | 🟠 High | `step3_substrat.py:620` | 被拒 SELL_TAIL/BUY_TAIL 不回滚 → 幽灵权利金 + 状态分裂 |
+| A4 | 🟠 High | `step3_substrat.py:783-790` | 缺当日快照回退旧快照不重打 timestamp → DTE/hours_to_expiry 错算 |
+| A5 | 🟠 High | `deribit/executor.py:472` | Phase B 成交回报缺 `filled_amount` 被当全部成交 → 屏障失效 |
+| A6 | 🟡 Medium | `deribit/executor.py:188` | 实盘发送分数张期权数量（perp 取整、option 不取整） |
+| A7 | 🟡 Medium | `models/margin.py:50-52` | `reduce_mm_pct_for`/`emergency_reduce_limit` 定义但从不调用 → 过早强平 + 配置旋钮失效 |
+| A8 | 🟡 Medium | `deribit/rest.py:197` | 无 result 的 200 JSON 返回 None → TypeError 逃过所有 `except RuntimeError` |
+| A9 | 🟡 Medium | `step3_substrat.py:653-679` | cursor/summary 在 rollback 之前冻结 → 当日 journal 高估被拒权利金（末日永久） |
+| A10 | 🟢 Low | `deribit/perp.py:152` | market 单 + 读超时：秒成单扫不到 → 成功成交误报 partial |
+| A11 | 🟢 Low | `run_trade.py:147-153` | 空 order_id 复合键去重撞键 → 丢真实成交、现金流少计 |
+| A12 | 🟢 Low | `deribit/rest.py:109` | 时钟阈值 60s == Deribit 拒绝窗口 → 边界漂移过预检但签名被拒 |
+| A13 | 🟢 Low | `step1_data.py:144` | `pickle.load` 本地 cache，文件被篡改时 RCE |
+
+**建议实施顺序**：A1（lot 守恒，防裸空）→ A3+A9（`_execute_strategy_target` 回滚前置 + 扩展到 tail，一次改三条）→ A2 → A5 → A6 → A7 → A4 → low。每条配「现状能过、修完即红」的回归测试。
+
+**已驳回的怀疑**（验证机制有效，勿重复调研，见 §19.5）：perp 仓位「读小 10×」（Deribit inverse `size` 本就是 USD/base）；perp 用 `contracts` 而非 `amount`（二者官方可互换）；premium_cursor 越界（ledger 只追加）；回测 MTM 双计（逐日 trace 一致）。
+
 ---
 
 ## 1. 给接手 Agent 的一句话任务
@@ -999,12 +1035,16 @@ git status --short
 ```text
 你正在接手 /home/linus/Documents/crypto_options_trader。
 
-先完整阅读 docs/AI_AGENT_HANDOFF.md（特别是 §0：Phase 0–5 已完成，xfail 清零），
+先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度（Phase 0–6 已完成）；**§0.6 + §19 是
+2026-07-17 第八轮对抗式深度审计新发现的 13 条残留缺陷（A1–A13，未改代码）——这是当前最优先
+的修复工作，先做 A1（lot 守恒/防裸空）与 A3+A9（_execute_strategy_target 回滚前置）**。
 再执行 git status --short、git diff --stat、git diff --check。严禁 reset/checkout 覆盖用户修改。
 
-目标是 BTC inverse synthetic short-vol。Phase 0–6 已完成。可选深化：历史 chain/funding
-adapter、walk-forward、多 wing 账本。不要连接主网，保持 `dry_run: true`。
-不要把 synthetic backtest 当作收益结论。每阶段跑全量 pytest、ruff、git diff --check。
+目标是 BTC inverse synthetic short-vol。Phase 0–6 已完成；§19 的残留缺陷全部在现有 103 个
+测试下静默通过（不变量零覆盖），修复时按 §9 阶段纪律：先加「现状能过、修完即红」的回归测试
+（清单见 §19.7），再改实现。可选深化：历史 chain/funding adapter、walk-forward、多 wing 账本。
+不要连接主网，保持 `dry_run: true`。不要把 synthetic backtest 当作收益结论。
+每阶段跑全量 pytest、ruff、git diff --check。
 ```
 
 ## 18. 最终完成定义
@@ -1024,3 +1064,150 @@ adapter、walk-forward、多 wing 账本。不要连接主网，保持 `dry_run:
 - 全套自动测试与 lint 通过，且没有破坏接手前的用户修改。
 
 在这些条件满足前，项目可以继续作为研究和 dry-run 原型，但不应被描述为已验证、可安全主网运行的交易系统。
+
+---
+
+## 19. 第八轮深度审计残留缺陷（2026-07-17，未改代码）
+
+> 本节是 §0.6 的完整证据版。**本轮只审查、不改代码**，工作区保持 clean。下一位 Agent 修复时请遵循 §9 的阶段纪律：先加 characterization/regression 测试（现状能过、修完即红），再改实现，每阶段跑全量 `pytest` + `ruff` + `git diff --check`。
+
+**方法**：7 维度对抗式审计工作流（financial-math / state-machine-conservation / live-execution-safety / accounting-ledger / edge-numerics-data / api-config-io / test-coverage-gaps），每条 finding 由 3 个独立 verifier 带不同视角（correctness / conservation-blast-radius / reproduction）尝试反驳；保留非多数反驳者，并区分 confirmed / plausible。工作流中途被账户级 429 限流打断，已从 journal 恢复 22 个 agent 结果；另起 2 个专项 agent（会计账本、测试覆盖）补全被掐断的维度。所有 High/Critical 均由「工作流 verifier + 专项 agent + 主审独立 trace」三方交叉确认，Critical/部分 High 已用脚本跑出实数复现。
+
+**与 §6/§7 的关系**：§6 的 P0-2（数量守恒）、P0-3（执行依赖）、P0-4（到期时间）、P0-5（真实成交状态）在 Phase 0–6 已落地脚手架（lot 模型、Phase A/B/C/D barrier、`expiration_timestamp`、双计价）。下面 A1–A13 是**这些已实现系统里的残留边界缺陷**，不是新需求。
+
+### 19.1 Critical
+
+#### A1：备兑 Call 在 rally 中 ITM 结算后留下「幽灵 lot」→ 静默裸卖 Call
+
+**涉及位置**
+
+- `strategy/lots.py:81-104`（`open_synthetic_btc` / `call_cover_capacity_btc`：只要有非 closed lot 就 `sum(lot.remaining/unmatched)`，**完全忽略 `perp_contracts`**）
+- `strategy/wheel.py:261-283`（`_settle_expired_legs` 的 `call_close_btc > 0 and pre_perp > 0` 分支）
+- 根因：`models/perp.py:48-59` 的 `contracts_for_btc_exposure` / `btc_exposure_from_contracts` 均 `∝ spot`，而 lot 以**固定 BTC** 记账。
+
+**已复现行为**（agent 脚本跑出）
+
+```text
+# Put 在 90k 结算 ITM（1 contract）
+perp_contracts=9000   lot1.remaining_synthetic_btc=1.0   matched=0
+# 开备兑 Call；BTC 涨到 130k，Call 结算 ITM
+open_btc = btc_exposure_from_contracts(9000, 130000) = 0.6923   # inverse perp BTC 敞口随 spot 上涨而缩小
+close_btc = min(call_close_btc=1.0, open_btc=0.6923) = 0.6923
+reduce_lots_on_itm_call(lots, 0.6923) → lot1.remaining = 0.3077, status="partially_closed"
+perp_delta = -contracts_for_btc_exposure(130000, 0.6923) = -9000
+st.perp_contracts = max(0, 9000 - 9000) = 0.0   # perp 已全平！
+# 但 lot1 仍 open，remaining=0.3077
+call_cover_capacity_btc(...) = sum(lot.unmatched_btc) = 0.3077   # 忽略 perp=0
+```
+
+后果：再开一笔 Put takeover → 新 lot2 + perp2；下次卖备兑 Call 时 capacity = `lot1.remaining(0.31) + lot2`，**真实 perp 只够 lot2** → 多卖的 0.31 BTC Call 无现货背书 = 裸空。Put/Call 结算之间 BTC 上涨在真实周级战役里极常见。
+
+**修改要求**
+
+- `reduce_lots_on_itm_call` 后若 `st.perp_contracts <= eps`，把所有 open lot 强制 `closed`（`remaining/matched=0`）；或
+- lot 改为按 **contracts** 记账、随 spot 重算 BTC 等价；或
+- `call_cover_capacity_btc` / `open_synthetic_btc` 即使有 lot 也必须与 `btc_exposure_from_contracts(perp_contracts, spot)` 取 `min`（以实际 perp 为硬上限）。
+
+### 19.2 High
+
+#### A2：`_force_reduce_margin` 强平备兑 Call 时不释放 lot allocation
+
+**涉及位置**：`step3_substrat.py:204`（`st.shorts = [s for s in st.shorts if s is not leg]` 直接重赋值）；对比 `strategy/wheel.py:177-181`（`_remove_leg` 对 C 腿调 `release_call_cover`）。
+
+**已复现行为**：`_trim_wind_legs`(381) / `_check_daily_take_profit`(446) / `_rollback_rejected_opens`(630) 关 Call 都正确走 `_remove_leg`/`release_call_cover`；唯独强平路径直接重赋值，**不释放 `matched_short_call_btc`**。结果该 lot 的 `unmatched_btc` 永久偏小 → 未来备兑 Call 容量被永久卡死（并掩盖 A1）。strict 模式下 MM 越过开仓限额且持备兑 Call 时即可触发。
+
+**修改要求**：强平路径改调 `_remove_leg(st, leg)`（或对 C 腿补 `release_call_cover(st.lots, leg.contracts * OPTION_CONTRACT_SIZE_BTC)`），与其它关仓路径对称。
+
+#### A3：被拒绝的 SELL_TAIL / BUY_TAIL 不回滚 → 幽灵权利金 + 策略/exec 状态分裂
+
+**涉及位置**：`step3_substrat.py:619-621`（`_rollback_rejected_opens` 仅处理 `SELL_TO_OPEN_OPTION`）；`:274-275`（`_sell_tail` 在风控前 `credit`）；`:465-468`（`_buy_required_tail` 在风控前 `debit/force_debit`）；`:592-597`（`_atomic_tail_decisions` 只翻 flag，不回滚 premium）；`strategy/intents.py:35-36`（`sell_tail` 被判为 opening-risk）。
+
+**已复现行为**（会计 agent 端到端脚本）
+
+```text
+# 持旧尾 BTC-260720-70000-P，pool=0.05；近到期 roll 触发
+_manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策略 tail=新腿 BTC-260918-60000-P
+# _execute_strategy_target, strict, mm_pct=0.99 > mm_limit=0.10
+  sell_tail(旧腿)   → rejected_mm_limit
+  buy_tail(新腿)    → rejected_tail_roll_not_atomic
+# rollback 后：
+  pool = 0.051   （应回 0.05；sell_tail/buy_tail 的 premium 变动均未回滚）
+  exec_book = {'BTC-260720-70000-P': 1.0}   （旧尾仍在）
+  策略认为 tail = BTC-260918-60000-P        （未买到的新尾）
+```
+
+后果：premium 池被系统性错记（净额 = `old_value − cost`，一般非零；衰减近到期腿滚成新鲜 60 日腿时 `cost ≫ old_value` → 池被低估），且策略状态与持仓账本分裂、次日 cascading。
+
+**修改要求**：把 tail 的 premium/状态变动**延后到风控通过后**再 apply；或扩展 `_rollback_rejected_opens` 覆盖 `SELL_TAIL`/`BUY_TAIL`（回滚 credit/debit + 恢复 tail 状态）。
+
+#### A4：缺当日快照回退旧快照，但不重打 timestamp → DTE / hours_to_expiry 错算
+
+**涉及位置**：`step3_substrat.py:783-790`（`snap = prior[-1] if prior else snapshots[0]`，复用旧 `OptionChainSnapshot` 对象）；`models/symbols.py:77-99`（`OptionQuote.dte` / `hours_to_expiry` 从 `self.timestamp` 计算）；`strategy/calendar.py:67-76`（`_drop_near_expiry` 用 `hours_to_expiry`）。
+
+**已复现行为**：某日 D 缺快照 → 回退到 D-3 快照，quotes 的 `timestamp` 仍是 D-3。`_drop_near_expiry` 与 tenor 选择按 D-3 评估到期距离：实际距交割 ≤ cutoff 的合约被判为「还有时间」→ **可能开进已进入交割窗口/已到期的合约**；DTE 选择也会选错期限。（reachability：主要 deribit `append_history` 研究/回测路径；live 单日有当日快照不触发。）
+
+**修改要求**：fallback 时对复用快照的 quotes 用当日 decision timestamp 重新打戳（`replace(timestamp=...)` 并重算 `expiration_timestamp` 语义），或在选合约时显式传入当日 valuation date、不依赖 quote 自带 timestamp。
+
+#### A5：Phase B 强制套保成交回报缺 `filled_amount` 时被当成全部成交 → 屏障失效
+
+**涉及位置**：`deribit/executor.py:472`（`filled_amount = float(filled.get("filled_amount", order.amount) or 0.0)`）；屏障判定 `:474`（`if order.phase == "B" and filled_amount + 1e-9 < order.amount`）。
+
+**已复现行为**：Deribit 成交回报若省略 `filled_amount`，默认取**请求数量** `order.amount` → `order.amount + 1e-9 < order.amount` 为 False → 部分成交屏障不触发 → dependent 短腿在**未足量套保**下放行。安全屏障的默认方向反了。
+
+**修改要求**：缺失 `filled_amount` 时默认 `0.0`（视为未成交 → 阻断），而非 `order.amount`；或显式区分「字段缺失」与「字段为 0」并对前者 fail-closed。
+
+### 19.3 Medium
+
+#### A6：实盘发送分数张期权数量（perp 取整、option 不取整）
+
+**涉及位置**：`deribit/executor.py:188`（`amount = abs(order_delta)`，无取整）；对比 `deribit/perp.py:62-63`（perp `round`）。IV 档位（0.25/0.5×）、下跌分批（0.8×）会产生 0.5 张目标（`tests/test_wheel_strategy.py::test_iv_sizing_allows_fractional_contract_target` 断言 0.5）。期权须整张，Deribit 会拒/错配。**修改要求**：option 路径按 `min_trade_amount`/整张取整（与 perp 对称），并在 sizing 层把 `min_contracts` 与整张约束统一。
+
+#### A7：`reduce_mm_pct_for` / `emergency_reduce_limit` 定义但从不调用 → 过早强平 + 配置旋钮失效
+
+**涉及位置**：`models/margin.py:50-52`（`reduce_mm_pct_for` 定义）、`:30`/`config/schema.py:63`（`emergency_reduce_limit` 默认 1.0）；`step3_substrat.py:192`（`_force_reduce_margin` 用 `portfolio_margin_btc` → `max_mm_pct_for`，即开仓限额）。grep 确认 `reduce_mm_pct_for` 在非测试代码**零调用**。后果：strict 模式下 MM 一越过开仓限额（calm 10% / volatile 5%）就强平，**无视更宽的 `emergency_reduce_limit` 容忍带** → 波动期过早止损变现 + 透支 premium 池；用户调 `emergency_reduce_limit` 完全不生效。**修改要求**：force-reduce 判定改用 `reduce_mm_pct_for`（或在 `_force_reduce_margin` 与开仓门控间明确两段阈值）。
+
+#### A8：`rest._call` 对「无 result 的 200 JSON」返回 None → TypeError 逃过所有 `except RuntimeError`
+
+**涉及位置**：`deribit/rest.py:186-197`（`return payload.get("result")` 可为 None）；`deribit/executor.py:87-98`（`get_positions` 迭代 None）、`:74-85`（`get_account_summary` 点取 None）。代理/captive portal 返回 `{"status":"ok"}` 时，迭代/点取 None 抛 `TypeError`/`AttributeError`，**不是 `RuntimeError`**，绕过 executor/live 路径所有 `except RuntimeError` 的 fail-closed 处理，直接崩到顶层 `except Exception`。**修改要求**：`_call` 在 `result` 为 None 且无 `error` 时显式 `raise TransientError`（或 `ApiError`），让既有处理统一接管。
+
+#### A9：`_execute_strategy_target` 里 cursor/summary 在 rollback **之前**冻结 → 当日 journal 高估被拒权利金
+
+**涉及位置**：`step3_substrat.py:653`（cursor 推进）→ `:654`（summary 冻结）→ `:655`（`sync_pool_from_summary`）→ `:679`（`_rollback_rejected_opens` 的 `force_debit` 在**之后**）；`accounting/premium.py:42-49`（`sync_pool_from_summary` warn-then-overwrite，每天只跑一次）。
+
+**已复现行为**（会计 agent 脚本）：拒掉一笔 0.016 的 `sell_to_open` 后，`state.premium.balance_btc == 0.0`（内存池正确，现有测试就断言到这），但 `result.premium_summary.balance_btc == 0.016`、`PremiumSummary.from_ledger(ledger) == 0.016`、journal 记 `premium_pool = 0.016`。回滚的 `force_debit` 正好追加在 cursor 索引上，当天不回放进主账本、也不计入返回 summary，要等次日 `_record_new_premium_events` 补；`sync_pool_from_summary` 当天不再重跑故告警不响。次日自愈——**除非这是最后一个模拟日**，则 `strategy_ledger.csv` / `wheel_journal.json` 永久高估。比 A3 更广：**连正常回滚的 `SELL_TO_OPEN_OPTION` 也受影响**。
+
+**修改要求**：把 `_rollback_rejected_opens` 移到 cursor 推进 + `sync_pool_from_summary` **之前**（先回滚、再快照）。此改与 A3 同源，可一并修。
+
+### 19.4 Low
+
+- **A10** `deribit/perp.py:152`：默认 `perp_order_type: market` 单 + 读超时，`reconcile_after_transient` 扫 open-order 簿找不到秒成的 market 单 → 把成功成交误报成 partial。建议 market 单超时后改用 `get_position` 对账而非 open-order 扫描。
+- **A11** `run_trade.py:140-163`：空 `order_id` 时用复合键 `(instrument, action, filled_amount, average_price)` 去重；两笔同合约/同向/同量/同价的真实成交（`get_order_state` 未返回 id 的场景）会被合并 → `_option_cashflow` 少计。建议复合键加入日期/seq，或对空 id 强制要求补查。
+- **A12** `deribit/rest.py:109`：`max_drift_seconds=60.0` 恰等于 Deribit 签名 60s 拒绝窗口；漂移在 `(60−RTT, 60]` 会过预检但首笔签名被拒。建议阈值收紧到 `< 60`（如 30s）留出 RTT 余量。
+- **A13** `step1_data.py:144`：`pickle.load(CACHE_PATH)` 对本地 cache 反序列化；文件被篡改/同步进程写入恶意 pickle 时 RCE（本地信任边界）。研究原型可接受，正式部署建议改 JSON 或加签名校验。
+
+### 19.5 已驳回的怀疑（验证机制有效，勿重复调研）
+
+- **「perp 仓位被读小 10×」**：`deribit/perp.py:38-39` 的 `contracts_from_usd_size(size, spec)` 正确。Deribit inverse 永续 `private/get_position` 的 `size` 本就是 USD/base 单位，`/contract_size_usd` 得张数无误（2 个 verifier + 官方文档确认）。
+- **「perp 用错参数名 `contracts`」**：Deribit `private/buy|sell` 的 `amount` 与 `contracts` **官方可互换**（至少给一个；见 <https://docs.deribit.com/api-reference/trading/private-buy>）。options 用 `amount`、perp 用 `contracts` 都对。
+- **「premium_cursor 越界/漏记」**：`PremiumPool.ledger` 只追加、从不收缩/clear，cursor 单调，排除。
+- **「回测 MTM + rebalance NAV 双计」**：`backtest/engine.py` 事件序（settle→option MTM→perp MTM→funding→rebalance）正确；settle 先清零使 MTM 跳过；`NAV = cash + option_value`（perp 价值全经每日 MTM/funding 落进 cash）逐日 trace 一致，排除。`_is_expiry` 费率豁免（`engine.py:380`）在默认 `decision_hour_utc=9 ≥ 08:00` 下是死代码，仅 `decision_hour_utc < 8` 误配时触发（边界估值/费率问题，非双计）。
+
+### 19.6 根因主题（5 条）
+
+1. **inverse perp 的 BTC↔张数漂移破坏 lot 守恒**——lot 固定 BTC、perp 是张数，spot 一动就脱钩（A1，最深）。
+2. **风控前就改状态，但回滚只覆盖一种 action**——所有「先 mutate 后审批」路径里，只有 `SELL_TO_OPEN_OPTION` 有回滚（A2、A3）。
+3. **premium 快照在 mutation/rollback 之前冻结**——cursor/summary 早于回滚（A9），与主题 2 同源。
+4. **实盘安全路径用乐观默认**——`filled_amount→满`、分数张不取整（A5、A6）。
+5. **把 timestamp 当正确性输入，却复用陈旧快照**（A4）。
+
+### 19.7 本轮回归测试清单（现状零覆盖，修完即红）
+
+- **A1**：Put 在 spot₁ 结算 ITM → 开备兑 Call → spot₂ > spot₁ 时 Call 结算 ITM → 断言 `perp_contracts == 0` 当且仅当所有 lot `status == "closed"`；`call_cover_capacity_btc == 0`。
+- **A2**：strict + MM 超限 + 持备兑 Call（lot.matched>0）→ 触发 `_force_reduce_margin` → 断言该 lot `matched_short_call_btc == 0`、`call_cover_capacity_btc` 恢复。
+- **A3**：tail 近到期 roll + strict + MM 超限 → 断言 pool 回到 roll 前、`exec_book` 与策略 `tail` 一致（均持旧尾）。
+- **A4**：构造缺当日快照的 cache → 断言 `_drop_near_expiry` / tenor 选择按**当日** decision timestamp 评估。
+- **A5**：Phase B 成交回报省略 `filled_amount` → 断言 `hedge_barrier_ok == False`、dependent short 被阻断、`blocked_dependents` 记录。
+- **A6**：目标 0.5 张 option → 断言 executor 发送的 `amount` 为整张（或被 min_amount 拒绝）。
+- **A7**：构造 MM 介于 `new_risk_limit` 与 `emergency_reduce_limit` 之间 → 断言 strict 模式**不**强平；并把 `emergency_reduce_limit` 调小后断言强平触发（证明旋钮生效）。
+- **A8**：fake REST 返回 `{"status":"ok"}`（无 result/error）→ 断言 `get_positions` 抛 `TransientError/ApiError`（RuntimeError 子类），而非裸 `TypeError`。
+- **A9**：拒掉 `sell_to_open` 后 → 断言 `result.premium_summary.balance_btc == st.premium.balance_btc == PremiumSummary.from_ledger(ledger).balance_btc`（三者一致）；末日持久化产物同。
