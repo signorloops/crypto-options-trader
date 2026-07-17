@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pandas as pd
 
@@ -75,6 +75,7 @@ def _tail_config(cfg: dict) -> TailConfig:
         min_premium_btc=t.get("min_premium_btc", 0.005),
         premium_pct_to_tail=t.get("premium_pct_to_tail", 0.50),
         force_hedge_on_short_put=t.get("force_hedge_on_short_put", True),
+        max_entry_spread_pct=t.get("max_entry_spread_pct", 0.20),
     )
 
 
@@ -184,11 +185,15 @@ def _force_reduce_margin(
     opt_size: float,
     wcfg,
     regime: str,
+    *,
+    extra_longs: list[tuple[OptionQuote, float]] | None = None,
 ) -> tuple[list[StrategyAction], list[str], float, float, float]:
     actions: list[StrategyAction] = []
     logs: list[str] = []
+    # 强平阈值用 reduce_mm_pct_for（emergency_reduce_limit），开仓门控仍用 new_risk。
     mm_btc, mm_pct, mm_limit = portfolio_margin_btc(
         st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
+        extra_longs=extra_longs, limit_kind="reduce",
     )
     while mm_pct > mm_limit and st.shorts:
         leg = max(
@@ -225,8 +230,14 @@ def _force_reduce_margin(
         sync_phase(st)
         mm_btc, mm_pct, mm_limit = portfolio_margin_btc(
             st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
+            extra_longs=extra_longs, limit_kind="reduce",
         )
-    return actions, logs, mm_btc, mm_pct, mm_limit
+    # 返回给 RiskManager 的仍是 new_risk 上限
+    mm_btc, mm_pct, new_risk_limit = portfolio_margin_btc(
+        st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
+        extra_longs=extra_longs, limit_kind="new_risk",
+    )
+    return actions, logs, mm_btc, mm_pct, new_risk_limit
 
 
 def _exposure(st: WheelState) -> PortfolioExposure:
@@ -243,13 +254,44 @@ def _merge_tail(pos: dict[str, float], tail: OptionQuote | None, size: float) ->
         pos[tail.raw_symbol] = pos.get(tail.raw_symbol, 0) + size
 
 
+def _merge_wings(pos: dict[str, float], wings: dict[str, tuple[OptionQuote, float]]) -> None:
+    for quote, size in wings.values():
+        if quote is not None and size > 0:
+            pos[quote.raw_symbol] = pos.get(quote.raw_symbol, 0) + size
+
+
+def _primary_wing(
+    wings: dict[str, tuple[OptionQuote, float]],
+) -> tuple[OptionQuote | None, float, list[tuple[OptionQuote, float]]]:
+    """Put wing 作主尾部（压卖 Put MM）；Call wing 进 extra_longs。"""
+    put = wings.get("P")
+    call = wings.get("C")
+    extra: list[tuple[OptionQuote, float]] = []
+    if call is not None:
+        extra.append(call)
+    if put is not None:
+        return put[0], put[1], extra
+    if call is not None:
+        return call[0], call[1], []
+    return None, 0.0, []
+
+
 @dataclass
 class TailDayResult:
-    tail: OptionQuote | None
+    wings: dict[str, tuple[OptionQuote, float]]
     side: str | None
     actions: list[StrategyAction]
     logs: list[str]
-    contracts: float = 0.0
+
+    @property
+    def tail(self) -> OptionQuote | None:
+        primary, _, _ = _primary_wing(self.wings)
+        return primary
+
+    @property
+    def contracts(self) -> float:
+        _, qty, _ = _primary_wing(self.wings)
+        return qty
 
 
 @dataclass
@@ -302,64 +344,65 @@ class _TailContext:
 
 @dataclass
 class _TailTransition:
-    tail: OptionQuote | None
-    dte: int | None
-    contracts: float = 0.0
+    wings: dict[str, tuple[OptionQuote, float]] = field(default_factory=dict)
     actions: list[StrategyAction] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
 
+    @property
+    def held_sides(self) -> tuple[str, ...]:
+        return tuple(self.wings.keys())
 
-def _settle_expired_tail(context: _TailContext, transition: _TailTransition) -> None:
-    tail = transition.tail
-    if tail is None or transition.dte != 0:
+
+def _settle_expired_wings(context: _TailContext, transition: _TailTransition) -> None:
+    for side in list(transition.wings):
+        tail, qty = transition.wings[side]
+        if _expiry_dte(tail.expiry_str, context.date) != 0:
+            continue
+        settlement = option_payoff_btc(context.spot, tail.strike, tail.option_type) * qty
+        reason = f"尾部到期结算 {tail.raw_symbol}"
+        if settlement > 0:
+            context.state.premium.credit(settlement, reason, context.date_string)
+        transition.actions.append(StrategyAction(
+            date=context.date_string,
+            action_type=StrategyActionType.TAIL_SETTLEMENT,
+            symbol=tail.raw_symbol,
+            quantity_delta=-qty,
+            target_quantity=0.0,
+            price_btc=_unit_price_btc(settlement, qty),
+            cashflow_btc=settlement,
+            reason=reason,
+            metadata={"option_type": tail.option_type, "strike": tail.strike, "spot": context.spot},
+        ))
+        transition.logs.append(f"尾部 {tail.raw_symbol} 到期现金结算 {settlement:.4f} BTC")
+        del transition.wings[side]
+
+
+def _roll_expiring_wing(
+    context: _TailContext,
+    transition: _TailTransition,
+    side: str,
+) -> None:
+    if side not in transition.wings:
         return
-    qty = transition.contracts
-    settlement = option_payoff_btc(context.spot, tail.strike, tail.option_type) * qty
-    reason = f"尾部到期结算 {tail.raw_symbol}"
-    if settlement > 0:
-        context.state.premium.credit(settlement, reason, context.date_string)
-    transition.actions.append(StrategyAction(
-        date=context.date_string,
-        action_type=StrategyActionType.TAIL_SETTLEMENT,
-        symbol=tail.raw_symbol,
-        quantity_delta=-qty,
-        target_quantity=0.0,
-        price_btc=_unit_price_btc(settlement, qty),
-        cashflow_btc=settlement,
-        reason=reason,
-        metadata={"option_type": tail.option_type, "strike": tail.strike, "spot": context.spot},
-    ))
-    transition.logs.append(f"尾部 {tail.raw_symbol} 到期现金结算 {settlement:.4f} BTC")
-    transition.tail = None
-    transition.dte = None
-    transition.contracts = 0.0
-
-
-def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> None:
-    tail = transition.tail
-    if tail is None or transition.dte is None or transition.dte >= context.config.rollover_dte:
+    tail, qty = transition.wings[side]
+    dte = _expiry_dte(tail.expiry_str, context.date)
+    if dte >= context.config.rollover_dte:
         return
 
-    qty = transition.contracts
-    target_delta = context.config.put_delta if tail.option_type == "P" else context.config.call_delta
+    target_delta = context.config.put_delta if side == "P" else context.config.call_delta
     candidate = pick_tail_leg(
         context.snapshot.quotes,
-        tail.option_type,
+        side,
         context.config.far_dte,
         target_delta,
+        max_spread_pct=context.config.max_entry_spread_pct,
     )
     if candidate is None:
-        transition.logs.append("尾部临近到期，暂不滚动：无候选腿")
+        transition.logs.append(f"{side} 尾部临近到期，暂不滚动：无候选腿")
         return
 
     roll_cost = estimate_tail_cost(candidate) * qty
-    old_value = _tail_value_btc(
-        tail,
-        context.snapshot,
-        context.spot,
-        context.date,
-        qty,
-    )
+    old_value = _tail_value_btc(tail, context.snapshot, context.spot, context.date, qty)
     roll_current = replace(tail, mark_price=old_value / qty) if qty > 0 else tail
     ok, reason = should_roll_tail(
         roll_current,
@@ -370,10 +413,10 @@ def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> N
         expensive_mult=context.raw_config.get("tail", {}).get("rollover_expensive_mult", 2.5),
     )
     if not ok:
-        transition.logs.append(f"尾部临近到期，暂不滚动：{reason}")
+        transition.logs.append(f"{side} 尾部临近到期，暂不滚动：{reason}")
         return
 
-    transition.logs.append(f"尾部滚动通过三判断：{reason}")
+    transition.logs.append(f"{side} 尾部滚动通过三判断：{reason}")
     transition.actions.append(_sell_tail(
         context.state,
         tail,
@@ -383,36 +426,34 @@ def _roll_expiring_tail(context: _TailContext, transition: _TailTransition) -> N
         context.date_string,
         qty,
         f"卖旧尾部 {tail.raw_symbol}",
-        {"roll_reason": reason, "candidate": candidate.raw_symbol},
+        {"roll_reason": reason, "candidate": candidate.raw_symbol, "side": side},
     ))
-    transition.tail = None
-    transition.dte = None
-    transition.contracts = 0.0
+    del transition.wings[side]
 
 
-def _switch_tail_direction(
+def _drop_unneeded_wings(
     context: _TailContext,
     transition: _TailTransition,
-    side: str | None,
+    sides: tuple[str, ...],
 ) -> None:
-    tail = transition.tail
-    if tail is None or side is None or tail.option_type == side:
-        return
-    transition.actions.append(_sell_tail(
-        context.state,
-        tail,
-        context.snapshot,
-        context.spot,
-        context.date,
-        context.date_string,
-        transition.contracts,
-        f"切换尾部卖旧腿 {tail.raw_symbol}",
-        {"new_side": side},
-    ))
-    transition.logs.append(f"尾部方向切换：卖旧 {tail.raw_symbol}，准备买 {side}")
-    transition.tail = None
-    transition.dte = None
-    transition.contracts = 0.0
+    """卖出当前持有但不在所需集合内的 wing。"""
+    for side in list(transition.wings):
+        if side in sides:
+            continue
+        tail, qty = transition.wings[side]
+        transition.actions.append(_sell_tail(
+            context.state,
+            tail,
+            context.snapshot,
+            context.spot,
+            context.date,
+            context.date_string,
+            qty,
+            f"切换尾部卖旧腿 {tail.raw_symbol}",
+            {"new_sides": list(sides)},
+        ))
+        transition.logs.append(f"尾部方向切换：卖旧 {tail.raw_symbol}（不再需要 {side}）")
+        del transition.wings[side]
 
 
 def _wing_quantity_for_side(state: WheelState, side: str, fallback: float) -> float:
@@ -427,15 +468,21 @@ def _buy_required_tail(
     side: str | None,
     exposure: PortfolioExposure,
 ) -> None:
+    if side is None:
+        return
+    held = transition.held_sides
+    existing = transition.wings.get(side)
     buy, trigger = should_buy_tail(
         exposure,
-        transition.tail,
+        existing[0] if existing else None,
         context.state.premium.balance_btc,
         context.config,
         context.date_string,
-        current_tail_dte=transition.dte,
+        current_tail_dte=_expiry_dte(existing[0].expiry_str, context.date) if existing else None,
+        for_side=side,
+        held_sides=held,
     )
-    if not buy or side is None or transition.tail is not None:
+    if not buy:
         return
 
     target_delta = context.config.put_delta if side == "P" else context.config.call_delta
@@ -444,9 +491,10 @@ def _buy_required_tail(
         side,
         context.config.far_dte,
         target_delta,
+        max_spread_pct=context.config.max_entry_spread_pct,
     )
     if candidate is None:
-        transition.logs.append(f"需要 {side} 尾部套保，但当前链无有效候选腿")
+        transition.logs.append(f"需要 {side} 尾部套保，但当前链无有效/可成交候选腿")
         return
 
     wing_qty = _wing_quantity_for_side(context.state, side, context.contracts)
@@ -455,7 +503,7 @@ def _buy_required_tail(
         return
 
     cost = estimate_tail_cost(candidate) * wing_qty
-    forced = context.config.force_hedge_on_short_put and exposure.has_short_put
+    forced = context.config.force_hedge_on_short_put and exposure.has_short_put and side == "P"
     budget = context.state.premium.allocate(cost, context.config.premium_pct_to_tail)
     # 正常拨款：严格受 premium_pct_to_tail 约束，不得用「余额够」绕过预算上限。
     # forced_risk_hedge 可越过预算，但不得反过来授权新开短腿。
@@ -491,14 +539,12 @@ def _buy_required_tail(
         f"买远期 {side} 套保 {candidate.raw_symbol} "
         f"({cost:.4f} BTC, ×{wing_qty:.2f}, {trigger}{forced_note})"
     )
-    transition.tail = candidate
-    transition.dte = _expiry_dte(candidate.expiry_str, context.date)
-    transition.contracts = wing_qty
+    transition.wings[side] = (candidate, wing_qty)
 
 
 def _manage_tail(
     st: WheelState,
-    tail: OptionQuote | None,
+    wings: dict[str, tuple[OptionQuote, float]],
     snap,
     spot: float,
     date: pd.Timestamp,
@@ -508,30 +554,16 @@ def _manage_tail(
     cfg: dict,
 ) -> TailDayResult:
     context = _TailContext(st, snap, spot, date, ds, opt_size, tcfg, cfg)
-    transition = _TailTransition(
-        tail=tail,
-        dte=_expiry_dte(tail.expiry_str, date) if tail else None,
-        contracts=opt_size if tail else 0.0,
-    )
-    _settle_expired_tail(context, transition)
-    _roll_expiring_tail(context, transition)
+    transition = _TailTransition(wings=dict(wings))
+    _settle_expired_wings(context, transition)
+    for side in list(transition.wings):
+        _roll_expiring_wing(context, transition, side)
     exposure = _exposure(st)
     side = choose_tail_side(exposure)
     sides = normalize_tail_sides(side)
-    # 切换：当前 wing 方向不在所需集合内时卖旧换新
-    if transition.tail is not None and sides and transition.tail.option_type not in sides:
-        _switch_tail_direction(context, transition, sides[0])
-
-    # 单槽 tail：按所需顺序尝试买入第一个缺失方向（双边时优先 Put）
+    _drop_unneeded_wings(context, transition, sides)
+    # 双边：按所需顺序分别买入缺失方向（可同时持有 Put+Call）
     for needed in sides:
-        if transition.tail is not None:
-            if transition.tail.option_type == needed:
-                continue
-            transition.logs.append(
-                f"需要双边 wing {','.join(sides)}，当前仅持有 {transition.tail.option_type}；"
-                "单槽模型本轮无法同时持有两侧（后续可扩展多 wing）"
-            )
-            break
         _buy_required_tail(context, transition, needed, exposure)
 
     if not sides:
@@ -542,17 +574,16 @@ def _manage_tail(
         side_label = ",".join(sides)
 
     return TailDayResult(
-        transition.tail,
+        transition.wings,
         side_label,
         transition.actions,
         transition.logs,
-        transition.contracts if transition.tail else 0.0,
     )
 
 
 def _apply_margin_controls(
     st: WheelState,
-    tail: OptionQuote | None,
+    wings: dict[str, tuple[OptionQuote, float]],
     snap,
     spot: float,
     date: pd.Timestamp,
@@ -562,20 +593,27 @@ def _apply_margin_controls(
     regime: str,
     strict: bool,
 ) -> tuple[dict[str, float], list[StrategyAction], list[str], float, float, float]:
+    primary, primary_qty, extra = _primary_wing(wings)
     pos = wheel_positions(st)
-    _merge_tail(pos, tail, opt_size)
-    mm_btc, mm_pct, mm_limit = portfolio_margin_btc(
-        st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
+    _merge_wings(pos, wings)
+    mm_btc, mm_pct, new_risk_limit = portfolio_margin_btc(
+        st, spot, primary, primary_qty, wcfg, regime,
+        extra_longs=extra, limit_kind="new_risk",
+    )
+    _, _, reduce_limit = portfolio_margin_btc(
+        st, spot, primary, primary_qty, wcfg, regime,
+        extra_longs=extra, limit_kind="reduce",
     )
     actions: list[StrategyAction] = []
     logs: list[str] = []
-    if strict and mm_pct > mm_limit:
-        actions, logs, mm_btc, mm_pct, mm_limit = _force_reduce_margin(
-            st, snap, spot, date, ds, tail, opt_size, wcfg, regime,
+    if strict and mm_pct > reduce_limit:
+        actions, logs, mm_btc, mm_pct, new_risk_limit = _force_reduce_margin(
+            st, snap, spot, date, ds, primary, primary_qty, wcfg, regime,
+            extra_longs=extra,
         )
         pos = wheel_positions(st)
-        _merge_tail(pos, tail, opt_size)
-    return pos, actions, logs, mm_btc, mm_pct, mm_limit
+        _merge_wings(pos, wings)
+    return pos, actions, logs, mm_btc, mm_pct, new_risk_limit
 
 
 def _atomic_tail_decisions(decisions: list) -> list:
@@ -720,6 +758,18 @@ def _series_value(series: pd.Series, date: pd.Timestamp, default):
     return default if pd.isna(value) else value
 
 
+def _restamp_snapshot(snap: OptionChainSnapshot, decision_ts: datetime) -> OptionChainSnapshot:
+    """缺当日快照回退时，用决策时刻重打 quotes.timestamp，避免 DTE/hours 错算（A4）。"""
+    quotes = [replace(q, timestamp=decision_ts) for q in snap.quotes]
+    return OptionChainSnapshot(
+        exchange=snap.exchange,
+        underlying=snap.underlying,
+        timestamp=decision_ts,
+        quotes=quotes,
+        raw=getattr(snap, "raw", None),
+    )
+
+
 def _journal_record(
     *,
     ds: str,
@@ -737,12 +787,13 @@ def _journal_record(
     intents: list,
     decisions: list,
     side: str | None,
-    tail: OptionQuote | None,
+    wings: dict[str, tuple[OptionQuote, float]],
     date: pd.Timestamp,
     wheel_logs: list[str],
     tail_logs: list[str],
     positions: dict[str, float],
 ) -> dict:
+    primary, _, _ = _primary_wing(wings)
     return {
         "date": ds,
         "phase": st.phase.value,
@@ -762,8 +813,11 @@ def _journal_record(
         "fill_count": sum(decision.approved for decision in decisions),
         "rejected_count": sum(not decision.approved for decision in decisions),
         "tail_side": side,
-        "tail_symbol": tail.raw_symbol if tail else None,
-        "tail_dte": _expiry_dte(tail.expiry_str, date) if tail else None,
+        "tail_symbol": primary.raw_symbol if primary else None,
+        "tail_symbols": {
+            side_key: quote.raw_symbol for side_key, (quote, _) in wings.items()
+        },
+        "tail_dte": _expiry_dte(primary.expiry_str, date) if primary else None,
         "wheel_actions": wheel_logs,
         "tail_actions": tail_logs,
         "positions": dict(positions),
@@ -790,9 +844,7 @@ def simulate_wheel_with_tail(
 
     snap_by_date = {pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s for s in snapshots}
     st = WheelState()
-    tail: OptionQuote | None = None
-    # 实际持有的 wing 张数（按聚合短腿匹配，不再固定为 contracts_per_leg）
-    tail_contracts = 0.0
+    wings: dict[str, tuple[OptionQuote, float]] = {}
     all_cols: set[str] = set()
     rows: list[dict] = []
     journal: list[dict] = []
@@ -804,6 +856,9 @@ def simulate_wheel_with_tail(
 
     for i, date in enumerate(underlying_close.index):
         snap = snap_by_date.get(date)
+        decision_ts = datetime(
+            date.year, date.month, date.day, decision_hour_utc, 0, 0, tzinfo=timezone.utc,
+        )
         if snap is None:
             # 缺当日快照：用最近的「已发生」快照（as-of），不用 snapshots[-1]
             # （后者可能是未来快照，引入前视偏差）；若无任何已发生快照则用首张。
@@ -812,6 +867,7 @@ def simulate_wheel_with_tail(
                 if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= date
             ]
             snap = prior[-1] if prior else snapshots[0]
+            snap = _restamp_snapshot(snap, decision_ts)
         spot = float(underlying_close.loc[date, col])
         iv = float(_series_value(iv_rank, date, 0.0))
         atm_value = _series_value(iv_series, date, None)
@@ -820,39 +876,39 @@ def simulate_wheel_with_tail(
         ds = str(date.date())
         price_hist = underlying_close[col].iloc[: i + 1]
 
-        if tail is not None:
-            tail = _refresh_option_quote(tail, snap, spot, date)
+        refreshed: dict[str, tuple[OptionQuote, float]] = {}
+        for side_key, (quote, qty) in wings.items():
+            refreshed[side_key] = (_refresh_option_quote(quote, snap, spot, date), qty)
+        wings = refreshed
 
+        primary, primary_qty, _ = _primary_wing(wings)
         st, pos, wlogs, wactions = run_wheel_day(
             st, date + pd.Timedelta(hours=decision_hour_utc), snap, spot, iv, wcfg, regime=regime,
-            tail=tail, tail_contracts=tail_contracts if tail else 0.0,
+            tail=primary, tail_contracts=primary_qty,
             price_history=price_hist, atm_iv=atm_iv,
             return_actions=True,
         )
         structured_actions = list(wactions)
         tlogs: list[str] = []
 
-        # 买入时的 fallback 张数仍用配置；实际 wing 量由聚合短腿决定并写回 tail_contracts
-        # 快照：_manage_tail 在风控前 mutation；被拒时必须恢复本地 tail 指针（A3）
-        tail_snapshot = (tail, tail_contracts)
+        # 快照：_manage_tail 在风控前 mutation；被拒时必须恢复（A3）
+        wings_snapshot = {k: (q, c) for k, (q, c) in wings.items()}
         tail_result = _manage_tail(
-            st, tail, snap, spot, date, ds,
-            tail_contracts if tail else opt_size, tcfg, cfg,
+            st, wings, snap, spot, date, ds, opt_size, tcfg, cfg,
         )
-        tail = tail_result.tail
+        wings = tail_result.wings
         side = tail_result.side
-        tail_contracts = tail_result.contracts if tail else 0.0
         structured_actions.extend(tail_result.actions)
         tlogs.extend(tail_result.logs)
 
         pos, reduce_actions, reduce_logs, mm_btc, mm_pct, mm_limit = _apply_margin_controls(
             st,
-            tail,
+            wings,
             snap,
             spot,
             date,
             ds,
-            tail_contracts if tail else opt_size,
+            opt_size,
             wcfg,
             regime,
             cfg.get("risk", {}).get("strict", True),
@@ -879,7 +935,7 @@ def simulate_wheel_with_tail(
             paper=paper,
         )
         if _tail_action_rejected(execution.decisions):
-            tail, tail_contracts = tail_snapshot
+            wings = wings_snapshot
         premium_cursor = execution.premium_cursor
         premium_summary = execution.premium_summary
         intents = execution.intents
@@ -904,7 +960,7 @@ def simulate_wheel_with_tail(
             intents=intents,
             decisions=decisions,
             side=side,
-            tail=tail,
+            wings=wings,
             date=date,
             wheel_logs=wlogs,
             tail_logs=tlogs,

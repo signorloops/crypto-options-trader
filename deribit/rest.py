@@ -106,8 +106,11 @@ class DeribitRest:
         except (TypeError, ValueError):
             return 0.0
 
-    def assert_clock_synced(self, *, max_drift_seconds: float = 60.0) -> None:
-        """本地时钟与 Deribit 服务器对齐校验；偏差过大会让私有接口签名被拒，提前失败。"""
+    def assert_clock_synced(self, *, max_drift_seconds: float = 30.0) -> None:
+        """本地时钟与 Deribit 服务器对齐校验；偏差过大会让私有接口签名被拒，提前失败。
+
+        默认 30s（小于 Deribit 常见 ~60s 签名窗口），为 RTT 留余量。
+        """
         try:
             server_ms = self.server_time_ms()
         except RuntimeError as exc:
@@ -194,7 +197,11 @@ class DeribitRest:
             if any(marker in str(message).lower() for marker in _AUTH_MARKERS):
                 raise AuthError(f"Deribit 鉴权错误 (code={code}): {message}")
             raise ApiError(f"Deribit API 错误 (code={code}): {message}")
-        return payload.get("result")
+        # 成功响应必须含 result 键；代理/captive portal 的 {"status":"ok"} 会变成 None，
+        # 调用方迭代/点取时抛 TypeError，逃过所有 except RuntimeError 的 fail-closed。
+        if "result" not in payload:
+            raise TransientError("Deribit 响应缺少 result 字段")
+        return payload["result"]
 
     def _auth_headers(self, method: str, uri: str, body: str = "") -> dict[str, str]:
         timestamp = int(time.time() * 1000)

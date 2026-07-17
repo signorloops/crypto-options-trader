@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from models.symbols import OptionQuote
+from models.symbols import OptionQuote, quote_spread_pct
 
 
 @dataclass
@@ -24,6 +24,7 @@ class TailConfig:
     min_premium_btc: float = 0.005
     premium_pct_to_tail: float = 0.50
     force_hedge_on_short_put: bool = True
+    max_entry_spread_pct: float | None = None
 
 
 @dataclass
@@ -68,8 +69,17 @@ def pick_tail_leg(
     option_type: str,
     far_dte: int,
     target_delta: float,
+    *,
+    max_spread_pct: float | None = None,
 ) -> OptionQuote | None:
     pool = [q for q in quotes if q.option_type == option_type]
+    if max_spread_pct is not None:
+        filtered: list[OptionQuote] = []
+        for q in pool:
+            spread = quote_spread_pct(q)
+            if spread is not None and spread <= max_spread_pct:
+                filtered.append(q)
+        pool = filtered
     if not pool:
         return None
     expiries = sorted({q.expiry_str for q in pool})
@@ -90,19 +100,28 @@ def should_buy_tail(
     cfg: TailConfig,
     date_str: str,
     current_tail_dte: int | None = None,
+    *,
+    for_side: str | None = None,
+    held_sides: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
     sides = normalize_tail_sides(choose_tail_side(exp))
     if not cfg.enabled or not sides:
         return False, "无敞口需套保"
 
+    if for_side is not None:
+        if for_side not in sides:
+            return False, f"当前敞口不需要 {for_side} wing"
+        if for_side in held_sides:
+            return False, f"已持有 {for_side} wing"
+
     dte = current_tail_dte if current_tail_dte is not None else (current_tail.dte if current_tail else None)
-    if current_tail and dte is not None and dte >= cfg.rollover_dte:
-        # 已有 wing 方向仍覆盖所需时，可暂不滚；方向缺失（如只有 Call 却需要 Put）则继续买
+    if current_tail and dte is not None and dte >= cfg.rollover_dte and for_side is None:
+        # 单槽兼容：已有 wing 方向仍覆盖所需时，可暂不滚
         if current_tail.option_type in sides:
             if not (cfg.force_hedge_on_short_put and exp.has_short_put and current_tail.option_type != "P"):
                 return False, f"尾部未到期 (DTE={dte})"
 
-    if exp.has_short_put and cfg.force_hedge_on_short_put:
+    if exp.has_short_put and cfg.force_hedge_on_short_put and (for_side in (None, "P")):
         return True, "卖 Put 持仓：建/滚远期 Put 套保压保证金"
 
     if premium_balance < cfg.min_premium_btc:
@@ -112,5 +131,7 @@ def should_buy_tail(
 
 
 def estimate_tail_cost(quote: OptionQuote) -> float:
-    """用 mark 或 mid 估算买入成本（BTC）。"""
+    """可成交买价：优先 ask，否则 mark。"""
+    if quote.ask_price is not None and quote.ask_price > 0:
+        return float(quote.ask_price)
     return quote.mark

@@ -111,6 +111,7 @@ class WheelConfig:
     drawdown_size_multiplier: float = 0.8
     trend_lookback: int = 10
     min_hours_to_expiry: float = 0.0
+    max_entry_spread_pct: float | None = None  # None=不过滤；配置/yaml 可设 0.15
     margin: MarginConfig | None = None
 
 
@@ -338,6 +339,9 @@ def portfolio_margin_btc(
     tail_contracts: float = 0.0,
     cfg: WheelConfig | None = None,
     regime: str = "normal",
+    *,
+    extra_longs: list[tuple[OptionQuote, float]] | None = None,
+    limit_kind: str = "new_risk",
 ) -> tuple[float, float, float]:
     cfg = cfg or WheelConfig()
     mc = cfg.margin or MarginConfig()
@@ -345,8 +349,12 @@ def portfolio_margin_btc(
     mm = estimate_portfolio_mm(
         _short_refs(st), spot=spot, perp_contracts=st.perp_contracts,
         tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
+        extra_longs=extra_longs,
     )
-    limit = mc.max_mm_pct_for(regime)
+    if limit_kind == "reduce":
+        limit = mc.reduce_mm_pct_for(regime)
+    else:
+        limit = mc.max_mm_pct_for(regime)
     return mm, mm_utilization(mm, mc, regime), limit
 
 
@@ -620,6 +628,7 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
             min_premium_btc=context.min_premium,
             max_delta=cfg.max_sell_delta,
             minimum_hours_to_expiry=cfg.min_hours_to_expiry,
+            max_spread_pct=cfg.max_entry_spread_pct,
         )
         if quote is None:
             continue
@@ -694,6 +703,7 @@ def _sell_drawdown_candidates(
             min_premium_btc=context.min_premium,
             max_delta=cfg.max_sell_delta,
             minimum_hours_to_expiry=cfg.min_hours_to_expiry,
+            max_spread_pct=cfg.max_entry_spread_pct,
         )
         if quote is None:
             continue
@@ -834,5 +844,6 @@ def wheel_config_from_dict(cfg: dict) -> WheelConfig:
         drawdown_size_multiplier=w.get("drawdown_size_multiplier", 0.8),
         trend_lookback=w.get("trend_lookback", 10),
         min_hours_to_expiry=w.get("min_hours_to_expiry", 0.0),
+        max_entry_spread_pct=w.get("max_entry_spread_pct", 0.15),
         margin=margin_config_from_dict(cfg),
     )

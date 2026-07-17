@@ -114,7 +114,14 @@ class AuditResidualA2Test(unittest.TestCase):
             lots=[lot],
         )
         snap = OptionChainSnapshot("test", "BTC", now, [call])
-        cfg = WheelConfig(margin=MarginConfig(equity_btc=1.0, new_risk_limit_calm=0.01), perp_spec=SPEC)
+        cfg = WheelConfig(
+            margin=MarginConfig(
+                equity_btc=1.0,
+                new_risk_limit_calm=0.01,
+                emergency_reduce_limit=0.01,
+            ),
+            perp_spec=SPEC,
+        )
 
         self.assertAlmostEqual(lot.matched_short_call_btc, 1.0)
         _force_reduce_margin(

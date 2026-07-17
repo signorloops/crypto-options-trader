@@ -211,6 +211,7 @@ def estimate_span_lite_mm(
     tail_contracts: float = 0.0,
     spec: InversePerpSpec | None = None,
     mc: MarginConfig | None = None,
+    extra_longs: list[tuple[OptionQuote, float]] | None = None,
 ) -> float:
     """旧 span_lite：基于 mark multiplier 的压力近似（不含到期 payoff 场景）。"""
     mc = mc or MarginConfig()
@@ -232,6 +233,9 @@ def estimate_span_lite_mm(
 
     if tail and tail_contracts > 0:
         mm += _long_option_mm(tail, tail_contracts)
+    for long_q, long_c in extra_longs or ():
+        if long_q is not None and long_c > 0:
+            mm += _long_option_mm(long_q, long_c)
 
     return max(mm, 0.0)
 
@@ -245,10 +249,18 @@ def scenario_shock_loss_btc(
     tail_contracts: float = 0.0,
     spec: InversePerpSpec | None = None,
     spot_shocks: tuple[float, ...] = DEFAULT_SPOT_SHOCKS,
+    extra_longs: list[tuple[OptionQuote, float]] | None = None,
 ) -> float:
     """全组合在 spot 场景下的最大 BTC 冲击损失（短腿 payoff − 长翼 − Perp PnL）。"""
     if spot <= 0:
         return 0.0
+
+    longs: list[tuple[OptionQuote, float]] = []
+    if tail is not None and tail_contracts > 0:
+        longs.append((tail, tail_contracts))
+    for long_q, long_c in extra_longs or ():
+        if long_q is not None and long_c > 0:
+            longs.append((long_q, long_c))
 
     worst = 0.0
     for shock in spot_shocks:
@@ -259,9 +271,8 @@ def scenario_shock_loss_btc(
         for leg in shorts:
             # 短腿：冲击下的到期 BTC 负债（inverse payoff）
             loss += option_payoff_btc(shocked, leg.quote.strike, leg.quote.option_type) * leg.contracts
-        if tail is not None and tail_contracts > 0:
-            # 长翼抵扣同场景 payoff
-            loss -= option_payoff_btc(shocked, tail.strike, tail.option_type) * tail_contracts
+        for long_q, long_c in longs:
+            loss -= option_payoff_btc(shocked, long_q.strike, long_q.option_type) * long_c
         if spec is not None and perp_contracts != 0.0:
             # 多头 Perp 在下跌场景亏损 → 增加 shock loss
             pnl = perp_pnl_btc(perp_contracts, spot, shocked, spec)
@@ -279,6 +290,7 @@ def estimate_portfolio_mm(
     tail_contracts: float = 0.0,
     spec: InversePerpSpec | None = None,
     mc: MarginConfig | None = None,
+    extra_longs: list[tuple[OptionQuote, float]] | None = None,
 ) -> float:
     """组合 MM = max(span_lite, scenario shock loss)。
 
@@ -293,6 +305,7 @@ def estimate_portfolio_mm(
         tail_contracts=tail_contracts,
         spec=spec,
         mc=mc,
+        extra_longs=extra_longs,
     )
     shock = scenario_shock_loss_btc(
         shorts,
@@ -301,6 +314,7 @@ def estimate_portfolio_mm(
         tail=tail,
         tail_contracts=tail_contracts,
         spec=spec,
+        extra_longs=extra_longs,
     )
     return max(span, shock)
 

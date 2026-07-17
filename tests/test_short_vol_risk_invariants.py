@@ -69,7 +69,7 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
             state, snap, 100_000.0, pd.Timestamp("2026-07-10 09:00:00"), "2026-07-10",
             1.0, TailConfig(premium_pct_to_tail=0.5, force_hedge_on_short_put=False), {},
         )
-        transition = _TailTransition(tail=None, dte=None)
+        transition = _TailTransition()
 
         _buy_required_tail(
             context, transition, "P", PortfolioExposure(has_long_perp=True, perp_contracts=10_000),
@@ -80,7 +80,7 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
             a for a in transition.actions if a.action_type == StrategyActionType.BUY_TAIL
         ]
         self.assertEqual(tail_buys, [])
-        self.assertIsNone(transition.tail)
+        self.assertEqual(transition.wings, {})
 
     def test_exit_policy_survives_regime_change(self) -> None:
         entry = OptionQuote(

@@ -110,7 +110,7 @@ class QuantityConservationTest(unittest.TestCase):
             state, snap, 100_000.0, pd.Timestamp("2026-01-02 09:00:00"), "2026-01-02",
             1.0, TailConfig(premium_pct_to_tail=1.0), {},
         )
-        transition = _TailTransition(tail=None, dte=None)
+        transition = _TailTransition()
 
         _buy_required_tail(context, transition, "P", _exposure(state))
 

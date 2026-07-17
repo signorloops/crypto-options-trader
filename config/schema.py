@@ -85,6 +85,7 @@ SCHEMA: dict[str, dict[str, str]] = {
         "perp_size_btc": "nonnegative",
         "decision_hour_utc": "nonnegative",
         "min_hours_to_expiry": "nonnegative",
+        "max_entry_spread_pct": "nonnegative",
     },
     "tail": {
         "enabled": "bool",
@@ -97,6 +98,7 @@ SCHEMA: dict[str, dict[str, str]] = {
         "min_premium_btc": "nonnegative",
         "premium_pct_to_tail": "bounded",
         "force_hedge_on_short_put": "bool",
+        "max_entry_spread_pct": "nonnegative",
     },
     "execution": {
         "dry_run": "bool",

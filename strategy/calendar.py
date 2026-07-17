@@ -1,12 +1,25 @@
-"""Wheel 卖单选合约：权利金门槛 + 日权/周期权。"""
+"""Wheel 卖单选合约：权利金门槛 + 日权/周期权 + 可成交过滤。"""
 
 from __future__ import annotations
 
-from models.symbols import OptionQuote
+from models.symbols import OptionQuote, quote_spread_pct
 
 
 def _premium(q: OptionQuote) -> float:
+    """可成交卖价：优先 bid（卖方实际收到），否则回退 mark。"""
+    if q.bid_price is not None and q.bid_price > 0:
+        return float(q.bid_price)
     return q.mark
+
+
+def _spread_ok(q: OptionQuote, max_spread_pct: float | None) -> bool:
+    """新开短腿要求盘口足够紧；缺 bid/ask 时 fail-closed。"""
+    if max_spread_pct is None:
+        return True
+    spread = quote_spread_pct(q)
+    if spread is None:
+        return False
+    return spread <= max_spread_pct
 
 
 def _target_delta(option_type: str, target_delta: float) -> float:
@@ -84,11 +97,15 @@ def _pick_from_pool(
     target_delta: float,
     min_premium_btc: float,
     max_delta: float,
+    max_spread_pct: float | None = None,
 ) -> OptionQuote | None:
     if not sub:
         return None
 
     candidates = _delta_limited_pool(sub, max_delta)
+    if not candidates:
+        return None
+    candidates = [q for q in candidates if _spread_ok(q, max_spread_pct)]
     if not candidates:
         return None
 
@@ -115,6 +132,7 @@ def pick_sell_leg_at_dte(
     min_premium_btc: float = 0.01,
     max_delta: float = 0.35,
     minimum_hours_to_expiry: float = 0.0,
+    max_spread_pct: float | None = None,
 ) -> OptionQuote | None:
     """指定目标 DTE（下跌分批卖 Put）。"""
     sub = _pool_by_dte(
@@ -125,6 +143,7 @@ def pick_sell_leg_at_dte(
     return _pick_from_pool(
         sub, option_type, mode=mode, target_delta=target_delta,
         min_premium_btc=min_premium_btc, max_delta=max_delta,
+        max_spread_pct=max_spread_pct,
     )
 
 
@@ -140,6 +159,7 @@ def pick_sell_leg(
     min_premium_btc: float = 0.01,
     max_delta: float = 0.35,
     minimum_hours_to_expiry: float = 0.0,
+    max_spread_pct: float | None = None,
 ) -> OptionQuote | None:
     """
     选 Wheel 卖腿。
@@ -150,6 +170,7 @@ def pick_sell_leg(
 
     minimum_hours_to_expiry: 开仓 cutoff，距交割不足该小时数的合约不可选
     （已交割合约 hours_to_expiry <= 0，恒被剔除）。
+    max_spread_pct: 可选可成交过滤；超过价差或无盘口则跳过。
     """
     quotes = _drop_near_expiry(quotes, minimum_hours_to_expiry)
     if tenor == "daily":
@@ -161,6 +182,7 @@ def pick_sell_leg(
             hit = _pick_from_pool(
                 sub, option_type, mode=mode, target_delta=target_delta,
                 min_premium_btc=min_premium_btc, max_delta=max_delta,
+                max_spread_pct=max_spread_pct,
             )
             if hit:
                 return hit
@@ -171,6 +193,7 @@ def pick_sell_leg(
         hit = _pick_from_pool(
             sub, option_type, mode=mode, target_delta=target_delta,
             min_premium_btc=min_premium_btc, max_delta=max_delta,
+            max_spread_pct=max_spread_pct,
         )
         if hit:
             return hit
