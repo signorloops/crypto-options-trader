@@ -113,6 +113,24 @@ def build_performance_report(
     data_source: str = "synthetic",
 ) -> PerformanceReport:
     mode = "smoke_test" if str(data_source).lower() in {"synthetic", "smoke", "smoke_test"} else "research"
+    if pnl is None or pnl.empty or "equity_btc" not in getattr(pnl, "columns", []):
+        z = 0.0
+        return PerformanceReport(
+            mode=mode,
+            trading_days=0,
+            cagr_btc=z,
+            cagr_usd=z,
+            max_drawdown_btc=z,
+            max_drawdown_usd=z,
+            tail_loss_btc=z,
+            tail_loss_usd=z,
+            sharpe_btc=z,
+            total_return_btc=z,
+            total_return_usd=z,
+            buy_hold_cagr_btc=z,
+            buy_hold_cagr_usd=z,
+            buy_hold_max_drawdown_usd=z,
+        )
     frame = attach_usd_nav(pnl, spot)
     bh = buy_hold_equity(spot.reindex(frame.index).ffill(), initial_btc=initial_equity_btc)
 

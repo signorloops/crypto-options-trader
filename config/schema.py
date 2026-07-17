@@ -127,11 +127,18 @@ SCHEMA: dict[str, dict[str, str]] = {
         "allow_delivery_price_proxy": "bool",
     },
     "data": {
-        "source": "choice:synthetic,deribit",
+        "source": "choice:synthetic,deribit,historical",
         "trading_days": "positive_int",
         "append_history": "bool",
         "max_history_days": "positive_int",
         "deribit_currency": "str",
+        "historical_path": "str",
+        "fetch_funding_history": "bool",
+    },
+    "walk_forward": {
+        "train_days": "positive_int",
+        "test_days": "positive_int",
+        "step_days": "positive_int",
     },
 }
 

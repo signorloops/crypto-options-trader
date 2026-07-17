@@ -1,10 +1,10 @@
 # BTC Inverse Synthetic Short-Vol：AI Agent 交接文档
 
-> 交接日期：2026-07-17（Asia/Hong_Kong）<br>
+> 交接日期：2026-07-18（Asia/Hong_Kong）<br>
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 已完成；工作区原本已有未提交修改，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward 已落地；工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 
 ---
 
@@ -41,16 +41,42 @@ git diff --check                  # 无输出，退出码 0
 
 ### 0.4 下一步（可选深化）
 
-- 历史 chain / funding / delivery adapter（真正 research 模式）。
-- walk-forward；多 wing 并行账本；implied vs realized edge。
+- 接入真·历史期权链（Tardis/自建落盘）填满 `HistoricalMarketBundle`；正式 research 关闭 `allow_delivery_price_proxy`。
+- 多 wing 并行账本；implied vs realized edge。
+- 审计 backlog：A6、A10–A13（低优先）。
 - 保持 `dry_run: true`，不连主网。
 
 ### 0.5 仍未解决的风险
 
-- 单槽 tail 尚不能同时持有 Put+Call wing。
-- IV 信号仍偏 mark/近月；可成交过滤未完整落地。
+- 真历史链仍依赖外部落盘；当前 `data.source: historical` 是 **文件 bundle 适配器**，不是 Tardis 级自动抓取。
+- IV 信号仍偏 mark/近月。
 - 场景集以 spot 为主；vol/time/skew 联合重估可继续加深。
 - `dry_run: true` 未改；未连接主网。
+
+### 0.7 第九轮（2026-07-18）：历史数据包 + walk-forward
+
+已落地（工作区未提交，接手时先看 `git status`）：
+
+- `data/historical.py`：`HistoricalMarketBundle` + `save_bundle` / `load_bundle` / cache 互转。
+- `data/deribit_history.py`：可选 `fetch_funding_rate_history`。
+- `backtest/walk_forward.py` + `run_walk_forward.py`：滚动 OOS；合成数据仅 smoke。
+- `step1_data.py`：`data.source: historical`；`step4_backtest.py` / `backtest/engine.py`：接线 `funding_rates_8h`。
+- `config/default.yaml`：`data.historical_path`、`walk_forward.{train,test,step}_days`。
+
+用法：
+
+```text
+.venv/bin/python run_walk_forward.py --from-synthetic --trading-days 90
+.venv/bin/python run_walk_forward.py --bundle /path/to/bundle
+# step1：config data.source=historical + historical_path=<bundle>
+```
+
+验证证据（本轮）：
+
+```text
+.venv/bin/python -m pytest        # 117 passed
+.venv/bin/ruff check .            # All checks passed!
+```
 
 ### 0.6 第八轮（2026-07-17）：对抗式深度审计 — 发现 Phase 6 后残留缺陷（未改代码）
 
@@ -1035,15 +1061,12 @@ git status --short
 ```text
 你正在接手 /home/linus/Documents/crypto_options_trader。
 
-先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度（Phase 0–6 已完成）；**§0.6 + §19 是
-2026-07-17 第八轮对抗式深度审计新发现的 13 条残留缺陷（A1–A13，未改代码）——这是当前最优先
-的修复工作，先做 A1（lot 守恒/防裸空）与 A3+A9（_execute_strategy_target 回滚前置）**。
+先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度。Phase 0–6、审计优先批（A1–A5/A7/A8）、
+§0.7 历史数据包 / walk-forward 已落地。§19 中 A6、A10–A13 仍为 backlog。
 再执行 git status --short、git diff --stat、git diff --check。严禁 reset/checkout 覆盖用户修改。
 
-目标是 BTC inverse synthetic short-vol。Phase 0–6 已完成；§19 的残留缺陷全部在现有 103 个
-测试下静默通过（不变量零覆盖），修复时按 §9 阶段纪律：先加「现状能过、修完即红」的回归测试
-（清单见 §19.7），再改实现。可选深化：历史 chain/funding adapter、walk-forward、多 wing 账本。
-不要连接主网，保持 `dry_run: true`。不要把 synthetic backtest 当作收益结论。
+目标是 BTC inverse synthetic short-vol。可选深化：真历史链落盘、多 wing 账本、implied vs realized。
+不要连接主网，保持 `dry_run: true`。不要把 synthetic / smoke walk-forward 当作收益结论。
 每阶段跑全量 pytest、ruff、git diff --check。
 ```
 

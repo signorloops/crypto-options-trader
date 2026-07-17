@@ -97,9 +97,18 @@ def run_wheel_backtest(
     mark_prices: pd.DataFrame,
     spot: pd.Series,
     cfg: dict | None = None,
+    *,
+    delivery_prices: dict[str, float] | pd.Series | None = None,
+    funding_rates_8h: pd.Series | None = None,
 ) -> BacktestResult:
     cfg = cfg or load_config()
-    return BacktestEngine(cfg).run(positions, mark_prices, spot)
+    return BacktestEngine(cfg).run(
+        positions,
+        mark_prices,
+        spot,
+        delivery_prices=delivery_prices,
+        funding_rates_8h=funding_rates_8h,
+    )
 
 
 def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) -> pd.DataFrame:
@@ -107,8 +116,10 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     cache = load_cache(CACHE_PATH)
     snapshots = cache["snapshots"]
     spot = cache["underlying_close"].iloc[:, 0]
+    funding = cache.get("funding_8h")
+    delivery = cache.get("delivery_prices")
     spec = get_perp_spec(get_perp_symbol(cfg), cfg)
-    data_source = str(cfg.get("data", {}).get("source", "synthetic"))
+    data_source = str(cache.get("data_source") or cfg.get("data", {}).get("source", "synthetic"))
 
     if positions is None:
         positions = pd.read_csv(WEIGHTS_PATH, index_col=0, parse_dates=True) if WEIGHTS_PATH.exists() else run_step3(cfg)[0]
@@ -116,7 +127,14 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     opt_syms = [c for c in positions.columns if c != PERP_COL and positions[c].abs().sum() > 0]
     mark_prices = build_mark_matrix(snapshots, opt_syms, spot) if opt_syms else pd.DataFrame(index=positions.index)
 
-    result = run_wheel_backtest(positions, mark_prices, spot, cfg)
+    result = run_wheel_backtest(
+        positions,
+        mark_prices,
+        spot,
+        cfg,
+        delivery_prices=delivery if isinstance(delivery, (pd.Series, dict)) else None,
+        funding_rates_8h=funding if isinstance(funding, pd.Series) else None,
+    )
     pnl = result.pnl
     if pnl.empty:
         logger.warning("step4: 空 pnl（无交易日/数据），跳过汇总")

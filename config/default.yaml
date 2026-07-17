@@ -110,3 +110,11 @@ data:
   append_history: true
   max_history_days: 252
   deribit_currency: "BTC"
+  # historical 模式：指向 data/historical 落盘目录（含 snapshots.pkl 等）
+  historical_path: ""
+  fetch_funding_history: false         # deribit 源可选补拉 funding 历史
+
+walk_forward:
+  train_days: 60
+  test_days: 20
+  step_days: 20

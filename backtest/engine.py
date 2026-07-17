@@ -71,6 +71,7 @@ class BacktestEngine:
         spot: pd.Series,
         *,
         delivery_prices: dict[str, float] | pd.Series | None = None,
+        funding_rates_8h: pd.Series | None = None,
     ) -> BacktestResult:
         raw_spot = spot
         positions = target_positions.copy().sort_index().fillna(0.0)
@@ -82,6 +83,11 @@ class BacktestEngine:
             .ffill()
             .fillna(0.0)
         )
+        funding_series: pd.Series | None = None
+        if funding_rates_8h is not None and len(funding_rates_8h) > 0:
+            funding_series = funding_rates_8h.copy()
+            funding_series.index = pd.DatetimeIndex(funding_series.index).tz_localize(None).normalize()
+            funding_series = funding_series[~funding_series.index.duplicated(keep="last")].sort_index()
 
         ledger = Ledger(initial_equity_btc=self.initial_equity_btc)
         book = PositionBook()
@@ -114,12 +120,18 @@ class BacktestEngine:
                 max((current_date - prev_date).total_seconds() / 86400.0, 0.0)
                 if prev_date is not None else 0.0
             )
+            rate_8h = None
+            if funding_series is not None:
+                day = current_date.normalize()
+                if day in funding_series.index and pd.notna(funding_series.loc[day]):
+                    rate_8h = float(funding_series.loc[day])
             perp_funding = self._record_perp_funding(
                 ledger,
                 book,
                 date_str,
                 curr_spot,
                 elapsed_days=elapsed_days,
+                rate_8h=rate_8h,
             )
 
             nav_before_rebalance = self._nav(ledger, book, curr_marks)
@@ -301,6 +313,7 @@ class BacktestEngine:
         curr_spot: float,
         *,
         elapsed_days: float = 1.0,
+        rate_8h: float | None = None,
     ) -> float:
         contracts = book.get(self.perp_col)
         if contracts == 0 or curr_spot <= 0 or elapsed_days <= 0:
@@ -310,10 +323,12 @@ class BacktestEngine:
             signed_notional_btc,
             elapsed_days=elapsed_days,
             as_of=date,
+            rate_8h=rate_8h,
         )
         if abs(funding) < 1e-12:
             return 0.0
         tier = self.fees.tier_for(date)
+        effective_rate = tier.perp_funding_rate_8h if rate_8h is None else float(rate_8h)
         ledger.record(LedgerEvent(
             date=date,
             event_type=EventType.PERP_FUNDING,
@@ -325,8 +340,9 @@ class BacktestEngine:
             reason="continuous_perp_funding",
             metadata={
                 "spot": curr_spot,
-                "funding_rate_8h": tier.perp_funding_rate_8h,
+                "funding_rate_8h": effective_rate,
                 "elapsed_days": elapsed_days,
+                "funding_rate_source": "series" if rate_8h is not None else "config",
             },
         ))
         return funding

@@ -1,0 +1,201 @@
+"""Walk-forward：滚动样本外评估。
+
+当前策略无可学习参数拟合；每一折在 **test 窗口** 上独立跑
+因子 → 策略 → 回测，汇总 OOS 绩效，避免「整段历史一把梭」的错觉。
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Iterator
+
+import pandas as pd
+
+from backtest.metrics import PerformanceReport, attach_usd_nav, build_performance_report
+from data.historical import HistoricalMarketBundle
+from models.instruments import PERP_COL
+from step2_factor import build_factor_frame
+from step3_substrat import simulate_wheel_with_tail
+from step4_backtest import build_mark_matrix, run_wheel_backtest
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WalkForwardFold:
+    fold_id: int
+    train_start: pd.Timestamp
+    train_end: pd.Timestamp
+    test_start: pd.Timestamp
+    test_end: pd.Timestamp
+
+
+@dataclass
+class WalkForwardResult:
+    folds: list[WalkForwardFold]
+    fold_reports: list[PerformanceReport]
+    oos_pnl: pd.DataFrame
+    aggregate: PerformanceReport
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def summary_frame(self) -> pd.DataFrame:
+        rows = []
+        for fold, report in zip(self.folds, self.fold_reports, strict=True):
+            row = report.as_dict()
+            row.update({
+                "fold_id": fold.fold_id,
+                "test_start": str(fold.test_start.date()),
+                "test_end": str(fold.test_end.date()),
+            })
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+
+def iter_walk_forward_folds(
+    dates: pd.DatetimeIndex,
+    *,
+    train_days: int,
+    test_days: int,
+    step_days: int | None = None,
+) -> Iterator[WalkForwardFold]:
+    """生成滚动折：[train) + [test]，窗口每次前进 step_days（默认=test_days）。"""
+    idx = pd.DatetimeIndex(dates).tz_localize(None).normalize().unique().sort_values()
+    if train_days < 1 or test_days < 1:
+        raise ValueError("train_days / test_days 必须 ≥ 1")
+    step = int(step_days if step_days is not None else test_days)
+    if step < 1:
+        raise ValueError("step_days 必须 ≥ 1")
+
+    fold_id = 0
+    start = 0
+    while start + train_days + test_days <= len(idx):
+        train_slice = idx[start: start + train_days]
+        test_slice = idx[start + train_days: start + train_days + test_days]
+        yield WalkForwardFold(
+            fold_id=fold_id,
+            train_start=train_slice[0],
+            train_end=train_slice[-1],
+            test_start=test_slice[0],
+            test_end=test_slice[-1],
+        )
+        fold_id += 1
+        start += step
+
+
+def _run_fold_backtest(
+    bundle: HistoricalMarketBundle,
+    fold: WalkForwardFold,
+    cfg: dict,
+) -> tuple[pd.DataFrame, PerformanceReport]:
+    """仅在 test 窗口评估（train 段留给未来参数搜索；当前原样保留边界信息）。"""
+    test = bundle.slice(fold.test_start, fold.test_end)
+    if test.underlying_close.empty or not test.snapshots:
+        empty = pd.DataFrame()
+        report = build_performance_report(
+            empty, pd.Series(dtype=float), data_source=bundle.source,
+        )
+        return empty, report
+
+    # 伪造 cache 形状供 build_factor_frame
+    cache = {
+        "underlying_close": test.underlying_close,
+        "snapshots": test.snapshots,
+    }
+    factor_df = build_factor_frame(cache, cfg)
+    positions, _journal = simulate_wheel_with_tail(
+        test.snapshots,
+        test.underlying_close,
+        factor_df["iv_rank"],
+        factor_df["atm_iv"],
+        factor_df["regime"],
+        cfg,
+    )
+    spot = test.underlying_close.iloc[:, 0]
+    opt_syms = [c for c in positions.columns if c != PERP_COL and positions[c].abs().sum() > 0]
+    marks = build_mark_matrix(test.snapshots, opt_syms, spot) if opt_syms else pd.DataFrame(index=positions.index)
+    result = run_wheel_backtest(
+        positions,
+        marks,
+        spot,
+        cfg,
+        delivery_prices=test.delivery_prices if len(test.delivery_prices) else None,
+        funding_rates_8h=test.funding_8h if len(test.funding_8h) else None,
+    )
+    pnl = attach_usd_nav(result.pnl, spot)
+    report = build_performance_report(
+        pnl,
+        spot,
+        initial_equity_btc=float(cfg.get("account", {}).get("equity_btc", 1.0)),
+        data_source=bundle.source,
+    )
+    return pnl, report
+
+
+def run_walk_forward(
+    bundle: HistoricalMarketBundle,
+    cfg: dict,
+    *,
+    train_days: int | None = None,
+    test_days: int | None = None,
+    step_days: int | None = None,
+) -> WalkForwardResult:
+    wf = cfg.get("walk_forward", {})
+    train_days = int(train_days if train_days is not None else wf.get("train_days", 60))
+    test_days = int(test_days if test_days is not None else wf.get("test_days", 20))
+    step_days = int(step_days if step_days is not None else wf.get("step_days", test_days))
+
+    dates = bundle.underlying_close.index
+    folds = list(iter_walk_forward_folds(
+        dates, train_days=train_days, test_days=test_days, step_days=step_days,
+    ))
+    if not folds:
+        raise ValueError(
+            f"数据不足以 walk-forward：需要 ≥ {train_days + test_days} 日，"
+            f"当前 {len(dates)} 日"
+        )
+
+    fold_reports: list[PerformanceReport] = []
+    oos_parts: list[pd.DataFrame] = []
+    for fold in folds:
+        logger.info(
+            "Walk-forward fold %s: train %s→%s | test %s→%s",
+            fold.fold_id,
+            fold.train_start.date(),
+            fold.train_end.date(),
+            fold.test_start.date(),
+            fold.test_end.date(),
+        )
+        pnl, report = _run_fold_backtest(bundle, fold, cfg)
+        fold_reports.append(report)
+        if not pnl.empty:
+            part = pnl.copy()
+            part["fold_id"] = fold.fold_id
+            oos_parts.append(part)
+
+    oos_pnl = pd.concat(oos_parts).sort_index() if oos_parts else pd.DataFrame()
+    if not oos_pnl.empty and "nav_btc" in oos_pnl.columns:
+        # 拼接 OOS 段时重算累计列，避免折间跳变
+        initial = float(cfg.get("account", {}).get("equity_btc", 1.0))
+        oos_pnl = oos_pnl.copy()
+        oos_pnl["cumulative_pnl"] = oos_pnl["nav_btc"] - initial
+    spot_oos = bundle.underlying_close.iloc[:, 0].reindex(oos_pnl.index).ffill() if not oos_pnl.empty else pd.Series(dtype=float)
+    aggregate = build_performance_report(
+        oos_pnl if not oos_pnl.empty else pd.DataFrame(),
+        spot_oos,
+        initial_equity_btc=float(cfg.get("account", {}).get("equity_btc", 1.0)),
+        data_source=bundle.source,
+    )
+    return WalkForwardResult(
+        folds=folds,
+        fold_reports=fold_reports,
+        oos_pnl=oos_pnl,
+        aggregate=aggregate,
+        metadata={
+            "train_days": train_days,
+            "test_days": test_days,
+            "step_days": step_days,
+            "n_folds": len(folds),
+            "source": bundle.source,
+        },
+    )

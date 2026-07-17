@@ -130,9 +130,19 @@ def save_cache(
     underlying_close: pd.DataFrame,
     snapshots: list[OptionChainSnapshot],
     path=CACHE_PATH,
+    *,
+    funding_8h: pd.Series | None = None,
+    delivery_prices: pd.Series | None = None,
+    data_source: str | None = None,
 ) -> Path:
     ensure_output_dirs()
-    cache = {"underlying_close": underlying_close, "snapshots": snapshots}
+    cache: dict = {"underlying_close": underlying_close, "snapshots": snapshots}
+    if funding_8h is not None and len(funding_8h) > 0:
+        cache["funding_8h"] = funding_8h
+    if delivery_prices is not None and len(delivery_prices) > 0:
+        cache["delivery_prices"] = delivery_prices
+    if data_source:
+        cache["data_source"] = data_source
     with open(path, "wb") as fh:
         pickle.dump(cache, fh)
     underlying_close.to_csv(UNDERLYING_PATH)
@@ -185,26 +195,88 @@ def _append_history_if_compatible(
     return combined_close, combined_snapshots
 
 
+def _load_historical_bundle(cfg: dict):
+    from data.historical import load_bundle
+
+    path = cfg["data"].get("historical_path")
+    if not path:
+        raise ValueError("data.source=historical 时必须设置 data.historical_path")
+    bundle = load_bundle(path)
+    return (
+        bundle.underlying_close,
+        bundle.snapshots,
+        bundle.funding_8h,
+        bundle.delivery_prices,
+        bundle.source,
+    )
+
+
 def run_step1(cfg: dict | None = None) -> dict:
     cfg = cfg or load_config()
     source = cfg["data"]["source"]
     underlying = cfg["universe"][0]
+    funding_8h = pd.Series(dtype=float)
+    delivery_prices = pd.Series(dtype=float)
 
-    if source == "deribit":
+    if source == "historical":
+        underlying_close, snapshots, funding_8h, delivery_prices, src_label = _load_historical_bundle(cfg)
+        logger.info(
+            "历史数据包: %s 日 × %s 合约 (funding=%s, delivery=%s)",
+            len(snapshots),
+            len(snapshots[0].quotes) if snapshots else 0,
+            "yes" if len(funding_8h) else "no",
+            "yes" if len(delivery_prices) else "no",
+        )
+        data_source = src_label or "historical"
+    elif source == "deribit":
         underlying_close, snapshots = fetch_deribit_chain(cfg)
         underlying_close, snapshots = _append_history_if_compatible(underlying_close, snapshots, cfg)
+        if cfg["data"].get("fetch_funding_history", False):
+            from data.deribit_history import fetch_funding_rate_history
+            from models.perp import get_perp_symbol
+
+            dcfg = cfg["deribit"]
+            rest = DeribitRest(
+                host=dcfg["host"],
+                testnet=dcfg.get("testnet", False),
+                api_key=dcfg.get("api_key", ""),
+                api_secret=dcfg.get("api_secret", ""),
+            )
+            funding_8h = fetch_funding_rate_history(
+                rest,
+                instrument=get_perp_symbol(cfg),
+                start=underlying_close.index.min(),
+                end=underlying_close.index.max(),
+            )
+            logger.info("Deribit funding history: %s 日", len(funding_8h))
         logger.info(f"Deribit 期权链: {len(snapshots[0].quotes)} 合约")
+        data_source = "deribit"
     else:
         underlying_close, snapshots = generate_synthetic_option_chain(
             underlying=underlying,
             trading_days=cfg["data"]["trading_days"],
         )
+        delivery_prices = underlying_close.iloc[:, 0].copy()
+        delivery_prices.name = "price"
         logger.info(f"合成数据: {len(snapshots)} 日 × {len(snapshots[0].quotes)} 合约")
+        data_source = "synthetic"
 
-    save_cache(underlying_close, snapshots)
+    save_cache(
+        underlying_close,
+        snapshots,
+        funding_8h=funding_8h,
+        delivery_prices=delivery_prices,
+        data_source=data_source,
+    )
     logger.info(f"标的范围: {underlying_close.index[0].date()} ~ {underlying_close.index[-1].date()}")
     logger.info(f"已保存: {CACHE_PATH}")
-    return {"underlying_close": underlying_close, "snapshots": snapshots}
+    return {
+        "underlying_close": underlying_close,
+        "snapshots": snapshots,
+        "funding_8h": funding_8h,
+        "delivery_prices": delivery_prices,
+        "data_source": data_source,
+    }
 
 
 if __name__ == "__main__":
