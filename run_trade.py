@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from datetime import datetime, timezone
 
 import pandas as pd
 
@@ -26,12 +27,23 @@ from deribit.portfolio_margin import simulate_portfolio_mm
 from deribit.rest import DeribitRest
 from execution.live_state import LiveExecutionState, positions_match
 from execution.lock import live_execution_lock
+from execution.strategy_state import (
+    reconcile_strategy_to_actual,
+    strategy_from_dict,
+    strategy_to_dict,
+)
 from models.instruments import PERP_COL
 from models.margin import margin_config_from_dict
 from models.perp import PERP_INSTRUMENT, btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from step1_data import load_cache, run_step1
-from step2_factor import run_step2
-from step3_substrat import latest_target_positions, run_step3
+from step2_factor import build_factor_frame, run_step2
+from step3_substrat import (
+    _restamp_snapshot,
+    latest_target_positions,
+    propose_live_day,
+    run_step3,
+    seed_exec_book_from_strategy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +202,8 @@ def _persist_live_state(
     fills: list[dict] | None = None,
     phase: str,
     regime: str,
+    strategy: dict | None = None,
+    commit_strategy: bool = False,
 ) -> None:
     previous = LiveExecutionState.load()
     existing_fills = list(previous.fills) if previous else []
@@ -197,6 +211,15 @@ def _persist_live_state(
     all_fills = (existing_fills + new_fills)[-1000:]
     previous_cashflow = previous.gross_option_cashflow_btc if previous else 0.0
     option_cashflow = previous_cashflow + _option_cashflow(new_fills)
+
+    if commit_strategy:
+        committed_strategy = strategy
+        committed_at = datetime.now(timezone.utc).isoformat()
+    else:
+        # plan / partial / adopt：不推进策略账本
+        committed_strategy = previous.strategy if previous else None
+        committed_at = previous.strategy_committed_at if previous else ""
+
     LiveExecutionState(
         decision_date=decision_date,
         status=status,
@@ -207,6 +230,8 @@ def _persist_live_state(
         gross_option_cashflow_btc=option_cashflow,
         phase=phase,
         regime=regime,
+        strategy=committed_strategy,
+        strategy_committed_at=committed_at,
     ).save()
 
 
@@ -274,13 +299,84 @@ def _prepare_live_context(
         return rebalancer, perp, None, None
 
 
+def _snapshot_for_decision(cache: dict, decision_date: str, cfg: dict):
+    """取决策日快照；缺省时 as-of 回退并 restamp。"""
+    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
+    day = pd.Timestamp(decision_date)
+    decision_ts = datetime(
+        day.year, day.month, day.day, decision_hour_utc, 0, 0, tzinfo=timezone.utc,
+    )
+    snapshots = cache["snapshots"]
+    snap_by_date = {
+        pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s for s in snapshots
+    }
+    snap = snap_by_date.get(day.normalize())
+    if snap is None:
+        prior = [
+            s for s in snapshots
+            if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= day.normalize()
+        ]
+        snap = prior[-1] if prior else snapshots[0]
+        snap = _restamp_snapshot(snap, decision_ts)
+    return snap, day
+
+
+def _resolve_from_committed_strategy(
+    cfg: dict,
+    *,
+    live_state: LiveExecutionState,
+    decision_date: str,
+) -> tuple[dict[str, float], str, str, dict]:
+    """有 committed strategy 时：单日 propose，禁止全量 mark 重放。"""
+    cache = load_cache()
+    run_step2(cfg)
+    factor_df = build_factor_frame(cache, cfg)
+    uc = cache["underlying_close"]
+    col = uc.columns[0]
+    snap, day = _snapshot_for_decision(cache, decision_date, cfg)
+    if day.normalize() not in uc.index:
+        spot = float(uc.iloc[-1, 0])
+        iv_rank = float(factor_df["iv_rank"].iloc[-1])
+        atm_raw = factor_df["atm_iv"].iloc[-1]
+        regime = str(factor_df["regime"].iloc[-1])
+        price_hist = uc[col]
+    else:
+        spot = float(uc.loc[day.normalize(), col])
+        iv_rank = float(factor_df["iv_rank"].loc[day.normalize()])
+        atm_raw = factor_df["atm_iv"].loc[day.normalize()]
+        regime = str(factor_df["regime"].loc[day.normalize()])
+        price_hist = uc[col].loc[: day.normalize()]
+    atm_iv = float(atm_raw) if pd.notna(atm_raw) else None
+
+    st, wings = strategy_from_dict(live_state.strategy)
+    day_result = propose_live_day(
+        st,
+        wings,
+        snap=snap,
+        spot=spot,
+        iv_rank=iv_rank,
+        atm_iv=atm_iv,
+        regime=regime,
+        cfg=cfg,
+        date=day,
+        price_history=price_hist,
+        exec_book=seed_exec_book_from_strategy(st, wings),
+    )
+    target = {
+        k: float(v) for k, v in day_result.target_positions.items() if abs(v) > 1e-9
+    }
+    proposed = strategy_to_dict(day_result.state, day_result.wings)
+    logger.info("使用 committed strategy 单日决策（P0-5），跳过全量 mark 重放")
+    return target, day_result.phase, day_result.regime, proposed
+
+
 def _resolve_strategy_target(
     cfg: dict,
     *,
     execute: bool,
     actual: dict[str, float] | None,
     decision_date: str,
-) -> tuple[dict[str, float], str, str]:
+) -> tuple[dict[str, float], str, str, dict | None]:
     live_state = LiveExecutionState.load()
     if execute and actual is not None:
         if live_state is None and actual:
@@ -298,6 +394,7 @@ def _resolve_strategy_target(
     reuse_daily_target = (
         live_state is not None
         and live_state.decision_date == decision_date
+        and live_state.status == "confirmed"
         and cfg["execution"].get("one_decision_per_day", True)
     )
     if reuse_daily_target:
@@ -306,14 +403,27 @@ def _resolve_strategy_target(
             dict(live_state.desired_positions),
             live_state.phase,
             live_state.regime,
+            live_state.strategy,
         )
 
+    if live_state is not None and live_state.strategy:
+        return _resolve_from_committed_strategy(
+            cfg, live_state=live_state, decision_date=decision_date,
+        )
+
+    logger.warning(
+        "无 committed strategy（冷启动/adopt）；全量 mark 重放生成目标，"
+        "lot/premium 仅在首次 confirmed 执行后固化"
+    )
     run_step2(cfg)
-    positions, journal = run_step3(cfg, persist=False)
+    positions, journal, final_st, final_wings = run_step3(
+        cfg, persist=False, return_state=True,
+    )
     last = journal[-1] if journal else {}
     phase = str(last.get("phase", ""))
     regime = str(last.get("regime", "normal"))
-    return latest_target_positions(positions).to_dict(), phase, regime
+    proposed = strategy_to_dict(final_st, final_wings)
+    return latest_target_positions(positions).to_dict(), phase, regime, proposed
 
 
 def _projected_margin_allowed(
@@ -378,37 +488,23 @@ def _execute_live_target(
     decision_date: str,
     phase: str,
     regime: str,
+    proposed_strategy: dict | None = None,
 ) -> int:
     order_ids: list[str] = []
     fills: list[dict] = []
     exec_cfg = cfg["execution"]
     perp_order_type = exec_cfg.get("perp_order_type", exec_cfg.get("order_type", "market"))
     perp_offset = exec_cfg.get("perp_limit_offset_pct", exec_cfg.get("limit_offset_pct", 0.002))
-    current_perp = float(actual.get(PERP_COL, 0.0))
-    target_perp = float(target.get(PERP_COL, 0.0))
-    perp_risk_increasing = current_perp * target_perp < 0 or abs(target_perp) > abs(current_perp)
-
     try:
-        if perp_plan and perp_risk_increasing:
-            perp_result = perp.execute_plan(
-                perp_plan,
-                dry_run=False,
-                order_type=perp_order_type,
-                limit_offset_pct=perp_offset,
-            )
-            order_ids.extend(
-                str(order.get("order_id", ""))
-                for order in (perp_result or {}).get("orders", [])
-            )
-            fills.extend(_perp_fill_records(perp_result, getattr(perp, "symbol", PERP_INSTRUMENT)))
-
+        # 先期权后 Perp：保护腿 / 短腿依赖屏障必须先确认，再开方向风险（审计 B2）。
+        # 旧逻辑在 perp 风险增加时先开 Perp，保护失败会留下裸方向敞口。
         option_result = rebalancer.execute_rebalance(option_target, valuation_date=decision_date)
         order_ids.extend(option_result.confirmed_order_ids)
         fills.extend(getattr(option_result, "confirmed_orders", []))
         if not option_result.executed:
             raise RuntimeError("期权实际仓位未达到目标")
 
-        if perp_plan and not perp_risk_increasing:
+        if perp_plan:
             perp_result = perp.execute_plan(
                 perp_plan,
                 dry_run=False,
@@ -444,9 +540,33 @@ def _execute_live_target(
             fills=fills,
             phase=phase,
             regime=regime,
+            commit_strategy=False,
         )
         logger.error(f"调仓未完成，已保存 partial 状态: {exc}")
         return 1
+
+    committed_blob: dict | None = None
+    if proposed_strategy is not None:
+        previous = LiveExecutionState.load()
+        existing_fills = list(previous.fills) if previous else []
+        new_fills = _new_unique_fills(existing_fills, fills)
+        all_fills = existing_fills + new_fills
+        # expected_cashflow = 总余额口径：独立 gross 累加器（previous.gross + 本轮增量），
+        # 与 reconcile 从 all_fills 重建的 premium 交叉校验（审计 C4/C5）。
+        prev_gross = previous.gross_option_cashflow_btc if previous else 0.0
+        expected_cf = prev_gross + _option_cashflow(new_fills)
+        st, wings = strategy_from_dict(proposed_strategy)
+        st, wings = reconcile_strategy_to_actual(
+            st,
+            wings,
+            confirmed,
+            new_fills,
+            decision_date=decision_date,
+            previous_strategy=previous.strategy if previous else None,
+            expected_cashflow=expected_cf,
+            all_fills=all_fills,
+        )
+        committed_blob = strategy_to_dict(st, wings)
 
     _persist_live_state(
         decision_date=decision_date,
@@ -457,6 +577,8 @@ def _execute_live_target(
         fills=fills,
         phase=phase,
         regime=regime,
+        strategy=committed_blob,
+        commit_strategy=committed_blob is not None,
     )
     logger.info("所有订单已成交并完成最终仓位核对")
     return 0
@@ -481,7 +603,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
     cache = load_cache()
     decision_date = str(cache["underlying_close"].index[-1].date())
     try:
-        target_dict, phase, regime = _resolve_strategy_target(
+        target_dict, phase, regime, proposed_strategy = _resolve_strategy_target(
             cfg,
             execute=execute,
             actual=actual,
@@ -539,6 +661,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         logger.info(f"\nPerp 调仓: {plan['action']} {plan['amount']:.0f} 张")
         logger.info(f"         {plan['reason']}")
     if not execute:
+        # --plan：不 commit 新 strategy
         return 0
     return _execute_live_target(
         cfg,
@@ -551,6 +674,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         decision_date=decision_date,
         phase=phase,
         regime=regime,
+        proposed_strategy=proposed_strategy,
     )
 
 

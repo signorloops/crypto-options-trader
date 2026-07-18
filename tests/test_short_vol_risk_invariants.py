@@ -10,7 +10,13 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from models.margin import MarginConfig, ShortLegRef, estimate_portfolio_mm
+from models.margin import (
+    MarginConfig,
+    ShortLegRef,
+    estimate_portfolio_mm,
+    margin_config_from_dict,
+    size_short_leg,
+)
 from models.option_math import option_payoff_btc
 from models.symbols import OptionChainSnapshot, OptionQuote
 from step3_substrat import _buy_required_tail, _TailContext, _TailTransition
@@ -20,6 +26,52 @@ from strategy.wheel import ShortLeg, WheelConfig, WheelState, _check_daily_take_
 
 
 class ShortVolRiskInvariantTest(unittest.TestCase):
+    def test_volatile_new_risk_gate_survives_ceiling_change(self) -> None:
+        """B1：改 max_mm_pct_volatile 后 new_risk_limit_volatile 不得被静默抬到 ceiling。"""
+        put = OptionQuote(
+            "BTC-260731-90000-P",
+            "BTC",
+            "20260731",
+            90_000,
+            "P",
+            mark_price=0.01,
+            delta=-0.25,
+            timestamp=datetime(2026, 7, 18, 9, 0, tzinfo=timezone.utc),
+        )
+        base = {"account": {"equity_btc": 1.0}, "wheel": {}}
+
+        default_mc = margin_config_from_dict({**base, "margin": {}})
+        self.assertAlmostEqual(default_mc.new_risk_limit_volatile, 0.05)
+        self.assertEqual(size_short_leg(put, 100_000, [], mc=default_mc, regime="volatile"), 0.0)
+
+        for ceiling in (0.25, 0.40):
+            with_explicit = margin_config_from_dict({
+                **base,
+                "margin": {
+                    "max_mm_pct_volatile": ceiling,
+                    "new_risk_limit_volatile": 0.05,
+                },
+            })
+            omitted = margin_config_from_dict({
+                **base,
+                "margin": {"max_mm_pct_volatile": ceiling},
+            })
+            direct = MarginConfig(
+                max_mm_pct_volatile=ceiling,
+                new_risk_limit_volatile=0.05,
+            )
+            for mc in (with_explicit, omitted, direct):
+                self.assertAlmostEqual(
+                    mc.new_risk_limit_volatile,
+                    0.05,
+                    msg=f"ceiling={ceiling}: gate 应保持 0.05，实际 {mc.new_risk_limit_volatile}",
+                )
+                self.assertEqual(
+                    size_short_leg(put, 100_000, [], mc=mc, regime="volatile"),
+                    0.0,
+                    msg=f"ceiling={ceiling}: volatile 定仓应被 5% gate 挡住",
+                )
+
     def test_short_put_crash_payoff_enters_shock_loss(self) -> None:
         quote = OptionQuote(
             "BTC-260731-90000-P",

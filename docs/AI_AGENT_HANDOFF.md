@@ -4,7 +4,8 @@
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward 已落地；工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三轮对抗审计 C1–C5/F1/L1/L2（§0.11）** 已落地；A6/A10–A13、5 个未跑审计维度与完整 event-sourcing 仍开。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 
 ---
 
@@ -52,6 +53,141 @@ git diff --check                  # 无输出，退出码 0
 - IV 信号仍偏 mark/近月。
 - 场景集以 spot 为主；vol/time/skew 联合重估可继续加深。
 - `dry_run: true` 未改；未连接主网。
+
+### 0.9 第十一轮（2026-07-18）：修复 B1 / B2
+
+> 接手 Agent 验证 §0.8 复现表后实施；工作区在修前已有 `docs/AI_AGENT_HANDOFF.md` 与 `.claude_audit_workflow.js` 未提交改动，本轮增量编辑，未覆盖用户文件。
+
+**B1（High）— `models/margin.py`**：移除 `__post_init__` 的 volatile 哨兵分支（保留 calm 兼容同步）。`margin_config_from_dict` 默认 `min(ceiling, 0.05)` 与魔数 `0.05` 哨兵冲突导致的静默抬门控已消除。
+
+**B2（Medium）— `run_trade.py::_execute_live_target`**：无论 Perp 是否风险增加，一律先跑期权 rebalance，确认后再执行 Perp；期权未达标则不触碰 Perp。
+
+**测试**：
+
+- `tests/test_short_vol_risk_invariants.py::test_volatile_new_risk_gate_survives_ceiling_change`（B1：改 ceiling=0.25/0.40 后 gate 仍 0.05、定仓仍 0）
+- `tests/test_live_execution.py`：顺序断言改为 `["options", "perp"]`；新增期权失败时跳过 Perp
+- `tests/test_quantity_conservation.py`：显式设 `new_risk_limit_volatile=100.0`（不再依赖被删的 volatile 同步）
+
+**验证证据**：
+
+```text
+.venv/bin/python -m pytest        # 119 passed
+.venv/bin/ruff check .            # All checks passed!
+git diff --check                  # 无输出，退出码 0
+```
+
+B1 红绿：临时恢复旧 volatile 哨兵 → `nrl_v=0.4 size=0.32`（断言会红）；恢复修复后全绿。
+
+**建议下一步**：P0-5（见 §0.10，已完成 MVP）→ 补完剩余 7 维度对抗审计 → A6 / A10–A13。
+
+### 0.10 第十二轮（2026-07-18）：P0-5 实盘策略状态消费真实成交（MVP）
+
+快照式 canonical strategy state（非完整事件溯源）：
+
+- 新增 [`execution/strategy_state.py`](execution/strategy_state.py)：`WheelState` / wings / lots / premium 序列化；`reconcile_strategy_to_actual`（按 actual 裁剪张数、fill VWAP 写 `entry_mark`、premium 以 previous+fills 推进、perp≈0 时 `close_lots_when_perp_flat`）。
+- [`LiveExecutionState`](execution/live_state.py)：`strategy` + `strategy_committed_at`，`version=2`。
+- [`step3_substrat.propose_live_day`](step3_substrat.py)：从循环体抽出单日决策；研究路径 `run_step3` 仍全历史模拟。
+- [`run_trade._resolve_strategy_target`](run_trade.py)：有 `strategy` → 单日 propose（禁止 mark 重放）；无则冷启动 mark-replay + warning；`--plan` 不 commit。
+- 仅 `status=confirmed` 且对账成功后 commit；`partial` / adopt 保留旧 blob（adopt 仍 `strategy=None`，不自动猜 lot）。
+
+> **§0.11 修订（2026-07-19）**：本节上述三处实现细节已被第十三轮修复改进——
+> ① `reconcile_strategy_to_actual` 的 premium 不再「以 previous+fills 推进」，改为**从全量 `all_fills` 重建**（C4：修复 partial 期间成交权利金永久丢失）；
+> ② reconcile 在 Call 腿被 actual 缩减/丢弃时**按 delta 调 `release_call_cover`**（L2：修复备兑 Call 容量泄漏）；
+> ③ `_resolve_strategy_target` 的 `reuse_daily_target` **额外要求 `status == "confirmed"`**（C3：修复 partial 同日 retry 复用陈旧 strategy 导致当日新开腿被丢弃）。
+> expected_cashflow 校验改为**总余额交叉校验**（C5）。详见 §0.11。
+
+**测试**（`tests/test_live_state_reconciliation.py`）：重启保 lot、partial 张数、fill 进 premium（非 mark）、plan/fail 不 commit、冷启动仍走 `run_step3`。
+
+**验证证据**：
+
+```text
+.venv/bin/python -m pytest        # 125 passed
+.venv/bin/ruff check .            # All checks passed!
+git diff --check                  # 无输出，退出码 0
+```
+
+**遗留（本轮明确不做）**：funding/delivery 事件进 live ledger；完整 OrderIntent/Fill/Settlement 归约；orphan 交易所仓位自动重建 lot。
+
+**建议下一步**：补完剩余 7 维度对抗审计 → A6 / A10–A13 → 可选深化 event-sourcing。
+
+### 0.11 第十三轮（2026-07-19）：对抗式深审第三轮 — 发现并修复 C1–C5 / F1 / L1 / L2
+
+> 接手 Agent 续跑 9 维度对抗式审计工作流（`.claude_audit_workflow.js`，本轮新增 `committed-strategy-state` 维度专审 P0-5 对账代码）。账户级 429 再次打断（37 agents，17 完成 / 20 error），综合阶段存活 3 条；finder 已产出但 verifier 未达 ≥2 票的另有 5 条，由主 Agent 用已加载上下文 **solo trace 全部确认成立并修复**。工作区在修前已含第十二轮未提交改动，本轮增量编辑，未覆盖用户文件。
+
+**本轮新发现并修复（C 系列 + F1/L1/L2，排除已知 A1–A13/B1/B2）**：
+
+| 编号 | 严重度 | 位置 | 一句话 | 修复 |
+|------|--------|------|--------|------|
+| L1 | 🔴 High | `strategy/lots.py:107-114` | `call_cover_capacity_btc` with-lots 分支 `min(unmatched, perp_btc)` 未从 perp_btc 扣减已 matched 的 Call；inverse perp BTC 敞口随 spot 上涨缩小但 lot.matched 固定 → rally 后新增卖 Call 越过实际对冲量变裸 Call（实测 NAKED=0.5 BTC） | with-lots 改 `max(0, min(unmatched, perp_btc - matched))`，与无 lot 分支对称 |
+| C3 | 🔴 High | `run_trade.py:394-399` | `reuse_daily_target` 只判 decision_date、不检查 status；partial 同日 retry 复用陈旧 strategy(S_{N-1}) 当 proposed，reconcile 只遍历 S_{N-1}.shorts → 当日新开腿被静默丢弃（含止盈元数据 + 权利金） | reuse 加 `status == "confirmed"`；partial 落到 `_resolve_from_committed_strategy` 重决策 |
+| C1 | 🟠 Medium | `models/margin.py:230-236` + `_long_option_mm` | 多头 tail/call-wing 的 mark 以正号累加进维持保证金（资产误计为负债）；Deribit 对净多头期权 MM=0，equity 已含其 MTM → headroom 缩水、short-put 定仓被砍 5–30%（高 IV 捡尸体档位最严重） | 删除 `_long_option_mm` 累加（多头贬值已由 scenario_shock 用 payoff 正确扣减）；移除死函数 |
+| F1 | 🟠 Medium | `models/fees.py:113-118` | `option_delivery_fee_btc` 在 cap=0（OTM 作废）时回退 raw，对作废周权收 0.00015 BTC/张，费用随 payoff 非单调（OTM 比 slightly-ITM 收更多），系统性拖低回测 P&L | 改 `min(raw, cap)`（cap=0 → fee=0） |
+| C2 | 🟠 Medium | `step3_substrat.py:932-939` + `_settle_expired_wings` | tail 拒单整盘回滚 `wings = wings_snapshot` 复活当日已结算的到期 wing；`_expiry_dte` 对过期后每天恒 0 且无幂等守卫 → 次日重复结算同一笔交割（污染研究/回测会计；live 被 reconcile 安全网拦住） | 新增 `_wings_excluding_settled`，回滚时排除当日到期 wing（结算不复活） |
+| C4 | 🟠 Medium | `execution/strategy_state.py::reconcile` + `run_trade.py:549-567` | reconcile 以 `previous.strategy.premium` 为底叠加 `new_fills`，但 partial 把成交写入 `previous.fills` 不写入 premium → 下次 commit 该成交被 `_new_unique_fills` 去重后永久丢失（实测 Day1 + partial B + Day3 少 0.05 BTC） | 新增 `all_fills` 参数，从全量成交重建 premium；run_trade 传 `existing + new` |
+| C5 | 🟡 Low-Med | `execution/strategy_state.py` cashflow 校验 | `expected_cashflow` 与 `net` 同公式同输入（`_option_cashflow(new_fills)` vs `apply_fills_to_premium(new_fills)`）恒等 → 一致性校验永不告警（虚假安全感） | 改总余额交叉校验：rebuild 余额 vs `previous.gross + 本轮增量`（两条独立路径） |
+| L2 | 🟢 Low | `execution/strategy_state.py::reconcile` shorts 循环 | reconcile 用 actual 改 Call contracts / 丢平仓腿却不调 `release_call_cover`、不重缩 `lot.matched` → 备兑 Call 容量永久泄漏（保守型，侵蚀权利金收入能力） | Call 腿丢弃/缩减时按 delta 调 `release_call_cover` |
+
+**审计覆盖**：9 维度 finder（lot-conservation / premium-tail-budget / margin-model / settlement-expiry / execution-barriers / backtest-accounting / strategy-rules / live-state-targets / committed-strategy-state）。其中 5 维度 finder 因 429 中断无产出（premium-tail / execution-barriers / backtest-accounting / strategy-rules / live-state-targets），仍为下轮 backlog。存活的 margin / settlement / committed-strategy-state 三维度 + solo 复核的 lot-conservation 共产出上述 8 条（finder 已产出但 verifier 被 429 掐断的 lot-conservation「capacity rally」、committed-strategy-state「partial 丢权利金 / reconcile 漏释放 cover / expected_cashflow 恒等」均由主 Agent 独立 trace 确认）。
+
+**测试**（`tests/test_audit_round13.py`，10 用例，纪律：现状能过、修完即红）：C1 多头不计 MM；F1 OTM 交割费=0；L1 rally capacity 扣 matched；C2 `_wings_excluding_settled` 排除到期 wing；C3 confirmed 复用 / partial 不复用陈旧；C4 全量重建 premium；C5 分歧告警；L2 partial / 平仓释放 cover。
+
+**验证证据**：
+
+```text
+.venv/bin/python -m pytest        # 135 passed（+10 本轮）
+.venv/bin/ruff check .            # All checks passed!
+git diff --check                  # 无输出，退出码 0
+```
+
+**仍未解决 / 已知（非本轮新发现）**：
+
+- A6 / A10–A13 仍开（已知低）。
+- §0.10 遗留：funding/delivery 事件进 live ledger；完整 OrderIntent/Fill/Settlement 归约；orphan 交易所仓位自动重建 lot（L2 缓解了 reconcile 释放 cover，但未做 actual→lot 的反向重建）。
+- 5 个审计维度因账户 429 未跑（速率重置后可 `Workflow({scriptPath: ".claude_audit_workflow.js"})` 重跑；脚本本轮已更新：基线 117→125→135、CONTEXT 加入 B1/B2/P0-5 新代码、新增第 9 维度 `committed-strategy-state`）。
+- `_settle_expired_wings` 仍按「日」幂等（C2 修了 snapshot 复活路径，但未加跨日持久化 settled-set；当前 reconcile 安全网 + 本修复已封堵已知复活路径）。
+
+**建议下一步**：速率重置后补完 5 个未跑维度 → A6 / A10–A13 → 可选 orphan lot 反向重建 / 完整 event-sourcing。
+
+### 0.8 第十轮（2026-07-18）：对抗式深度审计第二轮 — 发现 B1/B2，确认 A1–A9 修复成立
+
+> **本轮只做审查、不改代码。** 8 维度对抗式审计工作流（`/.claude_audit_workflow.js`，每条 finding 3 视角 adversarial verifier + 综合阶段）。因账户 5 小时速率上限（**2026-07-18 19:28:56 重置**），只有 `margin-model` 维度跑完全流程；其余 7 维度的 finder/verifier 多数在 429 处失败，由主 Agent 用已加载上下文 **solo 补审 + 可达性 trace**。B1/B2 已在 §0.9 修复。
+
+**审查范围**：lot 守恒、premium/tail 预算与回滚会计、保证金模型、到期/交割时序、执行依赖屏障、回测会计、策略规则一致性、实盘状态对账——重点质疑 A1–A9 修复代码本身是否引入回归。
+
+**新发现（B 系列，排除已知 A1–A13）**：
+
+| 编号 | 严重度 | 位置 | 一句话 |
+|------|--------|------|--------|
+| B1 | 🔴 High | `models/margin.py:60-69` + `:84` | `__post_init__` volatile 分支用 `new_risk_limit_volatile==0.05` 当哨兵，但 `margin_config_from_dict` 默认 `min(volatile,0.05)` 恒为 0.05 → 只要 `max_mm_pct_volatile!=0.30` 就把 volatile 新风险门控静默改成 ceiling（连显式 `nrl_v:0.05` 都被覆盖；「调低 ceiling 到 0.25」反而把 gate 从 0.05 抬到 0.25）。波及回测定仓 **和** 实盘 `run_trade._projected_margin_allowed:346` 下单前 MM 闸门。 |
+| B2 | 🟠 Medium | `run_trade.py:391-422` | `_execute_live_target` 在 `perp_risk_increasing` 时**先**开 Perp、**后**跑期权 rebalance——与 A/B/C/D「先保护后开风险」相反。若同轮保护性期权腿（远期 Put wing）因 `min_order_value` 跳过/Phase B 部分成交/瞬时错误未成交，裸方向 Perp 挂到下次决策。 |
+
+**B1 实跑复现**（`.venv/bin/python`，同一张 90k short put @ spot 100k, volatile regime, equity 1.0）：
+
+| 配置 | ceiling | `new_risk_limit_volatile` 实际 | volatile 定仓 |
+|------|---------|------------------------------|--------------|
+| 默认 | 0.30 | 0.050 ✅ | 0.0000 张（正确挡住）|
+| 改 ceiling=0.40（显式 nrl_v=0.05）| 0.40 | **0.400** ❌ | 0.3200 张（8×）|
+| 改 ceiling=0.25（想更保守）| 0.25 | **0.250** ❌ | 0.2000 张（5×，方向反直觉）|
+| 改 ceiling=0.40（省略 nrl_v）| 0.40 | **0.400** ❌ | 0.3200 张 |
+
+修复方向：移除 `__post_init__` 的 volatile 分支，或用 `None` 显式哨兵替代魔数 0.05；并加「改 ceiling 后 gate 仍 ≤ 设计值」的回归测试（现状能过、修完即红）。
+
+**关键负结果（A1–A9 修复经对抗 trace 后成立，勿重复调研）**：
+
+- **lot 守恒**：`_has_leg(st,"P","weekly")` 保证同时 ≤1 个周 Put → `put_takeovers ≤1` → `basis_strike` 不会被多 lot 覆盖；新 lot 开仓要求 `pre_perp≤0` → 必先触发 `close_lots_when_perp_flat` → 同时仅 1 个 open lot → `matched>remaining` 无法持久。两个看似真实的 lot 假阳性（basis 覆盖、matched>remaining）均被守卫排除。
+- **结算时序**：`OptionQuote.expiration_utc`（`symbols.py:72-74`）永远回退到期日 08:00 UTC；A4 的 `_restamp_snapshot` + 09:00 决策使 settlement 在到期日当天正确触发，不提前/推迟。
+- **tail 原子性**：`_atomic_tail_decisions` 只处理 sell→buy 单向是对的——`is_opening_risk` 把 `buy_tail` 归为非 risk-increasing，risk manager 永不因 MM 单独拒绝 buy_tail，「buy 拒 sell 过」另一半本就不会发生。
+- **funding/会计**：`fees.perp_funding_btc` 的 `(rate_8h/8)*hours = rate_8h*3*elapsed_days` 正确，多头正费率付费符号对；回测 MTM（不计 cash）与 settlement（计 cash）无双重计入，NAV 会计自洽。
+
+**仍未解决 / 已知（非本轮新发现）**：
+
+- **P0-5**：MVP 已在 §0.10 落地（快照 committed strategy）；完整 event-sourcing / funding·settlement 入账仍开。
+- L3（low）：`_execute_live_target` 异常分支 `_actual_positions` 再失败时回退到陈旧 `actual`，partial 状态可能漏记已成交订单。
+- A6 / A10–A13 仍开（已知低）。
+
+**审计 backlog（速率重置后补完）**：7 个维度未完成对抗验证，可用 `Workflow({scriptPath: ".claude_audit_workflow.js", resumeFromRunId: "wf_0d274435-ad9"})` 重放缓存、只重跑失败部分。重点待覆盖：premium-tail 回滚会计（`_rollback_rejected_opens` 对称性更深查）、execution 屏障（`break on RuntimeError` 留下未对账订单）、strategy-rules（`_trim_wind_legs` + `_sell_drawdown_candidates` 同日 close/reopen，P1-4 是否仍存）、回测会计更深、settlement 双账本资金流。
+
+**建议实施顺序**（B1/B2/P0-5 MVP 已完成）：补完剩余 7 维度对抗审计 → A6 / A10–A13。
 
 ### 0.7 第九轮（2026-07-18）：历史数据包 + walk-forward
 
@@ -112,7 +248,7 @@ git diff --stat                # (empty)
 
 **建议实施顺序**：A1（lot 守恒，防裸空）→ A3+A9（`_execute_strategy_target` 回滚前置 + 扩展到 tail，一次改三条）→ A2 → A5 → A6 → A7 → A4 → low。每条配「现状能过、修完即红」的回归测试。
 
-**已驳回的怀疑**（验证机制有效，勿重复调研，见 §19.5）：perp 仓位「读小 10×」（Deribit inverse `size` 本就是 USD/base）；perp 用 `contracts` 而非 `amount`（二者官方可互换）；premium_cursor 越界（ledger 只追加）；回测 MTM 双计（逐日 trace 一致）。
+**已驳回的怀疑**（验证机制有效，勿重复调研，见 §19.5）：perp 仓位「读小 10×」（Deribit inverse `size` 本就是 USD/base）；perp 用 `contracts` 而非 `amount`（二者官方可互换）；premium_cursor 越界（ledger 只追加）；回测 MTM 双计（逐日 trace 一致）。第十轮追加驳回（见 §0.8）：多 lot `basis_strike` 覆盖（`_has_leg` 限单周 Put）；`matched>remaining` 持久违反（`pre_perp≤0`+`close_lots_when_perp_flat` 限单 open lot）；结算时序提前/推迟（`expiration_utc` 恒 08:00 UTC）；tail 原子性另一半（buy_tail 不被 MM 拒）；funding 8h×天数语义（`(rate_8h/8)*hours` 正确）。
 
 ---
 
@@ -1062,10 +1198,12 @@ git status --short
 你正在接手 /home/linus/Documents/crypto_options_trader。
 
 先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度。Phase 0–6、审计优先批（A1–A5/A7/A8）、
-§0.7 历史数据包 / walk-forward 已落地。§19 中 A6、A10–A13 仍为 backlog。
+§0.7 历史数据包 / walk-forward、§0.9 B1/B2、§0.10 P0-5 MVP、§0.11 第十三轮 C1–C5/F1/L1/L2 已落地。
+§19 中 A6、A10–A13 仍为 backlog；§0.11 列出 5 个因 429 未跑的审计维度。
 再执行 git status --short、git diff --stat、git diff --check。严禁 reset/checkout 覆盖用户修改。
 
-目标是 BTC inverse synthetic short-vol。可选深化：真历史链落盘、多 wing 账本、implied vs realized。
+优先：补完 5 个未跑审计维度（premium-tail / execution-barriers / backtest-accounting /
+strategy-rules / live-state-targets）→ A6/A10–A13 → 可选深化 live event-sourcing。
 不要连接主网，保持 `dry_run: true`。不要把 synthetic / smoke walk-forward 当作收益结论。
 每阶段跑全量 pytest、ruff、git diff --check。
 ```

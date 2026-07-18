@@ -112,7 +112,10 @@ class FeeSchedule:
             return 0.0
         raw = tier.option_delivery_rate * qty
         cap = tier.option_delivery_cap_pct * max(float(option_price_btc), 0.0) * qty
-        return min(raw, cap) if cap > 0 else raw
+        # cap 是「不超过 option value 的 X%」上界；OTM 时 option value=0 → cap=0 →
+        # 交割费应为 0（作废期权无交割）。旧 `else raw` 分支会对作废周权收 raw
+        # 且费用随 payoff 非单调（审计 F1）。
+        return min(raw, cap)
 
     def perp_trade_fee_btc(self, notional_btc: float, as_of: Any) -> float:
         tier = self.tier_for(as_of)

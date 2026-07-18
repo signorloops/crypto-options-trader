@@ -73,7 +73,8 @@ class LiveExecutionTest(unittest.TestCase):
         self.assertEqual(cfg["perp"]["contract_size_usd"], 10.0)
         self.assertEqual(perp.spec.contract_size_usd, 10.0)
 
-    def test_live_execution_opens_perp_before_option_when_exposure_increases(self) -> None:
+    def test_live_execution_opens_options_before_perp_when_exposure_increases(self) -> None:
+        """B2：风险增加时也必须先确认期权（含保护腿），再开 Perp。"""
         calls: list[str] = []
 
         class FakePerp:
@@ -105,7 +106,46 @@ class LiveExecutionTest(unittest.TestCase):
             )
 
         self.assertEqual(result, 0)
-        self.assertEqual(calls, ["perp", "options"])
+        self.assertEqual(calls, ["options", "perp"])
+
+    def test_live_execution_skips_risk_increasing_perp_when_options_fail(self) -> None:
+        """B2：期权未达标时不得开方向 Perp。"""
+        calls: list[str] = []
+
+        class FakePerp:
+            def execute_plan(self, *args, **kwargs):
+                calls.append("perp")
+                return {"orders": [{"order_id": "perp-1"}]}
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                calls.append("options")
+                return type(
+                    "Result",
+                    (),
+                    {"confirmed_order_ids": [], "confirmed_orders": [], "executed": False},
+                )()
+
+        target = {PERP_COL: 100.0, "BTC-260731-60000-P": 1.0}
+        with (
+            patch("run_trade._actual_positions", return_value={}),
+            patch("run_trade._persist_live_state"),
+        ):
+            result = _execute_live_target(
+                {"execution": {"rebalance_threshold": 0.1}},
+                rebalancer=FakeRebalancer(),
+                perp=FakePerp(),
+                option_target={"BTC-260731-60000-P": 1.0},
+                perp_plan={"target_contracts": 100.0},
+                target=target,
+                actual={},
+                decision_date="2026-07-10",
+                phase="put_takeover",
+                regime="volatile",
+            )
+
+        self.assertEqual(result, 1)
+        self.assertEqual(calls, ["options"])
 
     def test_live_cashflow_remains_cumulative_when_fill_audit_is_truncated(self) -> None:
         previous = LiveExecutionState(

@@ -377,6 +377,23 @@ def _settle_expired_wings(context: _TailContext, transition: _TailTransition) ->
         del transition.wings[side]
 
 
+def _wings_excluding_settled(
+    snapshot: dict[str, tuple[OptionQuote, float]],
+    date: pd.Timestamp,
+) -> dict[str, tuple[OptionQuote, float]]:
+    """tail 拒单整盘回滚 wings 快照时，排除当日已到期（已被 _settle_expired_wings
+    结算并删除）的 wing。
+
+    结算是真实经济事件，不应被 tail 交易拒单的整盘回滚复活——否则次日 _expiry_dte
+    恒为 0 会把同一笔交割重复结算（审计 C2）。仅回滚未到期 wing 到交易前状态。
+    """
+    return {
+        side: (quote, qty)
+        for side, (quote, qty) in snapshot.items()
+        if _expiry_dte(quote.expiry_str, date) != 0
+    }
+
+
 def _roll_expiring_wing(
     context: _TailContext,
     transition: _TailTransition,
@@ -824,6 +841,162 @@ def _journal_record(
     }
 
 
+@dataclass
+class ProposeLiveDayResult:
+    state: WheelState
+    wings: dict[str, tuple[OptionQuote, float]]
+    target_positions: dict[str, float]
+    phase: str
+    regime: str
+    journal_row: dict
+    premium_cursor: int
+
+
+def propose_live_day(
+    st: WheelState,
+    wings: dict[str, tuple[OptionQuote, float]],
+    *,
+    snap: OptionChainSnapshot,
+    spot: float,
+    iv_rank: float,
+    atm_iv: float | None,
+    regime: str,
+    cfg: dict,
+    date: pd.Timestamp,
+    price_history: pd.Series | None = None,
+    exec_book: PositionBook | None = None,
+    ledger: Ledger | None = None,
+    paper: PaperBroker | None = None,
+    risk: RiskManager | None = None,
+    premium_cursor: int = 0,
+) -> ProposeLiveDayResult:
+    """从 committed WheelState 推进单日目标（P0-5 实盘路径）。"""
+    wcfg = wheel_config_from_dict(cfg)
+    tcfg = _tail_config(cfg)
+    opt_size = wcfg.margin.contracts_per_leg if wcfg.margin else 1.0
+    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
+    ds = str(pd.Timestamp(date).date())
+    exec_book = exec_book if exec_book is not None else PositionBook()
+    ledger = ledger if ledger is not None else Ledger(initial_equity_btc=0.0)
+    paper = paper if paper is not None else PaperBroker()
+    risk = risk if risk is not None else RiskManager(strict=cfg.get("risk", {}).get("strict", True))
+
+    refreshed: dict[str, tuple[OptionQuote, float]] = {}
+    for side_key, (quote, qty) in wings.items():
+        refreshed[side_key] = (_refresh_option_quote(quote, snap, spot, date), qty)
+    wings = refreshed
+
+    primary, primary_qty, _ = _primary_wing(wings)
+    st, pos, wlogs, wactions = run_wheel_day(
+        st,
+        pd.Timestamp(date).normalize() + pd.Timedelta(hours=decision_hour_utc),
+        snap,
+        spot,
+        iv_rank,
+        wcfg,
+        regime=regime,
+        tail=primary,
+        tail_contracts=primary_qty,
+        price_history=price_history,
+        atm_iv=atm_iv,
+        return_actions=True,
+    )
+    structured_actions = list(wactions)
+    tlogs: list[str] = []
+
+    wings_snapshot = {k: (q, c) for k, (q, c) in wings.items()}
+    tail_result = _manage_tail(
+        st, wings, snap, spot, date, ds, opt_size, tcfg, cfg,
+    )
+    wings = tail_result.wings
+    side = tail_result.side
+    structured_actions.extend(tail_result.actions)
+    tlogs.extend(tail_result.logs)
+
+    pos, reduce_actions, reduce_logs, mm_btc, mm_pct, mm_limit = _apply_margin_controls(
+        st,
+        wings,
+        snap,
+        spot,
+        date,
+        ds,
+        opt_size,
+        wcfg,
+        regime,
+        cfg.get("risk", {}).get("strict", True),
+    )
+    structured_actions.extend(reduce_actions)
+    tlogs.extend(reduce_logs)
+
+    execution = _execute_strategy_target(
+        st=st,
+        pos=pos,
+        actions=structured_actions,
+        snap=snap,
+        spot=spot,
+        date=date,
+        ds=ds,
+        regime=regime,
+        mm_btc=mm_btc,
+        mm_pct=mm_pct,
+        mm_limit=mm_limit,
+        premium_cursor=premium_cursor,
+        ledger=ledger,
+        exec_book=exec_book,
+        risk=risk,
+        paper=paper,
+    )
+    if _tail_action_rejected(execution.decisions):
+        # 仅回滚未到期 wing；当日已结算（到期）的 wing 不得复活（审计 C2）
+        wings = _wings_excluding_settled(wings_snapshot, date)
+
+    equity_btc = wcfg.margin.equity_btc if wcfg.margin else 1.0
+    journal_row = _journal_record(
+        ds=ds,
+        st=st,
+        spot=spot,
+        iv=iv_rank,
+        atm_iv=atm_iv,
+        regime=regime,
+        equity_btc=equity_btc,
+        mm_btc=mm_btc,
+        mm_pct=mm_pct,
+        mm_limit=mm_limit,
+        premium_summary=execution.premium_summary,
+        actions=structured_actions,
+        intents=execution.intents,
+        decisions=execution.decisions,
+        side=side,
+        wings=wings,
+        date=date,
+        wheel_logs=wlogs,
+        tail_logs=tlogs,
+        positions=execution.executed_positions,
+    )
+    return ProposeLiveDayResult(
+        state=st,
+        wings=wings,
+        target_positions=dict(execution.executed_positions),
+        phase=st.phase.value,
+        regime=regime,
+        journal_row=journal_row,
+        premium_cursor=execution.premium_cursor,
+    )
+
+
+def seed_exec_book_from_strategy(
+    st: WheelState,
+    wings: dict[str, tuple[OptionQuote, float]],
+) -> PositionBook:
+    """用 committed 仓位播种纸面账本，使单日 propose 只对增量意图做风控。"""
+    book = PositionBook()
+    pos = wheel_positions(st)
+    _merge_wings(pos, wings)
+    for symbol, qty in pos.items():
+        book.set(symbol, qty)
+    return book
+
+
 def simulate_wheel_with_tail(
     snapshots: list,
     underlying_close: pd.DataFrame,
@@ -833,10 +1006,8 @@ def simulate_wheel_with_tail(
     cfg: dict,
     *,
     return_ledger: bool = False,
+    return_state: bool = False,
 ):
-    wcfg = wheel_config_from_dict(cfg)
-    tcfg = _tail_config(cfg)
-    opt_size = wcfg.margin.contracts_per_leg if wcfg.margin else 1.0
     col = underlying_close.columns[0]
     # 日频决策时刻：Deribit 08:00 UTC 交割之后（默认 09:00），到期腿在决策时
     # 已由交易所完成现金交割；早于 08:00 的决策时刻会把当日到期腿误判为未到期。
@@ -873,103 +1044,40 @@ def simulate_wheel_with_tail(
         atm_value = _series_value(iv_series, date, None)
         atm_iv = float(atm_value) if atm_value is not None else None
         regime = str(_series_value(regime_series, date, "normal"))
-        ds = str(date.date())
         price_hist = underlying_close[col].iloc[: i + 1]
 
-        refreshed: dict[str, tuple[OptionQuote, float]] = {}
-        for side_key, (quote, qty) in wings.items():
-            refreshed[side_key] = (_refresh_option_quote(quote, snap, spot, date), qty)
-        wings = refreshed
-
-        primary, primary_qty, _ = _primary_wing(wings)
-        st, pos, wlogs, wactions = run_wheel_day(
-            st, date + pd.Timedelta(hours=decision_hour_utc), snap, spot, iv, wcfg, regime=regime,
-            tail=primary, tail_contracts=primary_qty,
-            price_history=price_hist, atm_iv=atm_iv,
-            return_actions=True,
-        )
-        structured_actions = list(wactions)
-        tlogs: list[str] = []
-
-        # 快照：_manage_tail 在风控前 mutation；被拒时必须恢复（A3）
-        wings_snapshot = {k: (q, c) for k, (q, c) in wings.items()}
-        tail_result = _manage_tail(
-            st, wings, snap, spot, date, ds, opt_size, tcfg, cfg,
-        )
-        wings = tail_result.wings
-        side = tail_result.side
-        structured_actions.extend(tail_result.actions)
-        tlogs.extend(tail_result.logs)
-
-        pos, reduce_actions, reduce_logs, mm_btc, mm_pct, mm_limit = _apply_margin_controls(
+        day = propose_live_day(
             st,
             wings,
-            snap,
-            spot,
-            date,
-            ds,
-            opt_size,
-            wcfg,
-            regime,
-            cfg.get("risk", {}).get("strict", True),
-        )
-        structured_actions.extend(reduce_actions)
-        tlogs.extend(reduce_logs)
-
-        execution = _execute_strategy_target(
-            st=st,
-            pos=pos,
-            actions=structured_actions,
             snap=snap,
             spot=spot,
-            date=date,
-            ds=ds,
-            regime=regime,
-            mm_btc=mm_btc,
-            mm_pct=mm_pct,
-            mm_limit=mm_limit,
-            premium_cursor=premium_cursor,
-            ledger=strategy_ledger,
-            exec_book=exec_book,
-            risk=risk,
-            paper=paper,
-        )
-        if _tail_action_rejected(execution.decisions):
-            wings = wings_snapshot
-        premium_cursor = execution.premium_cursor
-        premium_summary = execution.premium_summary
-        intents = execution.intents
-        decisions = execution.decisions
-        executed_pos = execution.executed_positions
-        all_cols.update(executed_pos)
-        rows.append(executed_pos)
-        equity_btc = wcfg.margin.equity_btc if wcfg.margin else 1.0
-        journal.append(_journal_record(
-            ds=ds,
-            st=st,
-            spot=spot,
-            iv=iv,
+            iv_rank=iv,
             atm_iv=atm_iv,
             regime=regime,
-            equity_btc=equity_btc,
-            mm_btc=mm_btc,
-            mm_pct=mm_pct,
-            mm_limit=mm_limit,
-            premium_summary=premium_summary,
-            actions=structured_actions,
-            intents=intents,
-            decisions=decisions,
-            side=side,
-            wings=wings,
+            cfg=cfg,
             date=date,
-            wheel_logs=wlogs,
-            tail_logs=tlogs,
-            positions=executed_pos,
-        ))
+            price_history=price_hist,
+            exec_book=exec_book,
+            ledger=strategy_ledger,
+            paper=paper,
+            risk=risk,
+            premium_cursor=premium_cursor,
+        )
+        st = day.state
+        wings = day.wings
+        premium_cursor = day.premium_cursor
+        executed_pos = day.target_positions
+        all_cols.update(executed_pos)
+        rows.append(executed_pos)
+        journal.append(day.journal_row)
 
     columns = sorted(all_cols)
     data = [[row.get(c, 0.0) for c in columns] for row in rows]
     positions = pd.DataFrame(data, index=underlying_close.index, columns=columns)
+    if return_state and return_ledger:
+        return positions, journal, strategy_ledger, st, wings
+    if return_state:
+        return positions, journal, st, wings
     if return_ledger:
         return positions, journal, strategy_ledger
     return positions, journal
@@ -983,12 +1091,14 @@ def run_step3(
     cfg: dict | None = None,
     *,
     persist: bool = True,
-) -> tuple[pd.DataFrame, list[dict]]:
+    return_state: bool = False,
+):
     """运行 Wheel + 尾部套保模拟，返回 (positions, journal)。
 
     persist=True（离线研究默认）落盘 positions/strategy_ledger/wheel_journal；
     persist=False（实盘 run_trade）只计算目标，不覆盖研究产物。phase/regime 由
     调用方从返回的 journal 内存读取，避免依赖被实盘路径跳过写入的 journal 文件。
+    return_state=True 时额外返回最终 WheelState 与 wings（P0-5 冷启动 commit）。
     """
     cfg = cfg or load_config()
     if not FACTOR_PATH.exists():
@@ -998,7 +1108,7 @@ def run_step3(
     uc = cache["underlying_close"]
     factor_df = build_factor_frame(cache, cfg)
 
-    positions, journal, strategy_ledger = simulate_wheel_with_tail(
+    sim = simulate_wheel_with_tail(
         cache["snapshots"],
         uc,
         factor_df["iv_rank"],
@@ -1006,7 +1116,13 @@ def run_step3(
         factor_df["regime"],
         cfg,
         return_ledger=True,
+        return_state=return_state,
     )
+    if return_state:
+        positions, journal, strategy_ledger, final_st, final_wings = sim
+    else:
+        positions, journal, strategy_ledger = sim
+        final_st, final_wings = None, None
 
     if persist:
         ensure_output_dirs()
@@ -1021,6 +1137,8 @@ def run_step3(
         logger.info(f"策略事件账本: {STRATEGY_LEDGER_PATH}")
     if not journal:
         logger.warning("无交易日（cache 为空），跳过 step3 汇总")
+        if return_state:
+            return positions, journal, final_st or WheelState(), final_wings or {}
         return positions, journal
     last = journal[-1]
     logger.info(f"阶段: {last['phase']}")
@@ -1044,6 +1162,8 @@ def run_step3(
                 logger.info(f"  多 Perp {qty:.0f} 张 (≈{eq:.4f} BTC)")
             else:
                 logger.info(f"  {'卖' if qty < 0 else '买'} {abs(qty):.1f} 张 {sym}")
+    if return_state:
+        return positions, journal, final_st, final_wings
     return positions, journal
 
 

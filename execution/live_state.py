@@ -24,7 +24,10 @@ class LiveExecutionState:
     phase: str = ""
     regime: str = "normal"
     updated_at: str = ""
-    version: int = 1
+    # P0-5：committed WheelState + wings 快照；缺省 None = 冷启动 mark-replay。
+    strategy: dict | None = None
+    strategy_committed_at: str = ""
+    version: int = 2
 
     @classmethod
     def load(cls, path: Path = LIVE_STATE_PATH) -> "LiveExecutionState | None":

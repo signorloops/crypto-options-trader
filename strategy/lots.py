@@ -106,7 +106,12 @@ def call_cover_capacity_btc(
     open_lots = [lot for lot in lots if lot.status != "closed"]
     if open_lots:
         unmatched = sum(lot.unmatched_btc for lot in open_lots)
-        return min(unmatched, perp_btc)
+        # inverse perp 的 BTC 敞口随 spot 上涨而缩小（perp_btc = contracts*10/spot），
+        # 但 lot.matched_short_call_btc 按固定 BTC 记账不缩；必须从 perp_btc 扣减已
+        # 被占用的 matched，否则 rally 后新增卖 Call 会越过实际 perp 对冲量变裸 Call
+        # （审计 L1）。与无 lot 分支 max(0, perp_btc - matched) 对称。
+        matched = sum(max(0.0, lot.matched_short_call_btc) for lot in open_lots)
+        return max(0.0, min(unmatched, perp_btc - matched))
     matched = aggregate_short_contracts(shorts, "C") * option_contract_size_btc
     return max(0.0, perp_btc - matched)
 

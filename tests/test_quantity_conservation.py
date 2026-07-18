@@ -71,7 +71,12 @@ class QuantityConservationTest(unittest.TestCase):
         snap = OptionChainSnapshot("Synthetic", "BTC", now, [weekly_call, daily_call])
         cfg = WheelConfig(
             iv_rank_min=0.0,
-            margin=MarginConfig(max_mm_pct_volatile=100.0, min_contracts=0.1, contracts_per_leg=1.0),
+            margin=MarginConfig(
+                max_mm_pct_volatile=100.0,
+                new_risk_limit_volatile=100.0,
+                min_contracts=0.1,
+                contracts_per_leg=1.0,
+            ),
             perp_spec=SPEC,
             min_sell_premium_btc=0.0,
         )

@@ -52,21 +52,17 @@ class MarginConfig:
         return max(self.max_mm_pct_for(regime), self.emergency_reduce_limit)
 
     def __post_init__(self) -> None:
-        # 兼容测试/旧调用：只抬高 max_mm_pct_* 时同步 new_risk_limit，避免门控仍用默认 5%/10%。
+        # 兼容测试/旧调用：只抬高 max_mm_pct_calm 时同步 new_risk_limit_calm。
+        # 故意不对称处理 volatile：margin_config_from_dict 默认把
+        # new_risk_limit_volatile 设为 min(ceiling, 0.05)，若再用 0.05 当哨兵，
+        # 会在改 ceiling 时把显式/默认的 0.05 gate 静默抬到 ceiling（审计 B1）。
         default_calm = 0.10
-        default_volatile = 0.30
         default_new_calm = 0.10
-        default_new_volatile = 0.05
         if (
             self.max_mm_pct_calm != default_calm
             and self.new_risk_limit_calm == default_new_calm
         ):
             self.new_risk_limit_calm = self.max_mm_pct_calm
-        if (
-            self.max_mm_pct_volatile != default_volatile
-            and self.new_risk_limit_volatile == default_new_volatile
-        ):
-            self.new_risk_limit_volatile = self.max_mm_pct_volatile
 
 
 def margin_config_from_dict(cfg: dict) -> MarginConfig:
@@ -137,10 +133,6 @@ def _stress_core(quote: OptionQuote, spot: float, contracts: float, mc: MarginCo
     stressed = mark * price_mult * vega_mult
     per_contract = max(stressed, mark * 1.5) + mc.contingency_btc
     return per_contract * contracts
-
-
-def _long_option_mm(quote: OptionQuote, contracts: float) -> float:
-    return quote.mark * abs(contracts)
 
 
 def _tail_covers_short_put(short_put: OptionQuote, tail: OptionQuote | None) -> bool:
@@ -231,12 +223,11 @@ def estimate_span_lite_mm(
             )
         mm += leg_mm
 
-    if tail and tail_contracts > 0:
-        mm += _long_option_mm(tail, tail_contracts)
-    for long_q, long_c in extra_longs or ():
-        if long_q is not None and long_c > 0:
-            mm += _long_option_mm(long_q, long_c)
-
+    # 多头 tail / call-wing 是已付清资产：Deribit 对净多头期权收 0 维持保证金，
+    # 其 mark 已计入账户权益。把 mark 以正号累加进 MM 是把资产当负债（审计 C1）——
+    # 它会抬高 span 分量、压缩 mm_headroom_btc，使「为卖 Put 买的对冲反过来压低
+    # 卖 Put 定仓」5–30%（高 IV 捡尸体档位最严重）。多头的贬值风险已由
+    # scenario_shock_loss_btc 用到期 payoff 正确扣减（loss -= payoff*long_c）。
     return max(mm, 0.0)
 
 
