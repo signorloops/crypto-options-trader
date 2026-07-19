@@ -4,7 +4,7 @@
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三轮 C1–C5/F1/L1/L2（§0.11）+ 第十四轮 D1–D5（§0.12）** 已落地；A6/A10–A13、R1/R2（walk_forward/engine 残留）、2 个未跑审计维度与完整 event-sourcing 仍开。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三轮 C1–C5/F1/L1/L2（§0.11）+ 第十四轮 D1–D5（§0.12）+ 第十五轮 R1/R2（§0.13）** 已落地；A6/A10–A13、2 个未跑审计维度与完整 event-sourcing 仍开。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 
 ---
@@ -168,8 +168,8 @@ git diff --check                  # 无输出，退出码 0
 
 | 编号 | 严重度 | 位置 | 一句话 | 为何暂不修 |
 |------|--------|------|--------|-----------|
-| R1 | 🟠 Med | `backtest/walk_forward.py:177` | OOS 聚合把各折（每折 equity 从 initial 重置）pd.concat 当连续曲线算 CAGR/最大回撤；守卫 `"nav_btc" in columns` 是死代码（实际列是 `equity_btc`），折边界 1.10→1.0 跳变被当真实回撤、total_return 只取末折 | 仅 smoke 数据（§0.7 标 smoke_test）；修复需跨折复利链接 equity + 重算所有派生列，触及 metrics 路径，下轮专做 |
-| R2 | 🟡 Low-Med | `backtest/engine.py:233` | `_settle_expired_options` 无「已结算 symbol」去重守卫；若 target 跨到期日仍给该 symbol 非零目标 → 结算(归零)→rebalance 重开→次日再结算，无限循环累积 phantom payoff | 默认主链不触发（step3 在 rollover_dte=14 提前 roll）；引擎层守卫需持久 settled-set，属通用组件不变量缺口 |
+| R1 | 🟠 Med | `backtest/walk_forward.py:177` | OOS 聚合把各折（每折 equity 从 initial 重置）pd.concat 当连续曲线算 CAGR/最大回撤；守卫 `"nav_btc" in columns` 是死代码（实际列是 `equity_btc`），折边界 1.10→1.0 跳变被当真实回撤、total_return 只取末折 | **已在 §0.13 修复** |
+| R2 | 🟡 Low-Med | `backtest/engine.py:233` | `_settle_expired_options` 无「已结算 symbol」去重守卫；若 target 跨到期日仍给该 symbol 非零目标 → 结算(归零)→rebalance 重开→次日再结算，无限循环累积 phantom payoff | **已在 §0.13 修复** |
 
 **测试**（`tests/test_audit_round14.py`，5 用例，现状能过-修完即红）：D1 不截断 fills、D2 buy 跨档重选 tick、D3 entry_mark 全量、D4 部分成交取消后记录、D5 非空 MM<=0 fail-closed。另更新 `tests/test_live_execution.py` 旧截断断言为不截断。
 
@@ -184,11 +184,41 @@ git diff --check                  # 无输出，退出码 0
 **仍未解决 / 已知**：
 
 - A6 / A10–A13 仍开（已知低）。
-- R1（walk_forward OOS 失真）、R2（engine re-settlement）确认成立但本轮未修（见上表）。
+- R1 / R2 已在 §0.13 修复。
 - 2 个审计维度（premium-tail、strategy-rules）finder 因 429 无产出；下轮速率重置后 `Workflow({scriptPath: ".claude_audit_round14.js"})` 重跑。
 - 综合阶段 missed_areas（7 条，下轮深挖）：C1 删除多头 MM 后 shock/unit_mm 是否失真、F1 `min(raw,cap)` 边界、L1 多 lot/matched 跨 lot 边界、C2 `_wings_excluding_settled` 到期日当天 vs 次日边界、reconcile 每次重建 premium 销毁 ledger 历史 reason/date、release_call_cover 与 close_lots_when_perp_flat 顺序、perp 执行器是否存在同类 grid 选档缺陷。
 
-**建议下一步**：补完 2 个未跑维度 → R1（walk_forward 跨折复利）→ R2（engine settled-set 守卫）→ A6/A10–A13。
+**建议下一步**：补完 2 个未跑维度 → A6/A10–A13 → 可选深化 live event-sourcing。
+
+### 0.13 第十五轮（2026-07-19）：修复 §0.12 残留 R1 / R2
+
+> 接手 Agent 独立复现确认 §0.12 残留 R1/R2 成立后实施；D1–D5 已在 `aa85c98` 落地，本轮不重做。
+
+**R1（Medium）— `backtest/walk_forward.py`**：`"nav_btc" in columns` 守卫为死代码（引擎列名是 `equity_btc`）。各折从 `initial` 重置后裸 `pd.concat` → 折边界假回撤、`total_return` 只取末折。新增 `_link_oos_equity`：按各折 `strategy_return` 跨折复利链接并重算 `equity_btc` / `daily_pnl` / `cumulative_*`。
+
+**R2（Low-Med）— `backtest/engine.py`**：`_settle_expired_options` 无 settled-set；target 跨到期日仍非零时实测结算 2 次、phantom payoff 翻倍。引入持久 `settled_ids`；rebalance 对已到期/已结算合约强制 `desired=0`（禁止 reopen）。
+
+**复现（修前）**：
+
+| 项 | 修前 | 修后 |
+|----|------|------|
+| R1 两折 +10% / +5% 裸 concat `max_dd` | ≈ −8.2%（假） | ≥ 0 |
+| R1 `total_return` | 0.05（末折） | 0.155（复利） |
+| R2 跨到期非零 target 结算次数 | 2 | 1 |
+
+**测试**（`tests/test_audit_round15_r1_r2.py`，2 用例）：R1 跨折复利；R2 不重复结算且到期后仓位归零。
+
+**验证证据**：
+
+```text
+.venv/bin/python -m pytest        # 142 passed（+2 本轮）
+.venv/bin/ruff check .            # All checks passed!
+git diff --check                  # 无输出，退出码 0
+```
+
+**仍未解决 / 已知**：A6 / A10–A13；premium-tail / strategy-rules 两维度未跑；完整 event-sourcing。
+
+**建议下一步**：补完 2 个未跑审计维度 → A6/A10–A13。
 
 ### 0.8 第十轮（2026-07-18）：对抗式深度审计第二轮 — 发现 B1/B2，确认 A1–A9 修复成立
 
@@ -1241,11 +1271,12 @@ git status --short
 
 先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度。Phase 0–6、审计优先批（A1–A5/A7/A8）、
 §0.7 历史数据包 / walk-forward、§0.9 B1/B2、§0.10 P0-5 MVP、§0.11 第十三轮 C1–C5/F1/L1/L2、
-§0.12 第十四轮 D1–D5 已落地。§19 中 A6、A10–A13 仍为 backlog；§0.12 列出 R1/R2 残留与 2 个因 429 未跑维度。
+§0.12 第十四轮 D1–D5、§0.13 第十五轮 R1/R2 已落地。§19 中 A6、A10–A13 仍为 backlog；
+§0.12 列出 2 个因 429 未跑维度（premium-tail / strategy-rules）。
 再执行 git status --short、git diff --stat、git diff --check。严禁 reset/checkout 覆盖用户修改。
 
-优先：补完 2 个未跑审计维度（premium-tail / strategy-rules）→ R1（walk_forward 跨折复利）→
-R2（engine settled-set 守卫）→ A6/A10–A13 → 可选深化 live event-sourcing。
+优先：补完 2 个未跑审计维度（premium-tail / strategy-rules）→ A6/A10–A13 →
+可选深化 live event-sourcing。
 不要连接主网，保持 `dry_run: true`。不要把 synthetic / smoke walk-forward 当作收益结论。
 每阶段跑全量 pytest、ruff、git diff --check。
 ```

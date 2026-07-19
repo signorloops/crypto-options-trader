@@ -132,6 +132,55 @@ def _run_fold_backtest(
     return pnl, report
 
 
+def _link_oos_equity(
+    oos_parts: list[pd.DataFrame],
+    *,
+    initial: float,
+) -> pd.DataFrame:
+    """将各折 OOS equity 按日收益跨折复利链接（审计 R1）。
+
+    每折回测从 ``initial`` 重置起步；直接 ``pd.concat`` 会在折边界制造
+    ``1.10→1.0`` 假回撤，且 ``cumulative_return`` 只反映末折。此处用各折
+    ``strategy_return``（缺省则从折内 equity 相对 ``initial`` 还原）连续复利，
+    并重算 ``equity_btc`` / ``daily_pnl`` / ``cumulative_*``。
+    """
+    if not oos_parts:
+        return pd.DataFrame()
+    out_parts: list[pd.DataFrame] = []
+    equity = float(initial)
+    for part in oos_parts:
+        if part is None or part.empty or "equity_btc" not in part.columns:
+            continue
+        p = part.copy()
+        if "strategy_return" in p.columns:
+            rets = [float(x) for x in p["strategy_return"].fillna(0.0).tolist()]
+        else:
+            prev = float(initial)
+            rets = []
+            for value in p["equity_btc"].astype(float).tolist():
+                value = float(value)
+                rets.append((value - prev) / prev if abs(prev) > 1e-12 else 0.0)
+                prev = value
+        new_eq: list[float] = []
+        new_pnl: list[float] = []
+        for ret in rets:
+            prev = equity
+            equity = prev * (1.0 + float(ret))
+            new_eq.append(equity)
+            new_pnl.append(equity - prev)
+        p["equity_btc"] = new_eq
+        p["daily_pnl"] = new_pnl
+        p["strategy_return"] = rets
+        p["cumulative_pnl"] = p["equity_btc"] - float(initial)
+        p["cumulative_return"] = (
+            p["cumulative_pnl"] / float(initial) if initial > 0 else 0.0
+        )
+        out_parts.append(p)
+    if not out_parts:
+        return pd.DataFrame()
+    return pd.concat(out_parts).sort_index()
+
+
 def run_walk_forward(
     bundle: HistoricalMarketBundle,
     cfg: dict,
@@ -173,17 +222,14 @@ def run_walk_forward(
             part["fold_id"] = fold.fold_id
             oos_parts.append(part)
 
-    oos_pnl = pd.concat(oos_parts).sort_index() if oos_parts else pd.DataFrame()
-    if not oos_pnl.empty and "nav_btc" in oos_pnl.columns:
-        # 拼接 OOS 段时重算累计列，避免折间跳变
-        initial = float(cfg.get("account", {}).get("equity_btc", 1.0))
-        oos_pnl = oos_pnl.copy()
-        oos_pnl["cumulative_pnl"] = oos_pnl["nav_btc"] - initial
+    initial = float(cfg.get("account", {}).get("equity_btc", 1.0))
+    # 跨折复利链接（审计 R1）：勿裸 concat 各折从 initial 重置的 equity 曲线
+    oos_pnl = _link_oos_equity(oos_parts, initial=initial)
     spot_oos = bundle.underlying_close.iloc[:, 0].reindex(oos_pnl.index).ffill() if not oos_pnl.empty else pd.Series(dtype=float)
     aggregate = build_performance_report(
         oos_pnl if not oos_pnl.empty else pd.DataFrame(),
         spot_oos,
-        initial_equity_btc=float(cfg.get("account", {}).get("equity_btc", 1.0)),
+        initial_equity_btc=initial,
         data_source=bundle.source,
     )
     return WalkForwardResult(

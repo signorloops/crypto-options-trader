@@ -91,6 +91,9 @@ class BacktestEngine:
 
         ledger = Ledger(initial_equity_btc=self.initial_equity_btc)
         book = PositionBook()
+        # 已结算 event id（symbol|expiry）：防止 target 跨到期日仍非零时
+        # 结算→重开→再结算累积 phantom payoff（审计 R2）
+        settled_ids: set[str] = set()
         rows: list[dict[str, float]] = []
         prev_marks: pd.Series | None = None
         prev_spot: float | None = None
@@ -103,14 +106,21 @@ class BacktestEngine:
             curr_spot = float(spot.loc[date]) if pd.notna(spot.loc[date]) else 0.0
 
             # 独立 settlement 扫描先行：任何仍持有但已过交割时刻的期权先入账
-            # settlement ledger（幂等，仓位归零后不会重复结算），再做 MTM/调仓。
+            # settlement ledger（settled_ids 幂等），再做 MTM/调仓。
             row_ts = pd.Timestamp(date)
             decision_ts = (
                 row_ts if row_ts != row_ts.normalize()
                 else row_ts + pd.Timedelta(hours=self.decision_hour_utc)
             )
             self._settle_expired_options(
-                ledger, book, date_str, decision_ts, delivery_prices, raw_spot, curr_spot,
+                ledger,
+                book,
+                date_str,
+                decision_ts,
+                delivery_prices,
+                raw_spot,
+                curr_spot,
+                settled_ids,
             )
 
             opt_pnl = self._record_option_mtm(ledger, book, date_str, prev_marks, curr_marks)
@@ -135,7 +145,16 @@ class BacktestEngine:
             )
 
             nav_before_rebalance = self._nav(ledger, book, curr_marks)
-            self._rebalance_options(ledger, book, date_str, target, curr_marks, opt_cols)
+            self._rebalance_options(
+                ledger,
+                book,
+                date_str,
+                target,
+                curr_marks,
+                opt_cols,
+                decision_ts=decision_ts,
+                settled_ids=settled_ids,
+            )
             self._rebalance_perp(ledger, book, date_str, target, curr_spot)
             gross = self._gross_exposure(book, curr_marks, curr_spot)
             nav = self._nav(ledger, book, curr_marks)
@@ -224,17 +243,21 @@ class BacktestEngine:
         delivery_prices: dict[str, float] | pd.Series | None,
         raw_spot: pd.Series | None,
         curr_spot: float,
+        settled_ids: set[str],
     ) -> None:
         """扫描所有仍持有但已过交割时刻的期权，入账 settlement ledger event。
 
         到期是显式账本事件，不能靠「目标仓位不再出现该 symbol」隐式处理；
-        结算后仓位归零，迟到/重复行情不会造成二次结算（幂等）。
+        ``settled_ids`` 保证同一 ``settlement_event_id`` 只结算一次（审计 R2）。
         """
         for symbol, qty in list(book.to_dict().items()):
             if symbol == self.perp_col or qty == 0:
                 continue
             parsed = parse_option_symbol(symbol)
             if parsed is None:
+                continue
+            event_id = f"{symbol}|{parsed.expiry_str}"
+            if event_id in settled_ids:
                 continue
             expiration = expiry_timestamp_utc(parsed.expiry_str)
             if not settlement_due(expiration, decision_ts):
@@ -251,6 +274,7 @@ class BacktestEngine:
             )
             cashflow = qty * payoff - delivery_fee  # long 收、short 付；交割费恒为成本
             position_after = book.apply_delta(symbol, -qty)
+            settled_ids.add(event_id)
             ledger.record(LedgerEvent(
                 date=date,
                 event_type=EventType.OPTION_SETTLEMENT,
@@ -269,7 +293,7 @@ class BacktestEngine:
                     "delivery_price_proxy": is_proxy,
                     "delivery_fee_btc": delivery_fee,
                     "is_daily_expiry": is_daily_option_expiry(parsed.expiry_str),
-                    "settlement_event_id": f"{symbol}|{parsed.expiry_str}",
+                    "settlement_event_id": event_id,
                 },
             ))
 
@@ -383,9 +407,15 @@ class BacktestEngine:
         target: pd.Series,
         marks: pd.Series,
         opt_cols: list[str],
+        *,
+        decision_ts: pd.Timestamp,
+        settled_ids: set[str],
     ) -> None:
         for symbol in opt_cols:
             desired = float(target.get(symbol, 0.0))
+            # 已到期或已结算的合约禁止 reopen（审计 R2）：只允许归零/保持零
+            if self._option_past_settlement(symbol, decision_ts, settled_ids):
+                desired = 0.0
             current = book.get(symbol)
             delta = desired - current
             if abs(delta) < 1e-12:
@@ -415,6 +445,20 @@ class BacktestEngine:
                     "slippage_pct": self.option_slippage_pct,
                 },
             ))
+
+    def _option_past_settlement(
+        self,
+        symbol: str,
+        decision_ts: pd.Timestamp,
+        settled_ids: set[str],
+    ) -> bool:
+        parsed = parse_option_symbol(symbol)
+        if parsed is None:
+            return False
+        event_id = f"{symbol}|{parsed.expiry_str}"
+        if event_id in settled_ids:
+            return True
+        return settlement_due(expiry_timestamp_utc(parsed.expiry_str), decision_ts)
 
     def _rebalance_perp(
         self,
