@@ -16,7 +16,28 @@ class OrderNotConfirmed(RuntimeError):
     the whole multi-leg rebalance — the 'filled or cancelled' contract is already
     satisfied (we cancelled). A RuntimeError subclass for back-compat with
     ``except RuntimeError`` callers that have not been updated.
+
+    partial_fill: 取消前已成交的部分量（dict 或 None）。限价单部分成交后超时取消时，
+    真实成交已落地（持仓已变），调用方必须记录以免权利金/entry_mark 丢失（审计 D4）。
     """
+
+    def __init__(self, msg: str, *, partial_fill: dict | None = None) -> None:
+        super().__init__(msg)
+        self.partial_fill = partial_fill
+
+
+def _capture_partial_fill(rest, order_id: Any) -> dict | None:
+    """取消后 best-effort 取最终订单状态，提取已成交部分量。失败返回 None。"""
+    try:
+        st = rest.private_get("private/get_order_state", {"order_id": order_id}) or {}
+    except RuntimeError:
+        return None
+    return {
+        "order_id": str(order_id),
+        "order_state": str(st.get("order_state", "")),
+        "filled_amount": float(st.get("filled_amount", 0.0) or 0.0),
+        "average_price": float(st.get("average_price", st.get("price", 0.0)) or 0.0),
+    }
 
 
 def _try_cancel(rest, order_id: Any) -> None:
@@ -113,7 +134,8 @@ def wait_for_order_fill(
             if poll_errors >= poll_error_retries:
                 _try_cancel(rest, order_id)
                 raise OrderNotConfirmed(
-                    f"订单 {order_id} 轮询连续 {poll_errors} 次失败，已尝试取消；成交状态未确认"
+                    f"订单 {order_id} 轮询连续 {poll_errors} 次失败，已尝试取消；成交状态未确认",
+                    partial_fill=_capture_partial_fill(rest, order_id),
                 )
             continue
         poll_errors = 0
@@ -125,4 +147,7 @@ def wait_for_order_fill(
 
     if cancel_on_timeout:
         _try_cancel(rest, order_id)
-    raise OrderNotConfirmed(f"订单 {order_id} 在 {timeout_seconds:g}s 内未成交")
+    raise OrderNotConfirmed(
+        f"订单 {order_id} 在 {timeout_seconds:g}s 内未成交",
+        partial_fill=_capture_partial_fill(rest, order_id) if cancel_on_timeout else None,
+    )

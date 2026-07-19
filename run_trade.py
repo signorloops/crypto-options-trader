@@ -208,7 +208,12 @@ def _persist_live_state(
     previous = LiveExecutionState.load()
     existing_fills = list(previous.fills) if previous else []
     new_fills = _new_unique_fills(existing_fills, fills or [])
-    all_fills = (existing_fills + new_fills)[-1000:]
+    # 不截断 fills（审计 D1/cluster 1，C4 回归根因）：reconcile 从 all_fills 重建
+    # premium，gross_option_cashflow_btc 却无界累加；若 previous.fills 被 [-1000:]
+    # 截断而 gross 不截，二者永久偏离 → committed premium 系统性低估、尾部预算被压低。
+    # premium.ledger 本就随成交无界增长，截断 fills 只造成口径不一致。正式长跑部署应
+    # 改为独立的成交事件账本 + 定期压缩，而非此处截断。
+    all_fills = existing_fills + new_fills
     previous_cashflow = previous.gross_option_cashflow_btc if previous else 0.0
     option_cashflow = previous_cashflow + _option_cashflow(new_fills)
 
@@ -446,6 +451,19 @@ def _projected_margin_allowed(
     )
     if projected_mm is None:
         message = "无法取得 Deribit 目标组合 projected maintenance margin"
+        if execute:
+            logger.warning(f"{message}，拒绝执行")
+            return False
+        logger.warning(f"警告: {message}")
+        return True
+
+    # 非空组合却返回 <=0：API 异常（rate-limit 截断 / simulated_positions 未识别 / 接口 bug），
+    # 不得放行（审计 D5）——否则真实高 MM 组合越过上限被静默执行。
+    # 带 divergence 容差的 portfolio_mm_btc（deribit/portfolio_margin.py）是独立防线但
+    # 本调用点无 strategy shorts/tail 上下文，此处先做下界合理性 fail-closed。
+    target_has_positions = any(abs(float(v)) > 1e-9 for v in target.values())
+    if target_has_positions and projected_mm <= 0:
+        message = "目标组合非空但 projected MM<=0（疑似 API 异常）"
         if execute:
             logger.warning(f"{message}，拒绝执行")
             return False

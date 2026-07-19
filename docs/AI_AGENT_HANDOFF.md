@@ -4,7 +4,7 @@
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三轮对抗审计 C1–C5/F1/L1/L2（§0.11）** 已落地；A6/A10–A13、5 个未跑审计维度与完整 event-sourcing 仍开。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三轮 C1–C5/F1/L1/L2（§0.11）+ 第十四轮 D1–D5（§0.12）** 已落地；A6/A10–A13、R1/R2（walk_forward/engine 残留）、2 个未跑审计维度与完整 event-sourcing 仍开。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 
 ---
@@ -147,6 +147,48 @@ git diff --check                  # 无输出，退出码 0
 - `_settle_expired_wings` 仍按「日」幂等（C2 修了 snapshot 复活路径，但未加跨日持久化 settled-set；当前 reconcile 安全网 + 本修复已封堵已知复活路径）。
 
 **建议下一步**：速率重置后补完 5 个未跑维度 → A6 / A10–A13 → 可选 orphan lot 反向重建 / 完整 event-sourcing。
+
+### 0.12 第十四轮（2026-07-19）：对抗式深审第四轮 — 补审 5 维度 + 回归复核，发现并修复 D1–D5
+
+> 续跑专项工作流 `.claude_audit_round14.js`（5 个上轮 429 未跑维度 + 第 6 维「round13-fixes 回归对抗」）。账户 429 在 verify 后半段再次出现（34 agents，18 完成 / 16 error），综合阶段存活 4 条 finding（合 3 cluster）；finder 已产出但 verifier 未达 ≥2 票的另有 4 条，由主 Agent **solo trace 全部确认**，其中 2 条本轮修复、2 条记为残留。工作区增量编辑。
+
+**本轮新发现并修复（D 系列，排除已修 A1–A13/B1/B2/C1–C5/F1/L1/L2）**：
+
+| 编号 | 严重度 | 位置 | 一句话 | 修复 |
+|------|--------|------|--------|------|
+| D1 | 🟠 Med | `run_trade.py:211` | `_persist_live_state` 把 fills 截到 `[-1000:]`，但 `gross_option_cashflow_btc` 无界累加；C4 让 reconcile 从 all_fills 重建 premium → 二者永久偏离、committed premium 系统性低估、尾部预算被压低（**C4 修复引入的回归**） | 移除截断（premium.ledger 本就无界，截 fills 只造口径不一致）；更新 `test_live_execution` 旧断言 |
+| D2 | 🟠 Med | `deribit/executor.py:253,211` | `_instrument_rules(symbol, mid)` 按 mid 选 tick，但 `_round_price` 作用在 offset 后的限价；buy 跨 tick 档（真实 BTC 期权 >=0.005 用 0.0005）时生成非 grid 价被 Deribit 10043 拒单 → break 中止整轮 | 拆 `_instrument_rules` 返回原始 info + `_select_tick(info,price)`；按最终限价重选档并自洽取整（≤2 次收敛） |
+| D3 | 🟢 Low | `execution/strategy_state.py:288` | reconcile 的 entry_mark 只从 `new_fills` 取 VWAP；C3 让 partial→retry 保留当日腿，但该腿成交在 partial 期间已落 all_fills（本轮 new_fills 空）→ entry_mark 残留 paper snap mark（**C3/C4 兄弟回归**） | vwaps 改用 `effective_fills`（与 premium 同源） |
+| D4 | 🔴 High | `execution/orders.py` + `deribit/executor.py:556` | `wait_for_order_fill` 超时取消后 raise `OrderNotConfirmed` 不返回部分成交；handler 只 continue → 取消前已部分成交（限价 OTM 期权常见路径）从 confirmed_orders 丢失 → 权利金与 entry_mark 永久偏离 | `OrderNotConfirmed` 携带 `partial_fill`；`_capture_partial_fill` 取消后取终态；handler 记录部分成交 |
+| D5 | 🟠 Med | `run_trade.py:_projected_margin_allowed` | 实盘 MM 闸门直接用 `simulate_portfolio_mm` 原始返回，非空组合却得 <=0（API 异常：rate-limit 截断/simulated_positions 未识别）时 `projected_pct=0<=limit` 直接放行；带 divergence 容差的 `portfolio_mm_btc` 生产零调用（死代码） | 非空组合 projected_mm<=0 → fail-closed（execute 拒绝 / plan 告警） |
+
+**审计覆盖**：6 维度（premium-tail / execution-barriers / backtest-accounting / strategy-rules / live-state-targets / round13-fixes-regression）。其中 premium-tail、strategy-rules 两维度 finder 仍因 429 无产出，留待下轮。
+
+**solo 复核确认但本轮记为残留（未改代码，根因清晰、优先级低于 live 路径）**：
+
+| 编号 | 严重度 | 位置 | 一句话 | 为何暂不修 |
+|------|--------|------|--------|-----------|
+| R1 | 🟠 Med | `backtest/walk_forward.py:177` | OOS 聚合把各折（每折 equity 从 initial 重置）pd.concat 当连续曲线算 CAGR/最大回撤；守卫 `"nav_btc" in columns` 是死代码（实际列是 `equity_btc`），折边界 1.10→1.0 跳变被当真实回撤、total_return 只取末折 | 仅 smoke 数据（§0.7 标 smoke_test）；修复需跨折复利链接 equity + 重算所有派生列，触及 metrics 路径，下轮专做 |
+| R2 | 🟡 Low-Med | `backtest/engine.py:233` | `_settle_expired_options` 无「已结算 symbol」去重守卫；若 target 跨到期日仍给该 symbol 非零目标 → 结算(归零)→rebalance 重开→次日再结算，无限循环累积 phantom payoff | 默认主链不触发（step3 在 rollover_dte=14 提前 roll）；引擎层守卫需持久 settled-set，属通用组件不变量缺口 |
+
+**测试**（`tests/test_audit_round14.py`，5 用例，现状能过-修完即红）：D1 不截断 fills、D2 buy 跨档重选 tick、D3 entry_mark 全量、D4 部分成交取消后记录、D5 非空 MM<=0 fail-closed。另更新 `tests/test_live_execution.py` 旧截断断言为不截断。
+
+**验证证据**：
+
+```text
+.venv/bin/python -m pytest        # 140 passed（+5 本轮）
+.venv/bin/ruff check .            # All checks passed!
+git diff --check                  # 无输出，退出码 0
+```
+
+**仍未解决 / 已知**：
+
+- A6 / A10–A13 仍开（已知低）。
+- R1（walk_forward OOS 失真）、R2（engine re-settlement）确认成立但本轮未修（见上表）。
+- 2 个审计维度（premium-tail、strategy-rules）finder 因 429 无产出；下轮速率重置后 `Workflow({scriptPath: ".claude_audit_round14.js"})` 重跑。
+- 综合阶段 missed_areas（7 条，下轮深挖）：C1 删除多头 MM 后 shock/unit_mm 是否失真、F1 `min(raw,cap)` 边界、L1 多 lot/matched 跨 lot 边界、C2 `_wings_excluding_settled` 到期日当天 vs 次日边界、reconcile 每次重建 premium 销毁 ledger 历史 reason/date、release_call_cover 与 close_lots_when_perp_flat 顺序、perp 执行器是否存在同类 grid 选档缺陷。
+
+**建议下一步**：补完 2 个未跑维度 → R1（walk_forward 跨折复利）→ R2（engine settled-set 守卫）→ A6/A10–A13。
 
 ### 0.8 第十轮（2026-07-18）：对抗式深度审计第二轮 — 发现 B1/B2，确认 A1–A9 修复成立
 
@@ -1198,12 +1240,12 @@ git status --short
 你正在接手 /home/linus/Documents/crypto_options_trader。
 
 先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度。Phase 0–6、审计优先批（A1–A5/A7/A8）、
-§0.7 历史数据包 / walk-forward、§0.9 B1/B2、§0.10 P0-5 MVP、§0.11 第十三轮 C1–C5/F1/L1/L2 已落地。
-§19 中 A6、A10–A13 仍为 backlog；§0.11 列出 5 个因 429 未跑的审计维度。
+§0.7 历史数据包 / walk-forward、§0.9 B1/B2、§0.10 P0-5 MVP、§0.11 第十三轮 C1–C5/F1/L1/L2、
+§0.12 第十四轮 D1–D5 已落地。§19 中 A6、A10–A13 仍为 backlog；§0.12 列出 R1/R2 残留与 2 个因 429 未跑维度。
 再执行 git status --short、git diff --stat、git diff --check。严禁 reset/checkout 覆盖用户修改。
 
-优先：补完 5 个未跑审计维度（premium-tail / execution-barriers / backtest-accounting /
-strategy-rules / live-state-targets）→ A6/A10–A13 → 可选深化 live event-sourcing。
+优先：补完 2 个未跑审计维度（premium-tail / strategy-rules）→ R1（walk_forward 跨折复利）→
+R2（engine settled-set 守卫）→ A6/A10–A13 → 可选深化 live event-sourcing。
 不要连接主网，保持 `dry_run: true`。不要把 synthetic / smoke walk-forward 当作收益结论。
 每阶段跑全量 pytest、ruff、git diff --check。
 ```

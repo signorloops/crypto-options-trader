@@ -285,7 +285,11 @@ def reconcile_strategy_to_actual(
     """
     st = copy.deepcopy(st)
     wings = {side: (quote, qty) for side, (quote, qty) in wings.items()}
-    vwaps = _fill_vwap_by_instrument(new_fills)
+    # entry_mark 与 premium 同源：都用全量 fills（审计 D3/cluster 3，C3/C4 兄弟回归）。
+    # C3 让 partial→confirmed retry 保留当日腿，但该腿成交在 partial 期间已落入 all_fills
+    # （本轮 new_fills 为空）；若 vwaps 只看 new_fills，entry_mark 会残留 paper snap mark。
+    effective_fills = all_fills if all_fills is not None else new_fills
+    vwaps = _fill_vwap_by_instrument(effective_fills)
 
     prev_entry: dict[str, float] = {}
     if previous_strategy:
@@ -335,7 +339,6 @@ def reconcile_strategy_to_actual(
         close_lots_when_perp_flat(st.lots)
         st.basis_strike = 0.0
 
-    effective_fills = all_fills if all_fills is not None else new_fills
     apply_fills_to_premium(st.premium, effective_fills, date=decision_date)
     # expected_cashflow 为总余额口径：与从 all_fills 重建的 premium 交叉校验。
     # 旧实现 net 与 expected_cf 同公式同输入恒等 → 永不告警（虚假安全感，审计 C5）。

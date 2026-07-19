@@ -147,7 +147,10 @@ class LiveExecutionTest(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertEqual(calls, ["options"])
 
-    def test_live_cashflow_remains_cumulative_when_fill_audit_is_truncated(self) -> None:
+    def test_live_fills_not_truncated_and_cashflow_cumulative(self) -> None:
+        # fills 不得截断（审计 D1/cluster 1，C4 回归根因）：reconcile 从 all_fills 重建
+        # premium，gross 却无界累加；截断 fills 会让二者永久偏离、committed premium 低估。
+        # 但 gross_option_cashflow_btc 必须保持累计（不受 fills 列表长度影响）。
         previous = LiveExecutionState(
             gross_option_cashflow_btc=5.0,
             fills=[{"order_id": f"old-{index}"} for index in range(1000)],
@@ -175,7 +178,8 @@ class LiveExecutionTest(unittest.TestCase):
                 regime="normal",
             )
 
-        self.assertEqual(len(captured[0].fills), 1000)
+        # 不截断：1000 旧 + 1 新去重 = 1001
+        self.assertEqual(len(captured[0].fills), 1001)
         self.assertAlmostEqual(captured[0].gross_option_cashflow_btc, 5.2)
 
     def test_live_execution_lock_rejects_a_concurrent_process(self) -> None:

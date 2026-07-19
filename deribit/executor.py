@@ -127,7 +127,8 @@ class OptionsRebalancer:
             return (bid + ask) / 2
         return mark
 
-    def _instrument_rules(self, instrument: str, price: float) -> tuple[float, float]:
+    def _instrument_rules(self, instrument: str) -> tuple[float, dict]:
+        """取合约最小下单量与 tick 分档原始信息（含 tick_size / tick_size_steps）。"""
         try:
             info = self.rest.public_get(
                 "public/get_instrument",
@@ -137,12 +138,20 @@ class OptionsRebalancer:
             if not self.dry_run:
                 raise
             info = {}
-        min_amount = float((info or {}).get("min_trade_amount", 0.1))
-        tick = float((info or {}).get("tick_size", 0.0005))
-        for step in (info or {}).get("tick_size_steps", []) or []:
+        info = info or {}
+        min_amount = float(info.get("min_trade_amount", 0.1))
+        return min_amount, info
+
+    @staticmethod
+    def _select_tick(info: dict, price: float) -> float:
+        """按价格选 tick 分档（高价档 tick 更粗）。选档基准必须是最终限价而非 mid：
+        buy 的 offset 会把限价推过档边界，若用 mid 选的细 tick 对跨档价取整，会得到
+        非粗档 grid 整数倍的限价，被 Deribit 10043(price_wrong_tick) 拒单（审计 D2）。"""
+        tick = float(info.get("tick_size", 0.0005))
+        for step in info.get("tick_size_steps", []) or []:
             if price >= float(step.get("above_price", float("inf"))):
                 tick = float(step.get("tick_size", tick))
-        return min_amount, tick
+        return tick
 
     @staticmethod
     def _round_price(price: float, tick: float, action: str) -> float:
@@ -180,7 +189,7 @@ class OptionsRebalancer:
         bid: float | None,
         ask: float | None,
         min_amount: float,
-        tick: float,
+        info: dict,
         threshold: float,
     ) -> tuple[OrderPlan | None, str | None]:
         if abs(order_delta) < threshold:
@@ -208,7 +217,18 @@ class OptionsRebalancer:
             else:
                 ref = bid if (bid and bid > 0) else mid
             raw_price = ref * (1 + offset) if action == "buy" else ref * (1 - offset)
+            # 选档基准必须是最终限价而非 mid：offset 可把限价推过 tick 档边界，
+            # 用 mid 的细 tick 取整跨档价会得到非 grid 价被 Deribit 拒单（审计 D2）。
+            tick = self._select_tick(info, raw_price)
             limit_price = self._round_price(raw_price, tick, action)
+            # 自洽：取整后的限价可能落入新档；用 limit_price 重选档再取整至稳定
+            # （档随价格单调，≤2 次收敛）。
+            for _ in range(2):
+                tick_next = self._select_tick(info, limit_price)
+                if abs(tick_next - tick) < 1e-15:
+                    break
+                tick = tick_next
+                limit_price = self._round_price(raw_price, tick, action)
         return OrderPlan(
             instrument=symbol,
             action=action,
@@ -250,7 +270,7 @@ class OptionsRebalancer:
         if mid is None:
             return [], [f"跳过 {symbol}: 无有效报价"]
 
-        min_amount, tick = self._instrument_rules(symbol, mid)
+        min_amount, info = self._instrument_rules(symbol)
         orders: list[OrderPlan] = []
         messages: list[str] = []
         for order_delta, label, is_close in self._order_slices(current, target):
@@ -265,7 +285,7 @@ class OptionsRebalancer:
                 bid=bid,
                 ask=ask,
                 min_amount=min_amount,
-                tick=tick,
+                info=info,
                 threshold=threshold,
             )
             if message:
@@ -535,7 +555,30 @@ class OptionsRebalancer:
                 continue
             except OrderNotConfirmed as exc:
                 # 限价单超时/轮询失败后已干净取消（契约已满足）：跳过该腿。
-                plan.messages.append(f"未成交/已取消 {order.instrument}: {exc}")
+                # 但取消前若已部分成交，真实成交已落地（持仓已变），必须记录进
+                # confirmed_orders，否则权利金与 entry_mark 永久丢失（审计 D4）。
+                partial = getattr(exc, "partial_fill", None) or {}
+                pf_amount = float(partial.get("filled_amount", 0.0) or 0.0)
+                if pf_amount > 1e-12:
+                    plan.confirmed_order_ids.append(str(partial.get("order_id", "")))
+                    plan.confirmed_orders.append({
+                        "instrument": order.instrument,
+                        "action": order.action,
+                        "requested_amount": order.amount,
+                        "order_id": str(partial.get("order_id", "")),
+                        "order_state": str(partial.get("order_state", "cancelled")),
+                        "filled_amount": pf_amount,
+                        "average_price": float(partial.get("average_price", 0.0) or 0.0),
+                        "reduce_only": order.reduce_only,
+                        "reason": order.reason,
+                        "partial_cancelled": True,
+                    })
+                    plan.messages.append(
+                        f"部分成交后取消 {order.instrument}: "
+                        f"{pf_amount:.6g}/{order.amount:.6g}（已记录部分成交）: {exc}"
+                    )
+                else:
+                    plan.messages.append(f"未成交/已取消 {order.instrument}: {exc}")
                 failures += 1
                 if order.phase == "B":
                     hedge_barrier_ok = False
