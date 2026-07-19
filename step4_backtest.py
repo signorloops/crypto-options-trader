@@ -120,6 +120,9 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     delivery = cache.get("delivery_prices")
     spec = get_perp_spec(get_perp_symbol(cfg), cfg)
     data_source = str(cache.get("data_source") or cfg.get("data", {}).get("source", "synthetic"))
+    # 审计 DC2：默认关闭 proxy；synthetic smoke 入口显式开启
+    if str(data_source).lower() in {"synthetic", "smoke", "smoke_test"}:
+        cfg.setdefault("backtest", {})["allow_delivery_price_proxy"] = True
 
     if positions is None:
         positions = pd.read_csv(WEIGHTS_PATH, index_col=0, parse_dates=True) if WEIGHTS_PATH.exists() else run_step3(cfg)[0]

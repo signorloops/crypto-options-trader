@@ -78,6 +78,9 @@ def main() -> None:
     log_setup()
     cfg = load_config()
     bundle = _bundle_from_args(args, cfg)
+    # 审计 DC2：默认关闭 proxy；synthetic smoke walk-forward 显式开启
+    if str(bundle.source).lower() in {"synthetic", "smoke", "smoke_test"}:
+        cfg.setdefault("backtest", {})["allow_delivery_price_proxy"] = True
     result = run_walk_forward(
         bundle,
         cfg,

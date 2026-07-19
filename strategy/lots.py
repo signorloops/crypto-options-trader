@@ -104,16 +104,19 @@ def call_cover_capacity_btc(
     """尚未被 short Call 占用的 cover 容量（BTC）。"""
     perp_btc = btc_exposure_from_contracts(perp_contracts, spot, spec)
     open_lots = [lot for lot in lots if lot.status != "closed"]
+    short_call_btc = aggregate_short_contracts(shorts, "C") * option_contract_size_btc
     if open_lots:
         unmatched = sum(lot.unmatched_btc for lot in open_lots)
         # inverse perp 的 BTC 敞口随 spot 上涨而缩小（perp_btc = contracts*10/spot），
         # 但 lot.matched_short_call_btc 按固定 BTC 记账不缩；必须从 perp_btc 扣减已
         # 被占用的 matched，否则 rally 后新增卖 Call 会越过实际 perp 对冲量变裸 Call
         # （审计 L1）。与无 lot 分支 max(0, perp_btc - matched) 对称。
-        matched = sum(max(0.0, lot.matched_short_call_btc) for lot in open_lots)
+        lot_matched = sum(max(0.0, lot.matched_short_call_btc) for lot in open_lots)
+        # 审计 E4/F1：perp=0 时开出的 Call 永不进 lot.matched；建 lot 后若只看
+        # lot_matched 会看不见这些孤儿 Call → capacity 高估。有效占用取二者上界。
+        matched = max(lot_matched, short_call_btc)
         return max(0.0, min(unmatched, perp_btc - matched))
-    matched = aggregate_short_contracts(shorts, "C") * option_contract_size_btc
-    return max(0.0, perp_btc - matched)
+    return max(0.0, perp_btc - short_call_btc)
 
 
 def close_lots_when_perp_flat(lots: list[SyntheticExposureLot]) -> int:

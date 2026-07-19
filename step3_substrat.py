@@ -633,22 +633,48 @@ def _apply_margin_controls(
     return pos, actions, logs, mm_btc, mm_pct, new_risk_limit
 
 
+def _tail_side_from_decision(decision) -> str | None:
+    """从 intent metadata / symbol 推断 P/C 侧（审计 E1）。"""
+    side = decision.intent.metadata.get("side")
+    if side in {"P", "C"}:
+        return side
+    option_type = decision.intent.metadata.get("option_type")
+    if option_type in {"P", "C"}:
+        return option_type
+    symbol = str(decision.intent.symbol or "")
+    if symbol.endswith("-P"):
+        return "P"
+    if symbol.endswith("-C"):
+        return "C"
+    return None
+
+
 def _atomic_tail_decisions(decisions: list) -> list:
-    """尾部滚动/切换必须原子：若旧腿 sell_tail 被风控拒绝，配对的 buy_tail 也不得成交。
+    """尾部滚动/切换必须原子：若旧腿 sell_tail 被风控拒绝，**同侧**配对 buy_tail 也不得成交。
 
     否则会出现「旧腿未卖 + 新腿已买」的双尾目标持仓——exec_book / positions.csv /
     实盘目标都会同时持有新旧两条尾部，而 wheel 不跟踪旧尾（仅本地变量）无法自纠，
     导致实盘按错误成本基础双倍套保。
+
+    审计 E1：旧实现任一 sell_tail 拒 → 全部 buy_tail 拒，会错杀未配对的强制 P-wing。
+    现仅拒绝与被拒 sell_tail **同 side** 的 buy_tail。
     """
-    sell_tail_rejected = any(
-        not d.approved and d.intent.metadata.get("strategy_action_type") == "sell_tail"
+    rejected_sides = {
+        _tail_side_from_decision(d)
         for d in decisions
-    )
-    if not sell_tail_rejected:
+        if (not d.approved)
+        and d.intent.metadata.get("strategy_action_type") == "sell_tail"
+    }
+    rejected_sides.discard(None)
+    if not rejected_sides:
         return decisions
     return [
         replace(d, approved=False, reason="rejected_tail_roll_not_atomic")
-        if (d.approved and d.intent.metadata.get("strategy_action_type") == "buy_tail")
+        if (
+            d.approved
+            and d.intent.metadata.get("strategy_action_type") == "buy_tail"
+            and _tail_side_from_decision(d) in rejected_sides
+        )
         else d
         for d in decisions
     ]
@@ -692,7 +718,9 @@ def _rollback_rejected_opens(
             st.shorts = [leg for leg in st.shorts if leg.quote.raw_symbol != action.symbol]
             credit = float(action.cashflow_btc or 0.0)
             if credit > 0:
-                st.premium.force_debit(credit, f"风控拒绝回滚 {action.symbol}", ds)
+                st.premium.reverse_credit(
+                    credit, f"风控拒绝回滚 {action.symbol}", ds,
+                )
             if st.lots and action.metadata.get("option_type") == "C":
                 from strategy.lots import OPTION_CONTRACT_SIZE_BTC, release_call_cover
                 release_call_cover(
@@ -701,11 +729,15 @@ def _rollback_rejected_opens(
         elif action.action_type == StrategyActionType.SELL_TAIL:
             credit = float(action.cashflow_btc or 0.0)
             if credit > 0:
-                st.premium.force_debit(credit, f"风控拒绝回滚 sell_tail {action.symbol}", ds)
+                st.premium.reverse_credit(
+                    credit, f"风控拒绝回滚 sell_tail {action.symbol}", ds,
+                )
         elif action.action_type == StrategyActionType.BUY_TAIL:
             cost = abs(float(action.cashflow_btc or 0.0))
             if cost > 0:
-                st.premium.credit(cost, f"风控拒绝回滚 buy_tail {action.symbol}", ds)
+                st.premium.reverse_debit(
+                    cost, f"风控拒绝回滚 buy_tail {action.symbol}", ds,
+                )
     sync_phase(st)
 
 

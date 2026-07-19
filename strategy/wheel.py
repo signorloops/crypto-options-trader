@@ -308,6 +308,15 @@ def _settle_expired_legs(
             basis = leg.quote.strike
         st.perp_contracts = contracts_for_btc_exposure(spot, total_synth, spec)
         st.basis_strike = basis
+        # 审计 E4/F1：Put takeover 建 lot 前可能已有未分配的 short Call；
+        # 立即按现有 Call 名义 FIFO 配平，避免 capacity 漏记孤儿 Call。
+        preexisting_call_btc = sum(
+            leg.contracts * OPTION_CONTRACT_SIZE_BTC
+            for leg in st.shorts
+            if leg.option_type == "C" and leg.contracts > 0
+        )
+        if preexisting_call_btc > 0:
+            allocate_call_cover(st.lots, preexisting_call_btc)
         actions.append(StrategyAction(
             date=ds,
             action_type=StrategyActionType.PERP_REBALANCE,
@@ -372,11 +381,12 @@ def _trim_wind_legs(
     wp = _weekly_leg(st, "P")
     wc = _weekly_leg(st, "C")
     for leg in list(st.shorts):
+        # 审计 E2：快照缺腿时回退 leg.quote.mark（与 _check_daily_take_profit 对称），
+        # 避免 REST 缺口 + 上涨趋势时漏平裸/亏 Call。
         cur = _quote_from_snap(snap, leg.quote.raw_symbol)
-        if not cur:
-            continue
+        mark = cur.mark if cur is not None else leg.quote.mark
         if trend == "up" and leg.option_type == "C" and not (leg is wc and st.perp_contracts > 0):
-            cost = cur.mark * leg.contracts
+            cost = mark * leg.contracts
             st.premium.force_debit(cost, f"趋势平 Call {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
@@ -384,7 +394,7 @@ def _trim_wind_legs(
                 symbol=leg.quote.raw_symbol,
                 quantity_delta=leg.contracts,
                 target_quantity=0.0,
-                price_btc=cur.mark,
+                price_btc=mark,
                 cashflow_btc=-cost,
                 reason=f"趋势平 Call {leg.quote.raw_symbol}",
                 metadata={"trend": trend, "tenor": leg.tenor},
@@ -392,7 +402,7 @@ def _trim_wind_legs(
             _remove_leg(st, leg)
             logs.append(f"单边上涨 → 平逆风 Call {leg.quote.raw_symbol}")
         elif trend == "down" and leg.option_type == "P" and leg is not wp:
-            cost = cur.mark * leg.contracts
+            cost = mark * leg.contracts
             st.premium.force_debit(cost, f"趋势平 Put {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
@@ -400,7 +410,7 @@ def _trim_wind_legs(
                 symbol=leg.quote.raw_symbol,
                 quantity_delta=leg.contracts,
                 target_quantity=0.0,
-                price_btc=cur.mark,
+                price_btc=mark,
                 cashflow_btc=-cost,
                 reason=f"趋势平 Put {leg.quote.raw_symbol}",
                 metadata={"trend": trend, "tenor": leg.tenor},
@@ -643,15 +653,20 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
             continue
 
         contracts = _candidate_size(context, quote)
-        # 数量守恒：有合成敞口时，未 wing 的 short Call 合计不得超过 lot 剩余量。
+        # 数量守恒：未 wing 的 short Call 合计不得超过 synthetic/perp cover。
         # IV multiplier 只能在可分配 cover 内缩小，不能把 covered 放大成裸空。
-        if option_type == "C" and st.perp_contracts > 0:
-            capacity = call_cover_capacity_btc(
-                st.lots, st.shorts, st.perp_contracts, context.spot, context.perp_spec,
-            )
-            contracts = min(contracts, capacity)
-            if contracts < context.margin.min_contracts:
+        # 审计 E4/F1：perp=0 时旧门控 `if perp>0` 整段跳过 → 裸卖 Call；且该 Call
+        # 因无 lot 永不进 matched，后续 Put takeover 建 lot 后 capacity 仍看不见它。
+        if option_type == "C":
+            if st.perp_contracts <= 0:
                 contracts = 0.0
+            else:
+                capacity = call_cover_capacity_btc(
+                    st.lots, st.shorts, st.perp_contracts, context.spot, context.perp_spec,
+                )
+                contracts = min(contracts, capacity)
+                if contracts < context.margin.min_contracts:
+                    contracts = 0.0
         if contracts <= 0:
             _, utilization, limit = portfolio_margin_btc(
                 st,
@@ -661,7 +676,7 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
                 cfg,
                 context.regime,
             )
-            if option_type == "C" and st.perp_contracts > 0:
+            if option_type == "C":
                 logs.append(f"跳过卖 {option_type} {tenor}：无剩余 synthetic cover")
             else:
                 logs.append(f"跳过卖 {option_type} {tenor}：MM 上限 ({utilization:.0%}/{limit:.0%})")

@@ -51,20 +51,6 @@ class MarginConfig:
         """紧急减仓容许上限：不低于 new_risk_limit，默认可到 emergency_reduce_limit。"""
         return max(self.max_mm_pct_for(regime), self.emergency_reduce_limit)
 
-    def __post_init__(self) -> None:
-        # 兼容测试/旧调用：只抬高 max_mm_pct_calm 时同步 new_risk_limit_calm。
-        # 故意不对称处理 volatile：margin_config_from_dict 默认把
-        # new_risk_limit_volatile 设为 min(ceiling, 0.05)，若再用 0.05 当哨兵，
-        # 会在改 ceiling 时把显式/默认的 0.05 gate 静默抬到 ceiling（审计 B1）。
-        default_calm = 0.10
-        default_new_calm = 0.10
-        if (
-            self.max_mm_pct_calm != default_calm
-            and self.new_risk_limit_calm == default_new_calm
-        ):
-            self.new_risk_limit_calm = self.max_mm_pct_calm
-
-
 def margin_config_from_dict(cfg: dict) -> MarginConfig:
     m = cfg.get("margin", {})
     a = cfg.get("account", {})
@@ -246,11 +232,24 @@ def scenario_shock_loss_btc(
     if spot <= 0:
         return 0.0
 
+    # 审计 F2：保护翼须不早于所覆盖短腿到期，否则已结算/无法覆盖仍被全额扣减，
+    # 崩盘损失低估并绕过 new_risk / force-reduce。与 span 路径 `_tail_covers_short_put`
+    # 的到期守卫对齐；按 option_type 匹配同向短腿的最晚到期。
+    def _long_covers_any_short(long_q: OptionQuote) -> bool:
+        long_exp = expiry_date(long_q.expiry_str)
+        for leg in shorts:
+            if leg.quote.option_type != long_q.option_type:
+                continue
+            if long_exp >= expiry_date(leg.quote.expiry_str):
+                return True
+        # 无同向短腿时仍计入（纯多头保护 / 遗留 tail）——仅拒绝「先于短腿到期」
+        return not any(leg.quote.option_type == long_q.option_type for leg in shorts)
+
     longs: list[tuple[OptionQuote, float]] = []
-    if tail is not None and tail_contracts > 0:
+    if tail is not None and tail_contracts > 0 and _long_covers_any_short(tail):
         longs.append((tail, tail_contracts))
     for long_q, long_c in extra_longs or ():
-        if long_q is not None and long_c > 0:
+        if long_q is not None and long_c > 0 and _long_covers_any_short(long_q):
             longs.append((long_q, long_c))
 
     worst = 0.0

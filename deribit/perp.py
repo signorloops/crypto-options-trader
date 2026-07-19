@@ -36,6 +36,9 @@ class PerpExecutor:
             if not isinstance(result, dict):
                 raise RuntimeError(f"{self.symbol} 仓位响应格式无效")
             size_usd = float(result.get("size", 0.0))
+            # 审计 F3：float("nan") 不抛异常，会绕过后置 abs(x)>=1 校验
+            if size_usd != size_usd:  # NaN
+                raise ValueError(f"{self.symbol} size 为 NaN")
             return contracts_from_usd_size(size_usd, self.spec)
         except (TypeError, ValueError, ZeroDivisionError) as exc:
             if allow_fallback:

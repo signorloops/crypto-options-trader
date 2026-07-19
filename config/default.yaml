@@ -101,8 +101,9 @@ backtest:
   perp_funding_rate_daily: 0.0         # 旧别名；未设 8h 时按 daily/3 换算
   decision_hour_utc: 9                 # 回测行决策时刻（08:00 UTC 交割之后）
   # 交割价缺失时允许用结算行 spot 作 proxy（metadata 标记 delivery_price_proxy）。
-  # 仅 synthetic smoke test 应开启；正式回测必须关闭（缺失即报错停止）。
-  allow_delivery_price_proxy: true
+  # 默认关闭（审计 DC2）：正式回测缺失交割价应 fail-closed；synthetic smoke
+  # 在 step4 / walk_forward 入口显式开启。
+  allow_delivery_price_proxy: false
 
 data:
   source: synthetic

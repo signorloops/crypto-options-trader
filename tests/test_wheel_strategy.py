@@ -151,7 +151,10 @@ class WheelStrategyTest(unittest.TestCase):
             timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
         )
         state = WheelState(shorts=[ShortLeg(entry, 0.01, "weekly", "P", 1.0)])
-        cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig(max_mm_pct_calm=1.0))
+        cfg = WheelConfig(
+            iv_rank_min=1.0,
+            margin=MarginConfig(max_mm_pct_calm=1.0, new_risk_limit_calm=1.0),
+        )
 
         run_wheel_day(
             state,
@@ -197,7 +200,7 @@ class WheelStrategyTest(unittest.TestCase):
             quote,
             100_000,
             [],
-            mc=MarginConfig(max_mm_pct_calm=1.0),
+            mc=MarginConfig(max_mm_pct_calm=1.0, new_risk_limit_calm=1.0),
             iv_multiplier=0.5,
         )
         self.assertAlmostEqual(size, 0.5)

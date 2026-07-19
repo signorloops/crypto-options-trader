@@ -4,7 +4,7 @@
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三轮 C1–C5/F1/L1/L2（§0.11）+ 第十四轮 D1–D5（§0.12）+ 第十五轮 R1/R2（§0.13）** 已落地；A6/A10–A13、2 个未跑审计维度与完整 event-sourcing 仍开。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十五轮 + 第十六轮审查（§0.14）+ 第十七轮修复 E4/F1/F2/D3-回归/bundle-cache/E1–E3/F3/DC1–DC2（§0.15）** 已落地；A6/A10–A13、E1 的 force-reduce 时序半边、backtest-engine-deep 维度与完整 event-sourcing 仍开。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 
 ---
@@ -219,6 +219,80 @@ git diff --check                  # 无输出，退出码 0
 **仍未解决 / 已知**：A6 / A10–A13；premium-tail / strategy-rules 两维度未跑；完整 event-sourcing。
 
 **建议下一步**：补完 2 个未跑审计维度 → A6/A10–A13。
+
+### 0.14 第十六轮（2026-07-19）：对抗深审 — 补跑 premium-tail/strategy-rules + 6 新维度（仅审查，未改代码）
+
+> 续跑两轮工作流：`.claude_audit_round15.js`（premium-tail + strategy-rules 两维度，补第十四轮 429 未跑）与 `.claude_audit_round16.js`（6 新维度：perp-executor / wheel-settlement-deep / margin-scenario-deep / backtest-engine-deep / data-config-io / recent-fixes-regression）。两轮 verify 阶段均被账户 429 部分打断；finder 已产出但 verifier 未达 ≥2 票的，由主 Agent **solo trace 全部确认**。本轮按指示**只审查、不改代码**，finding 汇总如下待修复决策。
+
+**发现（排除已修 A1–A13/B1/B2/C1–C5/F1/L1/L2/D1–D5/R1/R2）**：
+
+| 编号 | 严重度 | 位置 | 一句话 | 来源 |
+|------|--------|------|--------|------|
+| **E4/F1** | 🔴 High | `strategy/wheel.py:648,499` + `strategy/lots.py:113` | perp=0 阶段（volatile CASH/SHORT_PUT）可卖裸 Call（capacity 门控 `if perp_contracts>0` 跳过）；该 Call 因 `_open_short` 的 `and st.lots` 守卫永不进 `lot.matched` → 后续 Put ITM 接管建 lot 后，`call_cover_capacity_btc`（L1 的 with-lots 分支只用 lot.matched）看不见它 → **绕过第十三轮 L1**、capacity 高估、新卖 Call 使合计 > perp 对冲量 → 累积裸 Call（实测 1.0 BTC 裸） | round15 solo + round16 2/3 |
+| **F2** | 🔴 High | `models/margin.py:250,265` | `scenario_shock_loss_btc` 无条件扣减 tail/extra_longs 翼 payoff，**缺 span 路径强制的到期守卫**（`expiry_date(tail)>=expiry_date(short)`）→ 保护翼先于短腿到期（已结算、无法覆盖）时仍全额扣减 → 崩盘损失低估 ~40%（实测 0.075 vs 真实 0.125）、绕过 new_risk 门控与 force-reduce | round16 3/3 |
+| **D3-回归** | 🔴 High | `execution/strategy_state.py`（entry_mark VWAP） | 第十四轮 D3 把 entry_mark VWAP 改用 `all_fills`，但 `_fill_vwap_by_instrument` **不分成交方向**（buy/sell 都按 abs(qty) 混算）→ 同 symbol 反向成交（先平后重开）混入 VWAP → entry_mark 错、止盈阈值（take_profit_pct）失真；D3 的 all_fills 放大此混算 | round16 finder + solo |
+| bundle-cache | 🟠 Med | `data/historical.py:159` + `run_walk_forward.py:63` | `bundle_from_cache` 只从**参数**取 `funding_8h/delivery_prices`（默认 None→空），**不从 cache 读**；而 `cache_from_bundle`/step1 把它们写进 cache → `run_walk_forward` 的 cache 回退路径静默丢 funding/delivery（回测不计 perp funding、delivery 退 spot proxy） | round16 finder + solo |
+| E1 | 🟠 Med | `step3_substrat.py:643,916` | `_atomic_tail_decisions` 全局拒单（任一 sell_tail 拒 → 全部 buy_tail 拒）错杀未配对的强制 P-wing；`_apply_margin_controls`（含 force_reduce）在 `_execute_strategy_target` 回滚之前已用「含对冲 MM」判定 → 真实无对冲 MM 超 emergency 时强平漏触发 | round15 3/3 |
+| E2 | 🟢 Low | `strategy/wheel.py:376` | `_trim_wind_legs` 遇快照缺腿直接 `continue`，与同文件 `_check_daily_take_profit`（回退 leg.quote.mark）不对称 → REST 缺口 + 上涨趋势时漏平裸/亏 Call | round15 2/2 |
+| E3 | 🟢 Low | `strategy/premium.py:46` | 回滚只还原 `balance`：`total_earned/total_spent` 经 credit/force_debit 反向冲销双计、`overdraft_btc` 无任何递减路径单向永久累加 | round15 3/3 |
+| F3 | 🟢 Low | `deribit/perp.py:38,166` + `run_trade.py:147` | `float(NaN)` 不抛 → 绕过 `get_position` 的 fail-closed 与 `execute_plan`/`_actual_positions` 的 `abs(x)>=1` 后置校验（inf 不可利用，仅 NaN）；已被 `positions_match` 兜底，低危 | round16 2/2 |
+| DC1 | 🟢 Low | `models/margin.py:54-65` | `__post_init__` calm 侧保留 B1 同型哨兵（`new_risk_limit_calm==0.10` 当「未设」）→ 直接构造 `MarginConfig(max_mm_pct_calm=0.20, new_risk_limit_calm=0.10)` 时被覆盖为 0.20；config 路径（`margin_config_from_dict` 默认=calm）安全 | round16 finder |
+| DC2 | 🟢 Low | `config/default.yaml` | `backtest.allow_delivery_price_proxy=true` 默认值与自身 fail-closed docstring 矛盾，实盘回测静默用 spot 替代 delivery TWAP | round16 finder |
+
+**两条回归（由第十三/十四轮修复引入，优先处理）**：E4/F1 绕过 L1（capacity 门控 + lot.matched 记账两处都假设「Call 必在 lot 之后开出」）；D3-回归（all_fills VWAP 不分方向）。
+
+**审计覆盖**：premium-tail / strategy-rules（补跑）+ perp-executor / wheel-settlement-deep / margin-scenario-deep / data-config-io / recent-fixes-regression（新）。`backtest-engine-deep` finder 因 429 无产出，仍为下轮 backlog（R2 已于 §0.13 修了结算幂等，引擎其余会计深审未做）。
+
+**本轮验证**（仅审查，无代码改动；基线沿用 §0.13 的 142 passed）：
+
+```text
+.venv/bin/ruff check .            # All checks passed!（未改代码）
+```
+
+**建议下一步**：见 §0.15（本轮 finding 已批量修复）。
+
+### 0.15 第十七轮（2026-07-19）：修复 §0.14 对抗深审 finding
+
+> 接手 Agent 独立复现确认 §0.14 各条后实施；工作区增量编辑，未覆盖用户文件。
+
+**核实结论**（全部成立）：
+
+| 编号 | 复现要点 |
+|------|----------|
+| E4/F1 | Day0 volatile+SHORT_PUT、perp=0 卖出 weekly Call；Day7 Put ITM 建 lot 后再卖 daily Call → 合计 2.0 > perp 1.0（裸 1.0） |
+| F2 | 翼到期早于短 Put 时 shock@-50% 记 0.20，真实无翼应为 0.80 |
+| D3-回归 | sell@0.10 + buy@0.02 + sell@0.08 → 混算 VWAP=0.0667（应为 sell 侧 0.09） |
+| bundle-cache | `cache_from_bundle` 写入 funding/delivery 后 `bundle_from_cache(cache)` 二者皆空 |
+| E1/E2/E3/F3/DC1/DC2 | 代码路径与描述一致 |
+
+**本轮修复**：
+
+| 编号 | 修复 |
+|------|------|
+| E4/F1 | 卖 Call 在 `perp<=0` 时拒绝；`call_cover_capacity` with-lots 用 `max(lot.matched, aggregate short Call)`；Put takeover 建 lot 后对已有 Call `allocate_call_cover` |
+| F2 | `scenario_shock_loss_btc` 仅扣减不早于同向短腿到期的 long wing |
+| D3-回归 | `_fill_vwap_by_instrument` 按净仓方向分 buy/sell VWAP |
+| bundle-cache | `bundle_from_cache` 缺省从 cache 读 funding/delivery |
+| E1 | `_atomic_tail_decisions` 仅拒同 side 的 buy_tail（强制 P-wing 不再被 Call 滚仓牵连） |
+| E2 | `_trim_wind_legs` 快照缺腿回退 `leg.quote.mark` |
+| E3 | `PremiumPool.reverse_credit/reverse_debit`；rollback 改用二者 |
+| F3 | `get_position` 对 NaN size fail-closed |
+| DC1 | 移除 `__post_init__` calm 哨兵；测试显式设 `new_risk_limit_calm` |
+| DC2 | `default.yaml` proxy 默认 `false`；synthetic smoke 在 step4/walk_forward 入口显式开启 |
+
+**未修（本轮明确留下）**：E1 后半——`_apply_margin_controls` 在 execute/rollback 前用含对冲 MM 判定 force-reduce（需重排 propose 日循环）；A6/A10–A13；backtest-engine-deep。
+
+**测试**（`tests/test_audit_round16.py`，9 用例）：E4/F1、F2、D3 VWAP/reconcile、bundle-cache、E1 side-scope、E2 trim、E3 reverse、DC1。
+
+**验证证据**：
+
+```text
+.venv/bin/python -m pytest        # 151 passed（+9 本轮）
+.venv/bin/ruff check .            # All checks passed!
+git diff --check                  # 无输出，退出码 0
+```
+
+**建议下一步**：E1 force-reduce 时序 → A6/A10–A13 → backtest-engine-deep → 可选 event-sourcing。
 
 ### 0.8 第十轮（2026-07-18）：对抗式深度审计第二轮 — 发现 B1/B2，确认 A1–A9 修复成立
 
@@ -1269,14 +1343,12 @@ git status --short
 ```text
 你正在接手 /home/linus/Documents/crypto_options_trader。
 
-先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度。Phase 0–6、审计优先批（A1–A5/A7/A8）、
-§0.7 历史数据包 / walk-forward、§0.9 B1/B2、§0.10 P0-5 MVP、§0.11 第十三轮 C1–C5/F1/L1/L2、
-§0.12 第十四轮 D1–D5、§0.13 第十五轮 R1/R2 已落地。§19 中 A6、A10–A13 仍为 backlog；
-§0.12 列出 2 个因 429 未跑维度（premium-tail / strategy-rules）。
+先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度。Phase 0–6、审计优先批、历史数据包 / walk-forward、
+§0.9–§0.13、§0.14 审查、§0.15 第十七轮（E4/F1/F2/D3-回归/bundle-cache/E1–E3/F3/DC1–DC2）已落地。
+§19 中 A6、A10–A13 仍为 backlog；E1 force-reduce 时序半边、backtest-engine-deep 仍开。
 再执行 git status --short、git diff --stat、git diff --check。严禁 reset/checkout 覆盖用户修改。
 
-优先：补完 2 个未跑审计维度（premium-tail / strategy-rules）→ A6/A10–A13 →
-可选深化 live event-sourcing。
+优先：E1 force-reduce 时序 → A6/A10–A13 → backtest-engine-deep → 可选 live event-sourcing。
 不要连接主网，保持 `dry_run: true`。不要把 synthetic / smoke walk-forward 当作收益结论。
 每阶段跑全量 pytest、ruff、git diff --check。
 ```

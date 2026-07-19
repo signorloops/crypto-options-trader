@@ -155,7 +155,17 @@ def bundle_from_cache(
     funding_8h: pd.Series | None = None,
     delivery_prices: pd.Series | None = None,
 ) -> HistoricalMarketBundle:
-    """从 step1 pickle cache 构造 bundle。"""
+    """从 step1 pickle cache 构造 bundle。
+
+    审计 bundle-cache：``cache_from_bundle`` / step1 会把 funding_8h、delivery_prices
+    写入 cache；若调用方未显式传参，必须从 cache 回读，否则 walk-forward 的 cache
+    回退路径会静默丢掉 funding / delivery（回测不计 perp funding、交割退 spot proxy）。
+    显式参数优先于 cache 内字段。
+    """
+    if funding_8h is None:
+        funding_8h = cache.get("funding_8h")
+    if delivery_prices is None:
+        delivery_prices = cache.get("delivery_prices")
     return HistoricalMarketBundle(
         underlying_close=cache["underlying_close"],
         snapshots=list(cache["snapshots"]),

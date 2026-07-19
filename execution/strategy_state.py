@@ -224,8 +224,16 @@ def strategy_from_dict(payload: dict[str, Any] | None) -> tuple[WheelState, dict
 
 
 def _fill_vwap_by_instrument(fills: list[dict]) -> dict[str, float]:
-    """按 instrument 聚合期权 fill 的数量加权均价（不含 perp）。"""
-    totals: dict[str, list[float]] = {}
+    """按 instrument 聚合**开仓方向** fill 的数量加权均价（不含 perp）。
+
+    审计 D3-回归：旧实现把 buy/sell 混进同一 VWAP。先平后重开时，平仓买价会
+    污染 short 的 entry_mark，使 take_profit_pct 阈值失真。short 腿只采 ``sell``，
+    long wing 只采 ``buy``；同一 instrument 若两种方向都有成交，以净仓方向为准
+    （净空→sell VWAP，净多→buy VWAP）。
+    """
+    sell_totals: dict[str, list[float]] = {}
+    buy_totals: dict[str, list[float]] = {}
+    net_qty: dict[str, float] = {}
     for fill in fills:
         instrument = str(fill.get("instrument", ""))
         if not instrument or instrument.endswith("-PERPETUAL") or instrument == PERP_COL:
@@ -234,10 +242,25 @@ def _fill_vwap_by_instrument(fills: list[dict]) -> dict[str, float]:
         px = float(fill.get("average_price", 0.0) or 0.0)
         if qty <= 0 or px <= 0:
             continue
-        bucket = totals.setdefault(instrument, [0.0, 0.0])
+        action = str(fill.get("action", "")).lower()
+        if action == "buy":
+            bucket = buy_totals.setdefault(instrument, [0.0, 0.0])
+            net_qty[instrument] = net_qty.get(instrument, 0.0) + qty
+        else:
+            # sell / 缺省：按开空成交计入（与 short premium 主路径一致）
+            bucket = sell_totals.setdefault(instrument, [0.0, 0.0])
+            net_qty[instrument] = net_qty.get(instrument, 0.0) - qty
         bucket[0] += qty * px
         bucket[1] += qty
-    return {sym: notional / qty for sym, (notional, qty) in totals.items() if qty > 0}
+
+    out: dict[str, float] = {}
+    for sym, net in net_qty.items():
+        # 净空或持平偏空 → 用 sell VWAP（short entry）；净多 → buy VWAP
+        source = buy_totals if net > 1e-12 else sell_totals
+        bucket = source.get(sym)
+        if bucket and bucket[1] > 0:
+            out[sym] = bucket[0] / bucket[1]
+    return out
 
 
 def apply_fills_to_premium(pool: PremiumPool, fills: list[dict], *, date: str) -> float:

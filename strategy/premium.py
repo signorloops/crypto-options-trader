@@ -49,6 +49,31 @@ class PremiumPool:
             "reason": reason, "forced": True,
         })
 
+    def reverse_credit(self, amount: float, reason: str, date: str) -> None:
+        """撤销一笔 credit（审计 E3）：扣回 balance/total_earned，不抬高 spent/overdraft。"""
+        if amount <= 0:
+            return
+        self.balance_btc -= amount
+        self.total_earned_btc = max(0.0, self.total_earned_btc - amount)
+        self.ledger.append({
+            "date": date, "type": "reverse_credit", "amount": amount, "reason": reason,
+        })
+
+    def reverse_debit(self, amount: float, reason: str, date: str) -> None:
+        """撤销一笔 debit（审计 E3）：加回 balance、下调 spent，并按需收缩 overdraft。"""
+        if amount <= 0:
+            return
+        self.balance_btc += amount
+        self.total_spent_btc = max(0.0, self.total_spent_btc - amount)
+        # 透支随余额回补而下降：回补后若 balance≥0 则清零，否则减 amount
+        if self.balance_btc >= -1e-12:
+            self.overdraft_btc = 0.0
+        else:
+            self.overdraft_btc = max(0.0, self.overdraft_btc - amount)
+        self.ledger.append({
+            "date": date, "type": "reverse_debit", "amount": amount, "reason": reason,
+        })
+
     def allocate(self, max_amount: float, pct: float) -> float:
         """返回本次可拨款金额。"""
         cap = self.balance_btc * pct

@@ -192,7 +192,10 @@ class AuditResidualA3A9Test(unittest.TestCase):
         )
         snap = OptionChainSnapshot("test", "BTC", quote.timestamp, [quote])
         state = WheelState()
-        cfg = WheelConfig(iv_rank_min=0.0, margin=MarginConfig(max_mm_pct_calm=1.0))
+        cfg = WheelConfig(
+            iv_rank_min=0.0,
+            margin=MarginConfig(max_mm_pct_calm=1.0, new_risk_limit_calm=1.0),
+        )
         state, pos, _, actions = run_wheel_day(
             state, date, snap, 100_000, 0.5, cfg, return_actions=True,
         )
