@@ -394,6 +394,31 @@ def _wings_excluding_settled(
     }
 
 
+def _rollback_wings_for_rejected_tail(
+    wings_post: dict[str, tuple[OptionQuote, float]],
+    wings_snapshot: dict[str, tuple[OptionQuote, float]],
+    decisions: list,
+    date: pd.Timestamp,
+) -> dict[str, tuple[OptionQuote, float]]:
+    """仅回滚「有被拒 tail 动作的 side」到 manage 前（恢复旧 wing / 撤销新买，
+    排除当日已结算）；异侧已批准 buy_tail 的新 wing 保留（审计 R18-1）。"""
+    rejected_sides = {
+        _tail_side_from_decision(d)
+        for d in decisions
+        if (not d.approved)
+        and d.intent.metadata.get("strategy_action_type") in {"sell_tail", "buy_tail"}
+    }
+    rejected_sides.discard(None)
+    snapshot = _wings_excluding_settled(wings_snapshot, date)
+    out = dict(wings_post)
+    for side in rejected_sides:
+        if side in snapshot:
+            out[side] = snapshot[side]   # 被拒 sell_tail：恢复旧 wing（未真卖）
+        else:
+            out.pop(side, None)          # 被拒 buy_tail：撤销新买（无旧 wing 可恢复）
+    return out
+
+
 def _roll_expiring_wing(
     context: _TailContext,
     transition: _TailTransition,
@@ -979,8 +1004,10 @@ def propose_live_day(
         paper=paper,
     )
     if _tail_action_rejected(execution.decisions):
-        # 仅回滚未到期 wing；当日已结算（到期）的 wing 不得复活（审计 C2）
-        wings = _wings_excluding_settled(wings_snapshot, date)
+        # 按 side 精细回滚：异侧已批准 buy_tail 保留；当日已结算 wing 不复活（R18-1/C2）
+        wings = _rollback_wings_for_rejected_tail(
+            tail_result.wings, wings_snapshot, execution.decisions, date,
+        )
 
     equity_btc = wcfg.margin.equity_btc if wcfg.margin else 1.0
     journal_row = _journal_record(

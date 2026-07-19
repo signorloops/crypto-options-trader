@@ -58,7 +58,11 @@ def premium_events_from_pool_entries(entries: list[dict]) -> list[LedgerEvent]:
         if amount <= 0:
             continue
         entry_type = str(entry.get("type", ""))
-        cashflow = amount if entry_type == "credit" else -amount
+        # 审计 R18-2：reverse_debit 在池里是 balance += amount（正向）。旧「非 credit 一律
+        # -amount」会把它记反号 → rejected buy_tail 回滚后账本回放余额低 2×cost，
+        # sync_pool_from_summary 再把正确余额覆写成错误值。
+        sign = +1.0 if entry_type in {"credit", "reverse_debit"} else -1.0
+        cashflow = sign * amount
         events.append(LedgerEvent(
             date=str(entry.get("date", "")),
             event_type=EventType.PREMIUM_CASHFLOW,
