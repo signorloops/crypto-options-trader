@@ -111,10 +111,10 @@ def _stress_core(quote: OptionQuote, spot: float, contracts: float, mc: MarginCo
     # （BS vega ~sqrt(T)），会饿死日权腿的定仓；封顶到与长 DTE 同量级的合理上限。
     vega_mult = min(1.0 + mc.vol_shock_up * (30.0 / min(dte, 30.0)), 3.0)
 
-    if quote.option_type == "P":
-        price_mult = 1.0 + mc.price_shock / max(1.0 - delta, 0.05)
-    else:
-        price_mult = 1.0 + mc.price_shock / max(delta, 0.05)
+    # 压力乘数对 put/call 对称：|δ| 越小的远 OTM 腿在不利方向冲击下价格相对爆炸
+    # 越大（short put 的危险方向是下跌，与 short call 的上涨镜像），分母必须是 |δ|。
+    # 旧 put 分支用 1−|δ| 方向算反：远 OTM put 反而拿最小乘数，span 低估 4–40 倍。
+    price_mult = 1.0 + mc.price_shock / max(delta, 0.05)
 
     stressed = mark * price_mult * vega_mult
     per_contract = max(stressed, mark * 1.5) + mc.contingency_btc

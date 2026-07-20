@@ -262,7 +262,15 @@ def _settle_expired_legs(
     # ITM Call 只关闭对应比例的合成敞口；OTM Call 已在 _remove_leg 中释放 allocation。
     if call_close_btc > 0 and pre_perp > 0:
         open_btc = btc_exposure_from_contracts(pre_perp, spot, spec)
-        close_btc = min(call_close_btc, open_btc)
+        # cover 守恒：平仓量须为其余未到期 short Call 保留 perp 对冲，否则残余
+        # Call 在 perp 被全平后变裸卖（rally 后 perp BTC 敞口缩小，可能 < 到期
+        # Call 名义，旧逻辑 close_btc=min(call, open) 会把 perp 平光）。
+        remaining_call_btc = sum(
+            leg.contracts * OPTION_CONTRACT_SIZE_BTC
+            for leg in st.shorts
+            if leg.option_type == "C" and leg.contracts > 0
+        )
+        close_btc = min(call_close_btc, max(open_btc - remaining_call_btc, 0.0))
         if st.lots:
             close_btc = reduce_lots_on_itm_call(st.lots, close_btc)
         perp_delta = -contracts_for_btc_exposure(spot, close_btc, spec)
@@ -285,6 +293,11 @@ def _settle_expired_legs(
             f"周期 Call 到期 ITM 现金结算 {call_close_settle:.4f} BTC "
             f"→ 平 Perp 敞口 {close_btc:.4f} BTC"
         )
+        if remaining_call_btc > 0 and close_btc < call_close_btc - 1e-12:
+            logs.append(
+                f"为 {remaining_call_btc:.4f} BTC 未到期 short Call 保留 perp cover，"
+                f"少平 {call_close_btc - close_btc:.4f} BTC"
+            )
     elif put_takeovers and pre_perp <= 0:
         total_synth = 0.0
         total_settlement = 0.0

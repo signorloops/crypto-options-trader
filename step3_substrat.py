@@ -39,7 +39,7 @@ from step1_data import load_cache
 from step2_factor import build_factor_frame, run_step2
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.intents import intents_from_target_positions
-from strategy.lots import aggregate_short_contracts
+from strategy.lots import OPTION_CONTRACT_SIZE_BTC, aggregate_short_contracts
 from strategy.rollover import should_roll_tail
 from strategy.tail import (
     PortfolioExposure,
@@ -498,10 +498,24 @@ def _drop_unneeded_wings(
         del transition.wings[side]
 
 
-def _wing_quantity_for_side(state: WheelState, side: str, fallback: float) -> float:
-    """Wing 数量按同向聚合短腿匹配；无短腿（如仅 Perp）时回退到配置张数。"""
+def _wing_quantity_for_side(
+    state: WheelState,
+    side: str,
+    fallback: float,
+    spot: float,
+    spec,
+) -> float:
+    """Wing 数量按同向聚合短腿匹配；无同向短腿但持 Perp 多头时，P wing 按实际
+    perp BTC 敞口匹配（敞口可远大于 contracts_per_leg，固定回退会欠套保）；
+    其余情况回退到配置张数。"""
     qty = aggregate_short_contracts(state.shorts, side)
-    return qty if qty > 0 else fallback
+    if qty > 0:
+        return qty
+    if side == "P" and state.perp_contracts > 0 and spot > 0:
+        perp_btc = btc_exposure_from_contracts(state.perp_contracts, spot, spec)
+        if perp_btc > 0:
+            return perp_btc / OPTION_CONTRACT_SIZE_BTC
+    return fallback
 
 
 def _buy_required_tail(
@@ -539,7 +553,10 @@ def _buy_required_tail(
         transition.logs.append(f"需要 {side} 尾部套保，但当前链无有效/可成交候选腿")
         return
 
-    wing_qty = _wing_quantity_for_side(context.state, side, context.contracts)
+    spec = get_perp_spec(get_perp_symbol(context.raw_config), context.raw_config)
+    wing_qty = _wing_quantity_for_side(
+        context.state, side, context.contracts, context.spot, spec,
+    )
     if wing_qty <= 0:
         transition.logs.append(f"需要 {side} 尾部套保，但风险量为 0")
         return
@@ -634,7 +651,15 @@ def _apply_margin_controls(
     wcfg,
     regime: str,
     strict: bool,
+    *,
+    reduce_wings: dict[str, tuple[OptionQuote, float]] | None = None,
 ) -> tuple[dict[str, float], list[StrategyAction], list[str], float, float, float]:
+    """保证金门控。
+
+    - new_risk / 目标仓位：用 ``wings``（含计划新买保护翼的 projected MM）。
+    - force-reduce 判定：用 ``reduce_wings``（默认=wings；propose 传入 manage 前
+      snapshot）——裸仓真实无翼时不得因「计划买翼」压低 MM 而漏触发（审计 E1）。
+    """
     primary, primary_qty, extra = _primary_wing(wings)
     pos = wheel_positions(st)
     _merge_wings(pos, wings)
@@ -642,16 +667,18 @@ def _apply_margin_controls(
         st, spot, primary, primary_qty, wcfg, regime,
         extra_longs=extra, limit_kind="new_risk",
     )
-    _, _, reduce_limit = portfolio_margin_btc(
-        st, spot, primary, primary_qty, wcfg, regime,
-        extra_longs=extra, limit_kind="reduce",
+    held = wings if reduce_wings is None else reduce_wings
+    r_primary, r_qty, r_extra = _primary_wing(held)
+    _, unhedged_mm_pct, reduce_limit = portfolio_margin_btc(
+        st, spot, r_primary, r_qty, wcfg, regime,
+        extra_longs=r_extra, limit_kind="reduce",
     )
     actions: list[StrategyAction] = []
     logs: list[str] = []
-    if strict and mm_pct > reduce_limit:
+    if strict and unhedged_mm_pct > reduce_limit:
         actions, logs, mm_btc, mm_pct, new_risk_limit = _force_reduce_margin(
-            st, snap, spot, date, ds, primary, primary_qty, wcfg, regime,
-            extra_longs=extra,
+            st, snap, spot, date, ds, r_primary, r_qty, wcfg, regime,
+            extra_longs=r_extra,
         )
         pos = wheel_positions(st)
         _merge_wings(pos, wings)
@@ -981,6 +1008,8 @@ def propose_live_day(
         wcfg,
         regime,
         cfg.get("risk", {}).get("strict", True),
+        # E1：强平门控用 manage 前已持翼；新开仓门控仍用含计划翼的 projected wings
+        reduce_wings=wings_snapshot,
     )
     structured_actions.extend(reduce_actions)
     tlogs.extend(reduce_logs)

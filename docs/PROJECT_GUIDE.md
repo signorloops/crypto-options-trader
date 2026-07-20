@@ -51,7 +51,7 @@
 | 实盘可部署 | `run_trade.py` 拉真链、算目标持仓、Deribit 调仓（默认 `dry_run: true`） |
 | 贴合个人交易习惯 | 权利金门槛；平时周权；波动期日权+双边；日权止盈随腿持久 |
 | 保证金可控 | MM = max(span_lite, scenario_shock)；volatile 更低开仓限额 |
-| 数量守恒 | Put 到期按合约数开 Perp；Call cover 封顶；wing 按聚合短腿匹配 |
+| 数量守恒 | Put 到期按合约数开 Perp；Call cover 封顶；wing 按聚合短腿匹配，仅持 Perp 时按实际 perp 敞口匹配 |
 
 ### 1.2 技术栈
 
