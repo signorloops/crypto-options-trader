@@ -1,10 +1,10 @@
 # Crypto Options Trader — Wheel Income + Far-Dated Put Hedge
 
+[English](README.md) | [简体中文](README.zh.md)
+
 > **Wheel generates cash flow** → premium pool funds → **buy far-dated OTM puts to compress margin and hedge the tail**
 
 📖 **Full project documentation**: [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) (architecture, pipeline, Wheel state machine, margin, configuration, live-ops manual)
-
-[中文版 README](README.zh.md)
 
 ## Strategy architecture (dual engine)
 

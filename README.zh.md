@@ -1,5 +1,7 @@
 # Crypto Options Trader — Wheel 收租 + 远期 Put 套保
 
+[English](README.md) | [简体中文](README.zh.md)
+
 > **Wheel 刷现金流** → 溢价池拨款 → **买远期 OTM Put 压保证金、防尾部**
 
 📖 **完整项目文档**：[docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md)（架构、流水线、Wheel 状态机、保证金、配置、实盘手册）
