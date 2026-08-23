@@ -54,12 +54,15 @@ def simulate_portfolio_mm(
             },
         )
         if isinstance(result, dict):
-            for key in ("projected_maintenance_margin", "maintenance_margin"):
+            # Deribit 语义：projected_maintenance_margin 剔除最近到期合约，
+            # maintenance_margin 是全组合当前 MM。日权/到期前夜的组合用 projected
+            # 会系统性低估保证金（审计 P1-12），必须优先取全组合字段。
+            for key in ("maintenance_margin", "projected_maintenance_margin"):
                 if result.get(key) is not None:
                     return float(result[key])
             portfolio = result.get("portfolio")
             if isinstance(portfolio, dict):
-                for key in ("projected_maintenance_margin", "maintenance_margin"):
+                for key in ("maintenance_margin", "projected_maintenance_margin"):
                     if portfolio.get(key) is not None:
                         return float(portfolio[key])
     except RuntimeError:

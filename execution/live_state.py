@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import shutil
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +13,8 @@ from pathlib import Path
 from common import LIVE_STATE_PATH, ensure_output_dirs
 from models.instruments import PERP_COL
 from models.option_math import parse_option_symbol
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -31,20 +36,63 @@ class LiveExecutionState:
 
     @classmethod
     def load(cls, path: Path = LIVE_STATE_PATH) -> "LiveExecutionState | None":
-        if not path.exists():
+        """读取持久化状态；主文件损坏时回退 .bak，双败返回 None（fail-closed）。
+
+        修复前 load() 裸 json.loads：掉电/截断导致的 JSONDecodeError(ValueError)
+        逃过 run_trade 所有 except RuntimeError，此后 --execute/--status/--adopt-state
+        每次运行硬失败，官方恢复通道被一并锁死，只能手工删文件（fills/权利金
+        现金流历史永久丢失）。fills 按 order_id 去重，.bak 回退最多丢最后一次
+        save 的增量，positions 对账会暴露任何残差。
+        """
+        payload = cls._read_payload(path)
+        if payload is None:
+            payload = cls._read_payload(path.with_suffix(path.suffix + ".bak"))
+            if payload is not None:
+                logger.warning("主状态文件损坏或读取失败，已从 .bak 备份恢复")
+        if payload is None:
             return None
-        payload = json.loads(path.read_text(encoding="utf-8"))
         if "actual_option_cashflow_btc" in payload:
             payload["gross_option_cashflow_btc"] = payload.pop("actual_option_cashflow_btc")
         supported = {item.name for item in fields(cls)}
         return cls(**{key: value for key, value in payload.items() if key in supported})
 
+    @staticmethod
+    def _read_payload(path: Path) -> dict | None:
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.warning("状态文件 %s 无法解析（可能损坏）", path)
+            return None
+        return payload if isinstance(payload, dict) else None
+
     def save(self, path: Path = LIVE_STATE_PATH) -> None:
         ensure_output_dirs()
         self.updated_at = datetime.now(timezone.utc).isoformat()
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(asdict(self), indent=2, sort_keys=True), encoding="utf-8")
+        # fsync 数据块先于 rename：否则掉电时 rename 元数据可先于数据落盘，
+        # 留下空/截断主文件且 .tmp 已被消耗（审计 P0-4）。
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(asdict(self), indent=2, sort_keys=True))
+            fh.flush()
+            os.fsync(fh.fileno())
+        # 保留上一版完好状态为 .bak：主文件损坏时 load() 可无损回退到上一检查点
+        if path.exists():
+            shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
         tmp.replace(path)
+        # 目录项 fsync：保证 rename 本身落盘（掉电后目录不回到旧状态）
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass  # 某些文件系统不支持目录 fsync；文件级 fsync 已兜底
+            finally:
+                os.close(dir_fd)
 
 
 def positions_match(

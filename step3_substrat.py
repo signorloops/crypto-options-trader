@@ -76,6 +76,8 @@ def _tail_config(cfg: dict) -> TailConfig:
         premium_pct_to_tail=t.get("premium_pct_to_tail", 0.50),
         force_hedge_on_short_put=t.get("force_hedge_on_short_put", True),
         max_entry_spread_pct=t.get("max_entry_spread_pct", 0.20),
+        roll_max_spread_pct=t.get("roll_max_spread_pct", 0.12),
+        rollover_expensive_mult=t.get("rollover_expensive_mult", 2.5),
     )
 
 
@@ -353,12 +355,22 @@ class _TailTransition:
         return tuple(self.wings.keys())
 
 
-def _settle_expired_wings(context: _TailContext, transition: _TailTransition) -> None:
+def _settle_expired_wings(
+    context: _TailContext,
+    transition: _TailTransition,
+    delivery_price: float | None = None,
+) -> None:
+    # 结算价优先用交易所交割价；缺省回落当日决策 spot（与 run_wheel_day 对齐，P1-11）
+    settle_spot = (
+        float(delivery_price)
+        if delivery_price is not None and delivery_price > 0
+        else context.spot
+    )
     for side in list(transition.wings):
         tail, qty = transition.wings[side]
         if _expiry_dte(tail.expiry_str, context.date) != 0:
             continue
-        settlement = option_payoff_btc(context.spot, tail.strike, tail.option_type) * qty
+        settlement = option_payoff_btc(settle_spot, tail.strike, tail.option_type) * qty
         reason = f"尾部到期结算 {tail.raw_symbol}"
         if settlement > 0:
             context.state.premium.credit(settlement, reason, context.date_string)
@@ -371,7 +383,7 @@ def _settle_expired_wings(context: _TailContext, transition: _TailTransition) ->
             price_btc=_unit_price_btc(settlement, qty),
             cashflow_btc=settlement,
             reason=reason,
-            metadata={"option_type": tail.option_type, "strike": tail.strike, "spot": context.spot},
+            metadata={"option_type": tail.option_type, "strike": tail.strike, "spot": settle_spot},
         ))
         transition.logs.append(f"尾部 {tail.raw_symbol} 到期现金结算 {settlement:.4f} BTC")
         del transition.wings[side]
@@ -451,8 +463,8 @@ def _roll_expiring_wing(
         candidate,
         context.state.premium.balance_btc + old_value,
         roll_cost,
-        max_spread_pct=context.raw_config.get("tail", {}).get("roll_max_spread_pct", 0.12),
-        expensive_mult=context.raw_config.get("tail", {}).get("rollover_expensive_mult", 2.5),
+        max_spread_pct=context.config.roll_max_spread_pct,
+        expensive_mult=context.config.rollover_expensive_mult,
     )
     if not ok:
         transition.logs.append(f"{side} 尾部临近到期，暂不滚动：{reason}")
@@ -611,10 +623,11 @@ def _manage_tail(
     opt_size: float,
     tcfg: TailConfig,
     cfg: dict,
+    delivery_price: float | None = None,
 ) -> TailDayResult:
     context = _TailContext(st, snap, spot, date, ds, opt_size, tcfg, cfg)
     transition = _TailTransition(wings=dict(wings))
-    _settle_expired_wings(context, transition)
+    _settle_expired_wings(context, transition, delivery_price=delivery_price)
     for side in list(transition.wings):
         _roll_expiring_wing(context, transition, side)
     exposure = _exposure(st)
@@ -953,6 +966,7 @@ def propose_live_day(
     paper: PaperBroker | None = None,
     risk: RiskManager | None = None,
     premium_cursor: int = 0,
+    delivery_price: float | None = None,
 ) -> ProposeLiveDayResult:
     """从 committed WheelState 推进单日目标（P0-5 实盘路径）。"""
     wcfg = wheel_config_from_dict(cfg)
@@ -984,6 +998,7 @@ def propose_live_day(
         price_history=price_history,
         atm_iv=atm_iv,
         return_actions=True,
+        delivery_price=delivery_price,
     )
     structured_actions = list(wactions)
     tlogs: list[str] = []
@@ -991,6 +1006,7 @@ def propose_live_day(
     wings_snapshot = {k: (q, c) for k, (q, c) in wings.items()}
     tail_result = _manage_tail(
         st, wings, snap, spot, date, ds, opt_size, tcfg, cfg,
+        delivery_price=delivery_price,
     )
     wings = tail_result.wings
     side = tail_result.side
@@ -1095,6 +1111,7 @@ def simulate_wheel_with_tail(
     *,
     return_ledger: bool = False,
     return_state: bool = False,
+    delivery_prices: pd.Series | None = None,
 ):
     col = underlying_close.columns[0]
     # 日频决策时刻：Deribit 08:00 UTC 交割之后（默认 09:00），到期腿在决策时
@@ -1134,6 +1151,10 @@ def simulate_wheel_with_tail(
         regime = str(_series_value(regime_series, date, "normal"))
         price_hist = underlying_close[col].iloc[: i + 1]
 
+        day_delivery: float | None = None
+        if delivery_prices is not None and date in delivery_prices.index:
+            day_delivery = float(delivery_prices.loc[date])
+
         day = propose_live_day(
             st,
             wings,
@@ -1150,6 +1171,7 @@ def simulate_wheel_with_tail(
             paper=paper,
             risk=risk,
             premium_cursor=premium_cursor,
+            delivery_price=day_delivery,
         )
         st = day.state
         wings = day.wings
@@ -1205,6 +1227,7 @@ def run_step3(
         cfg,
         return_ledger=True,
         return_state=return_state,
+        delivery_prices=cache.get("delivery_prices"),
     )
     if return_state:
         positions, journal, strategy_ledger, final_st, final_wings = sim

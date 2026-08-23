@@ -57,7 +57,14 @@ def _cagr(equity: pd.Series, *, periods_per_year: float = 365.0) -> float:
     end = float(equity.iloc[-1])
     if start <= 0 or end <= 0:
         return 0.0
-    years = max(len(equity) - 1, 1) / periods_per_year
+    # 时间基准用日历跨度而非行数：walk-forward 带空洞折（step_days > test_days）
+    # 时行数 < 日历天数，按行数归一会把空洞期收益也折进年化（审计 P0-5）。
+    index = equity.index
+    if isinstance(index, pd.DatetimeIndex) and len(index) > 1:
+        days = (index[-1] - index[0]).days
+        years = max(days, 1) / periods_per_year
+    else:
+        years = max(len(equity) - 1, 1) / periods_per_year
     if years <= 0:
         return 0.0
     return float((end / start) ** (1.0 / years) - 1.0)

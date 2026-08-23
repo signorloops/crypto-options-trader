@@ -7,6 +7,10 @@
      保留 perp cover，否则残余 Call 变裸卖。
   3. step3_substrat.py：无同向短腿但持 perp 多头时，P wing 张数按实际 perp BTC
      敞口匹配，不再回退固定 contracts_per_leg。
+
+P0-1（2026-08 审查）：场景网格最深只到 -60% 会截断 inverse 短 Put 的
+(1/S) 发散负债（short 90k + long 50k @100k：网格 1.0 BTC vs -80% 真实 2.0）。
+delivery_risk_floor_btc 以闭式上确界兜底，并接入 estimate_portfolio_mm。
 """
 
 from __future__ import annotations
@@ -16,7 +20,17 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from models.margin import MarginConfig, _short_option_stress_mm
+from models.margin import (
+    DEFAULT_SPOT_SHOCKS,
+    MarginConfig,
+    ShortLegRef,
+    _short_option_stress_mm,
+    delivery_risk_floor_btc,
+    estimate_portfolio_mm,
+    scenario_shock_loss_btc,
+    size_short_leg,
+)
+from models.option_math import option_payoff_btc
 from models.perp import InversePerpSpec, btc_exposure_from_contracts
 from models.symbols import OptionQuote
 from step3_substrat import _wing_quantity_for_side
@@ -168,6 +182,113 @@ class WingQuantityMatchesPerpExposureTest(unittest.TestCase):
         qty = _wing_quantity_for_side(state, "C", fallback=1.0, spot=100_000.0, spec=SPEC)
 
         self.assertAlmostEqual(qty, 1.0, "C 侧无短腿时仍回退配置张数")
+
+
+_TS_P0 = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+
+
+def _p0_put(symbol: str, expiry: str, strike: float, mark: float, delta: float) -> OptionQuote:
+    return OptionQuote(symbol, "BTC", expiry, strike, "P",
+                       mark_price=mark, delta=delta, timestamp=_TS_P0)
+
+
+class DeepCrashMarginFloorTest(unittest.TestCase):
+    """P0-1：inverse 短 Put 深崩负债不得被 -60% 场景网格截断。"""
+
+    def test_spot_shocks_reach_beyond_minus_60(self) -> None:
+        self.assertLessEqual(min(DEFAULT_SPOT_SHOCKS), -0.75)
+        self.assertIn(-0.90, DEFAULT_SPOT_SHOCKS)
+
+    def test_covered_short_put_mm_tracks_true_deep_crash_liability(self) -> None:
+        # 复现审计 finding：short 90k put + long 50k tail @ spot 100k。
+        # -60% 场景截断时估算 1.00 BTC；真实净负债 -75% 为 1.60、-80% 为 2.00。
+        short = _p0_put("BTC-260731-90000-P", "20260731", 90_000, 0.01, -0.25)
+        tail = _p0_put("BTC-260925-50000-P", "20260925", 50_000, 0.005, -0.12)
+
+        mm = estimate_portfolio_mm(
+            [ShortLegRef(short, 1.0)], spot=100_000,
+            tail=tail, tail_contracts=1.0, mc=MarginConfig(),
+        )
+        true_75 = (90_000 - 50_000) / 25_000  # 1.6 BTC（width/S，long 腿 25k 仍有价）
+        self.assertGreaterEqual(
+            mm, true_75 * 0.95,
+            f"深崩 MM 不得显著低于 -75% 真实净负债 {true_75:.2f}（实际 {mm:.3f}）",
+        )
+        # delivery floor 闭式上确界 = width / S_min = 40000/10000 = 4.0（S_min=-90% 场景）
+        floor = delivery_risk_floor_btc(
+            [ShortLegRef(short, 1.0)], spot=100_000, tail=tail, tail_contracts=1.0,
+        )
+        self.assertAlmostEqual(floor, 4.0, places=6)
+
+    def test_uncovered_short_put_floor_counts_divergent_liability(self) -> None:
+        # 无覆盖 short put 按场景最深点 S_min 的发散负债计价：qty×K/S_min
+        # （不加 equity 截断——截断会让 force-reduce 的边际差分失效）
+        short = _p0_put("BTC-260731-90000-P", "20260731", 90_000, 0.01, -0.25)
+        floor = delivery_risk_floor_btc([ShortLegRef(short, 1.0)], spot=100_000)
+        s_min = 100_000 * (1.0 + min(DEFAULT_SPOT_SHOCKS))
+        self.assertAlmostEqual(floor, 90_000 / s_min, places=6)
+
+    def test_floor_respects_expiry_guard(self) -> None:
+        # long put 先于 short 到期 → 不构成覆盖（与 _tail_covers_short_put 对齐）
+        short = _p0_put("BTC-260925-90000-P", "20260925", 90_000, 0.01, -0.25)
+        stale_tail = _p0_put("BTC-260731-50000-P", "20260731", 50_000, 0.005, -0.12)
+        floor = delivery_risk_floor_btc(
+            [ShortLegRef(short, 1.0)], spot=100_000, tail=stale_tail, tail_contracts=1.0,
+        )
+        s_min = 100_000 * (1.0 + min(DEFAULT_SPOT_SHOCKS))
+        self.assertAlmostEqual(floor, 90_000 / s_min, places=6)
+
+    def test_higher_strike_long_does_not_cover(self) -> None:
+        short = _p0_put("BTC-260731-50000-P", "20260731", 50_000, 0.01, -0.25)
+        bad_tail = _p0_put("BTC-260925-90000-P", "20260925", 90_000, 0.02, -0.30)
+        floor = delivery_risk_floor_btc(
+            [ShortLegRef(short, 1.0)], spot=100_000, tail=bad_tail, tail_contracts=1.0,
+        )
+        s_min = 100_000 * (1.0 + min(DEFAULT_SPOT_SHOCKS))
+        self.assertAlmostEqual(floor, 50_000 / s_min, places=6)
+
+    def test_scenario_grid_now_prices_minus_80(self) -> None:
+        short = _p0_put("BTC-260731-90000-P", "20260731", 90_000, 0.01, -0.25)
+        loss = scenario_shock_loss_btc([ShortLegRef(short, 1.0)], spot=100_000)
+        true_80 = option_payoff_btc(20_000, 90_000, "P")  # 3.5 BTC
+        self.assertGreaterEqual(loss, true_80 * 0.99)
+
+    def test_sizing_gate_blocks_oversized_short(self) -> None:
+        # 10% new-risk 上限下，无 tail 的 90k short put 定仓应显著小于 1 张
+        # （floor=equity 时 unit_mm=1.0 → max_by_margin = 0.1/1.0 = 0.1）
+        short = _p0_put("BTC-260731-90000-P", "20260731", 90_000, 0.01, -0.25)
+        size = size_short_leg(short, 100_000, [], mc=MarginConfig(), regime="normal")
+        self.assertLessEqual(size, 0.35)
+        self.assertGreaterEqual(size, 0.0)
+
+    def test_sizing_respects_cover_exhaustion_kink(self) -> None:
+        # 对抗复审 P0-1 复现：wing 0.1 张 + short 目标 1.0 张。floor 在
+        # cover 耗尽处（0.1 张）有拐点，按 min_contracts 粒度采样会漏掉
+        # uncovered 段斜率、放行超仓。修复后定仓必须保证「开仓后总 MM ≤ 上限」。
+        wing = _p0_put("BTC-260731-90000-P", "20260731", 90_000, 0.005, -0.20)
+        short = _p0_put("BTC-260731-95000-P", "20260731", 95_000, 0.008, -0.30)
+        mc = MarginConfig()  # 默认 10% new-risk 上限
+        size = size_short_leg(short, 100_000, [], mc=mc, tail=wing, tail_contracts=0.1)
+        resulting_mm = estimate_portfolio_mm(
+            [ShortLegRef(short, size)], spot=100_000,
+            tail=wing, tail_contracts=0.1, mc=mc,
+        )
+        self.assertLessEqual(
+            resulting_mm,
+            mc.equity_btc * mc.max_mm_pct_for("normal") + 1e-9,
+            f"开仓后总 MM {resulting_mm:.4f} 不得超 new_risk 上限",
+        )
+        # 该组合下任何正仓位都超 cap，正确答案是拒开
+        self.assertEqual(size, 0.0)
+
+    def test_sizing_does_not_starve_adequately_covered_leg(self) -> None:
+        # cover 充足（tail 张数 ≥ 目标）时不应被 floor 饿死
+        short = _p0_put("BTC-260731-90000-P", "20260731", 90_000, 0.008, -0.30)
+        cover = _p0_put("BTC-260731-89000-P", "20260731", 89_000, 0.004, -0.18)
+        size = size_short_leg(
+            short, 100_000, [], mc=MarginConfig(), tail=cover, tail_contracts=1.0,
+        )
+        self.assertGreater(size, 0.5)
 
 
 if __name__ == "__main__":

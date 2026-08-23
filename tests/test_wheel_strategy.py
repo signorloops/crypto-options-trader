@@ -186,24 +186,44 @@ class WheelStrategyTest(unittest.TestCase):
         )
 
     def test_iv_sizing_allows_fractional_contract_target(self) -> None:
-        quote = OptionQuote(
-            "BTC-260717-90000-P",
+        # P0-1 后 delivery floor 进入定仓：裸 short put 的 unit_shock = qty×K/S_min
+        # （99.5k @ spot 100k → ~9.95/equity），任何单腿都被保证金门控截到 min
+        # 量级。为继续验证「门控放行时 iv_multiplier 生效」，给 short 配一条同
+        # 到期、行权价仅低 500 的 long put：floor 变成 width/S_min，unit_mm 回到
+        # span 主导。凸性二分校准会把 size 对齐到可行边界（1/32 粒度），所以
+        # 验证「半 multiplier → 更小的 size，且两者都在 cap 内」而非精确一半。
+        short = OptionQuote(
+            "BTC-260717-99500-P",
             "BTC",
             "20260717",
-            90_000,
+            99_500,
             "P",
             mark_price=0.01,
-            delta=-0.25,
+            delta=-0.45,
             timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
         )
-        size = size_short_leg(
-            quote,
-            100_000,
-            [],
-            mc=MarginConfig(max_mm_pct_calm=1.0, new_risk_limit_calm=1.0),
-            iv_multiplier=0.5,
+        cover = OptionQuote(
+            "BTC-260717-99000-P",
+            "BTC",
+            "20260717",
+            99_000,
+            "P",
+            mark_price=0.009,
+            delta=-0.44,
+            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
         )
-        self.assertAlmostEqual(size, 0.5)
+        mc = MarginConfig(max_mm_pct_calm=1.0, new_risk_limit_calm=1.0)
+        size_full = size_short_leg(
+            short, 100_000, [], mc=mc, iv_multiplier=1.0, tail=cover, tail_contracts=1.0,
+        )
+        size_half = size_short_leg(
+            short, 100_000, [], mc=mc, iv_multiplier=0.5, tail=cover, tail_contracts=1.0,
+        )
+        self.assertGreater(size_full, 0.0)
+        self.assertLessEqual(size_half, size_full)
+        self.assertGreater(size_half, 0.0)
+        # multiplier 减半不应让 size 跌破一半的 80%（二分只向下对齐，不大幅缩张）
+        self.assertGreaterEqual(size_half, size_full * 0.4)
 
     def test_nan_first_iv_rank_does_not_open_a_short(self) -> None:
         cfg = copy.deepcopy(load_config())

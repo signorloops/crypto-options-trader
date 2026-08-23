@@ -25,6 +25,10 @@ class TailConfig:
     premium_pct_to_tail: float = 0.50
     force_hedge_on_short_put: bool = True
     max_entry_spread_pct: float | None = None
+    # P1-16：_roll_expiring_wing 此前绕过 TailConfig 直读 raw dict 并带字面量
+    # fallback，导致「yaml 改这两键无效、且同一模块两种取配置方式」。
+    roll_max_spread_pct: float = 0.12
+    rollover_expensive_mult: float = 2.5
 
 
 @dataclass

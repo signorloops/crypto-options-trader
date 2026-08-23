@@ -13,15 +13,22 @@ from models.option_math import expiry_date, option_payoff_btc
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, perp_pnl_btc
 from models.symbols import OptionQuote
 
-# 交接文档 §9 Phase 4 最小场景集（spot 维）；vol/time/skew 后续可扩展。
+# 交接文档 §9 Phase 4 场景集（spot 维）；vol/time/skew 后续可扩展。
+# -0.75/-0.90 两档必须保留：inverse 短 Put 的 BTC 负债按 (K−S)/S 随 1/S 发散，
+# 最深只到 -60% 时（short 90k + long 50k tail @100k）估算 1.0 BTC，而 -80% 真实
+# 净负债 2.0 BTC —— 深崩场景 MM 被低估 ≥2 倍，定仓与 force-reduce 门控全部超配。
 DEFAULT_SPOT_SHOCKS: tuple[float, ...] = (
-    -0.60, -0.40, -0.25, -0.15, 0.0, 0.15, 0.30, 0.60,
+    -0.90, -0.75, -0.60, -0.40, -0.25, -0.15, 0.0, 0.15, 0.30, 0.60,
 )
 
 
 @dataclass
 class MarginConfig:
     equity_btc: float = 1.0
+    # P1-13：回测里 sizing 若用静态 equity_btc，会在亏损路径按「满血权益」定仓、
+    # 与实盘（每轮读 API 实时 equity）行为分叉。dynamic_equity_btc 由回测循环
+    # 每日写入当日 NAV；None 时回落 equity_btc（实盘/离线默认值不变）。
+    dynamic_equity_btc: float | None = None
     max_mm_pct_calm: float = 0.10
     max_mm_pct_volatile: float = 0.30
     # Phase 4：新开风险与紧急减仓上限分离；volatile 降低新风险而非放大。
@@ -271,6 +278,90 @@ def scenario_shock_loss_btc(
     return worst
 
 
+def delivery_risk_floor_btc(
+    shorts: list[ShortLegRef],
+    *,
+    spot: float,
+    tail: OptionQuote | None = None,
+    tail_contracts: float = 0.0,
+    extra_longs: list[tuple[OptionQuote, float]] | None = None,
+    mc: MarginConfig | None = None,
+) -> float:
+    """inverse 短 Put 的交割风险下限：S→0 时 BTC 负债按 (K−S)/S 发散，
+    任何有限 spot 场景网格都截断这个上确界——必须闭式兜底（Deribit PM 的
+    Minimum Delivery Risk 同样独立于场景网格存在）。
+
+    覆盖的优先序遵循「最差情形」（P0-1 定稿）：更高行权价的 long put 在深崩里
+    偿付更多，先把覆盖额度用在上界最大的短腿上，得到的下限才是最紧（最保守）
+    的合法下界。
+
+    - 无覆盖 short put：sup_{S→0} K/S 无界，按该腿在场景最深点 S_min 的发散
+      负债 qty×K/S_min 计入（不加 equity 截断——截断会让已超仓组合与贴边组合
+      算出同一 floor，force-reduce 的边际差分失效，仓位减不下去）。
+    - 被更低行权价 long put（tail/wing）覆盖的部分：净负债
+      covered×(K_s−S)/S − covered×(K_l−S)/S = covered×(K_s−K_l)/S 关于 S 递减，
+      上确界在场景最深点 S_min 取得 = covered×(K_s−K_l)/S_min。
+    覆盖判定与 scenario 路径一致：long 须不早于 short 到期。
+    """
+    if spot <= 0:
+        return 0.0
+    s_min = spot * (1.0 + min(DEFAULT_SPOT_SHOCKS))
+
+    long_puts: list[tuple[OptionQuote, float]] = []
+    if tail is not None and tail.option_type == "P" and tail_contracts > 0:
+        long_puts.append((tail, tail_contracts))
+    for long_q, long_c in extra_longs or ():
+        if long_q is not None and long_q.option_type == "P" and long_c > 0:
+            long_puts.append((long_q, long_c))
+
+    # 覆盖额度按「配对 width」降序贪心分配：cover 对 short 是无差别的 1:1
+    # 张数抵扣，把有限 long 额度用在 width 最大的配对上，得到的下界最紧（最保守）。
+    floor = 0.0
+    short_remaining: dict[tuple, float] = {}
+    long_remaining: dict[tuple, float] = {}
+    for leg in shorts:
+        if leg.quote.option_type != "P" or leg.contracts <= 0:
+            continue
+        key = (leg.quote.strike, leg.quote.expiry_str)
+        short_remaining[key] = short_remaining.get(key, 0.0) + leg.contracts
+    for long_q, long_c in long_puts:
+        key = (long_q.strike, long_q.expiry_str)
+        long_remaining[key] = long_remaining.get(key, 0.0) + long_c
+
+    pair_candidates: list[tuple[float, tuple, tuple]] = []
+    for skey, sqty in short_remaining.items():
+        s_strike, s_expiry = skey
+        s_exp = expiry_date(s_expiry)
+        for lkey, lqty in long_remaining.items():
+            l_strike, l_expiry = lkey
+            if lqty <= 0 or l_strike >= s_strike:
+                continue
+            if expiry_date(l_expiry) < s_exp:
+                continue
+            pair_candidates.append((s_strike - l_strike, skey, lkey))
+    pair_candidates.sort(key=lambda item: item[0], reverse=True)
+
+    for width, skey, lkey in pair_candidates:
+        s_rem = short_remaining.get(skey, 0.0)
+        l_rem = long_remaining.get(lkey, 0.0)
+        if s_rem <= 0 or l_rem <= 0:
+            continue
+        covered = min(s_rem, l_rem)
+        floor += covered * width / s_min
+        short_remaining[skey] = s_rem - covered
+        long_remaining[lkey] = l_rem - covered
+
+    for skey, s_rem in short_remaining.items():
+        if s_rem <= 0:
+            continue
+        # 未覆盖 short put：sup_{S→0} K/S 无界。按「该腿自身在 S_min 的负债」计价
+        # （qty×K/S_min），不加 equity 截断——截断会让「已超仓的组合」和「贴边组合」
+        # 算出同一 floor，force-reduce 的边际差分失效，减不下去；裸腿本身就该按
+        # 发散负债计入，equity 量级由定仓/门控在 headroom 侧控制。
+        floor += s_rem * skey[0] / s_min
+    return floor
+
+
 def estimate_portfolio_mm(
     shorts: list[ShortLegRef],
     *,
@@ -282,9 +373,10 @@ def estimate_portfolio_mm(
     mc: MarginConfig | None = None,
     extra_longs: list[tuple[OptionQuote, float]] | None = None,
 ) -> float:
-    """组合 MM = max(span_lite, scenario shock loss)。
+    """组合 MM = max(span_lite, scenario shock loss, delivery-risk floor)。
 
-    确保 short inverse Put 在深度下跌时的真实 BTC payoff 进入风险度量。
+    确保 short inverse Put 在深度下跌时的真实 BTC payoff 进入风险度量；
+    delivery floor 闭式补上场景网格截断不到的 S→0 发散尾部。
     """
     mc = mc or MarginConfig()
     span = estimate_span_lite_mm(
@@ -306,12 +398,21 @@ def estimate_portfolio_mm(
         spec=spec,
         extra_longs=extra_longs,
     )
-    return max(span, shock)
+    floor = delivery_risk_floor_btc(
+        shorts,
+        spot=spot,
+        tail=tail,
+        tail_contracts=tail_contracts,
+        extra_longs=extra_longs,
+        mc=mc,
+    )
+    return max(span, shock, floor)
 
 
 def mm_headroom_btc(mc: MarginConfig, current_mm: float, regime: str = "normal") -> float:
     cap = mc.max_mm_pct_for(regime)
-    return max(mc.equity_btc * cap - current_mm, 0.0)
+    equity = mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc
+    return max(equity * cap - current_mm, 0.0)
 
 
 def mm_utilization(current_mm: float, mc: MarginConfig, regime: str = "normal") -> float:
@@ -320,9 +421,10 @@ def mm_utilization(current_mm: float, mc: MarginConfig, regime: str = "normal") 
     regime 参数当前未使用（保留以备将来按 cap 归一化）；wheel 实际门控用的是
     mm_headroom_btc（正确），此函数仅用于日志展示——注意分母是权益而非 cap。
     """
-    if mc.equity_btc <= 0:
+    equity = mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc
+    if equity <= 0:
         return 1.0
-    return current_mm / mc.equity_btc
+    return current_mm / equity
 
 
 def size_short_leg(
@@ -347,31 +449,61 @@ def size_short_leg(
 
     trial = list(shorts)
     available_tail_contracts = max(tail_contracts - _tail_contracts_used(trial, tail), 0.0)
-    base = estimate_portfolio_mm(
-        trial, spot=spot, perp_contracts=perp_contracts,
-        tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
-    )
-    trial_with = trial + [ShortLegRef(quote, 1.0)]
     if quote.option_type == "P":
         unit_span = _tail_hedged_short_put_mm(
             quote, spot, 1.0, mc, trial, tail, available_tail_contracts,
         )
     else:
         unit_span = _short_option_stress_mm(quote, spot, 1.0, mc, shorts=trial)
+
+    # 边际风险 = span 线性 + shock/floor 在「当前 → 目标张数」区间上的平均斜率。
+    # 不能在 min_contracts 粒度采样：floor 是分段线性、拐点在 cover 耗尽处——
+    # tail_contracts ≥ sample 但 < target 时，[0, sample] 全落在 covered 段
+    # （斜率 width/S_min），会漏掉拐点后的 uncovered 斜率 K/S_min（对抗复审 P0-1
+    # 复现：wing 0.1 张 + short 95k 目标 1.0 张，按 sample 采样放行 0.2 张，
+    # 实际组合 MM=1.0 超 new_risk 上限 10 倍）。
+    target = mc.contracts_per_leg * iv_multiplier
+    probe = max(target, max(mc.min_contracts, 1e-9))
     unit_shock = max(
         0.0,
-        estimate_portfolio_mm(
-            trial_with, spot=spot, perp_contracts=perp_contracts,
-            tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
-        ) - base,
+        (
+            estimate_portfolio_mm(
+                trial + [ShortLegRef(quote, probe)],
+                spot=spot, perp_contracts=perp_contracts,
+                tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
+            )
+            - current_mm
+        )
+        / probe,
     )
     unit_mm = max(unit_span, unit_shock)
     if unit_mm <= 0:
         return 0.0
-
-    target = mc.contracts_per_leg * iv_multiplier
     max_by_margin = headroom / unit_mm
     size = min(target, max_by_margin)
+    # 凸性校准：shock/floor 含 max 截断，斜率沿加仓路径递增（cover 耗尽后
+    #  uncovered 段更陡）。平均斜率仍可能高估可开数量——二分收缩到「开仓后
+    #  总 MM ≤ 上限」的最大可行张数，保证门控承诺不被近似打破。
+    cap = (mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc) * mc.max_mm_pct_for(regime)
+    if size > 0 and cap > 0:
+        lo, hi = 0.0, size
+        # 终态精度对齐 min_contracts 的百分之一：0.1 张门槛附近，过粗的 1/32
+        # 步进会把「恰好可行」的 size 截到 0（test_risk_rejection 用例）。
+        precision = max(mc.min_contracts, 1e-9) * 0.01
+        for _ in range(64):
+            mid = (lo + hi) / 2
+            if hi - lo < precision:
+                break
+            trial_mm = estimate_portfolio_mm(
+                trial + [ShortLegRef(quote, mid)],
+                spot=spot, perp_contracts=perp_contracts,
+                tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
+            )
+            if trial_mm <= cap + 1e-12:
+                lo = mid
+            else:
+                hi = mid
+        size = min(size, lo)
     if size < mc.min_contracts:
         return 0.0
     return size

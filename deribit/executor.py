@@ -7,6 +7,7 @@ Deribit 期权组合调仓执行器
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -16,6 +17,9 @@ import pandas as pd
 from deribit.rest import DeribitRest, TransientError
 from execution.live_state import position_residuals, positions_match
 from execution.orders import OrderNotConfirmed, reconcile_after_transient, wait_for_order_fill
+from models.fees import FeeSchedule
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -70,6 +74,7 @@ class OptionsRebalancer:
         self.fill_timeout_seconds = float(exec_cfg.get("fill_timeout_seconds", 15.0))
         self.fill_poll_interval_seconds = float(exec_cfg.get("fill_poll_interval_seconds", 0.5))
         self.order_label_prefix = str(exec_cfg.get("order_label_prefix", "cot"))[:24]
+        self._fee_schedule = FeeSchedule.from_config(cfg)
 
     def get_account_summary(self) -> dict:
         result = self.rest.private_get(
@@ -127,8 +132,76 @@ class OptionsRebalancer:
             return (bid + ask) / 2
         return mark
 
-    def _instrument_rules(self, instrument: str) -> tuple[float, dict]:
-        """取合约最小下单量与 tick 分档原始信息（含 tick_size / tick_size_steps）。"""
+    def _fill_fee_btc(self, order_id: str, amount: float, price_btc: float) -> tuple[float, str]:
+        """成交手续费（BTC）：Deribit order 对象不含 fee 字段——权利金账本若按
+        gross 记账，每笔卖单多记 min(flat, cap×price) 的手续费（P0-3）。
+
+        优先 private/get_user_trades_by_order 按 order_id 拉真实 trade 级 fee；
+        查询失败（或非期权腿）回退 FeeSchedule 估算并标注 fee_source="estimated"，
+        宁可少精确也不让现金流静默偏高。
+        """
+        oid = str(order_id or "")
+        if oid:
+            try:
+                trades = self.rest.private_get(
+                    "private/get_user_trades_by_order",
+                    {"order_id": oid},
+                )
+            except RuntimeError as exc:
+                logger.warning("get_user_trades_by_order(%s) 失败，手续费按费率表估算: %s", oid, exc)
+            else:
+                fee = 0.0
+                found = False
+                for trade in trades or []:
+                    raw = trade.get("fee")
+                    if raw is None:
+                        continue
+                    found = True
+                    fee += abs(float(raw))
+                if found:
+                    return fee, "actual"
+        # 测试与 __new__ 构造的实例可能未走 __init__；属性缺失时回退默认费率表
+        schedule = getattr(self, "_fee_schedule", None) or FeeSchedule.from_config(None)
+        estimated = schedule.option_trade_fee_btc(
+            float(price_btc or 0.0), abs(float(amount or 0.0)),
+            datetime.now(timezone.utc).date(),
+        )
+        return estimated, "estimated"
+
+    def _with_fee(self, record: dict) -> dict:
+        """给 confirmed_orders 条目补上 fee / fee_source（不覆盖已存在的 fee）。"""
+        if record.get("fee") is not None:
+            return record
+        fee, source = self._fill_fee_btc(
+            str(record.get("order_id", "")),
+            float(record.get("filled_amount", 0.0) or 0.0),
+            float(record.get("average_price", 0.0) or 0.0),
+        )
+        record["fee"] = fee
+        record["fee_source"] = source
+        return record
+
+    def _instrument_rules(self, instrument: str) -> tuple[float, float, dict]:
+        """取合约最小下单量、数量步长与 tick 分档原始信息。
+
+        Deribit 期权数量网格 = min_trade_amount（BTC 期权 0.1 张，同时充当步长）；
+        逐合约可用 amount_step/quantity_increment 覆盖。浮点张数（如保证金定仓的
+        0.37）不量化直接下单会被拒单并中止整轮调仓（价格侧已有 tick 网格对齐，
+        数量侧此前缺失）。
+        """
+        info = self._instrument_info(instrument)
+        min_amount = float(info.get("min_trade_amount", 0.1))
+        amount_step = float(
+            info.get("amount_step")
+            or info.get("quantity_increment")
+            or min_amount
+        )
+        if amount_step <= 0:
+            amount_step = min_amount if min_amount > 0 else 0.1
+        return min_amount, amount_step, info
+
+    def _instrument_info(self, instrument: str) -> dict:
+        """public/get_instrument 原始载荷；dry_run 下调用失败回退空 dict。"""
         try:
             info = self.rest.public_get(
                 "public/get_instrument",
@@ -138,9 +211,18 @@ class OptionsRebalancer:
             if not self.dry_run:
                 raise
             info = {}
-        info = info or {}
-        min_amount = float(info.get("min_trade_amount", 0.1))
-        return min_amount, info
+        return info or {}
+
+    @staticmethod
+    def _round_amount_down(amount: float, step: float) -> float:
+        """数量向步长网格向下取整（向下：向上会超出定仓目标/保证金预算）。
+
+        1e-9 容差吸收 target−current 浮点残渣（如 1.0−0.6=0.39999999999999997
+        不应被 floor 成 0.3）。
+        """
+        if step <= 0:
+            return amount
+        return max(math.floor(amount / step + 1e-9) * step, 0.0)
 
     @staticmethod
     def _select_tick(info: dict, price: float) -> float:
@@ -189,14 +271,30 @@ class OptionsRebalancer:
         bid: float | None,
         ask: float | None,
         min_amount: float,
+        amount_step: float,
         info: dict,
         threshold: float,
     ) -> tuple[OrderPlan | None, str | None]:
         if abs(order_delta) < threshold:
             return None, None
         amount = abs(order_delta)
-        if amount + 1e-12 < min_amount:
-            return None, f"跳过 {symbol} {label}: 数量 {amount:.6f} < 最小 {min_amount:g}"
+        if amount_step > 0:
+            quantized = self._round_amount_down(amount, amount_step)
+            if quantized < amount - 1e-12:
+                plan_message = (
+                    f"{symbol} {label}: 数量 {amount:.6f} 按步长 {amount_step:g} "
+                    f"量化为 {quantized:.6f}"
+                )
+            else:
+                plan_message = None
+            amount = quantized
+        else:
+            plan_message = None
+        if amount <= 0 or amount + 1e-12 < min_amount:
+            return None, (
+                f"跳过 {symbol} {label}: 数量 {abs(order_delta):.6f} 量化后 "
+                f"{amount:.6f} < 最小 {min_amount:g}"
+            )
         notional = amount * mid
         if notional < self.min_order_value:
             return None, (
@@ -239,7 +337,7 @@ class OptionsRebalancer:
             reduce_only=is_close,
             label=self._order_label(symbol, action, amount, target),
             phase=self._phase_for(action, is_close),
-        ), None
+        ), plan_message
 
     def _account_snapshot(
         self,
@@ -270,7 +368,7 @@ class OptionsRebalancer:
         if mid is None:
             return [], [f"跳过 {symbol}: 无有效报价"]
 
-        min_amount, info = self._instrument_rules(symbol)
+        min_amount, amount_step, info = self._instrument_rules(symbol)
         orders: list[OrderPlan] = []
         messages: list[str] = []
         for order_delta, label, is_close in self._order_slices(current, target):
@@ -285,6 +383,7 @@ class OptionsRebalancer:
                 bid=bid,
                 ask=ask,
                 min_amount=min_amount,
+                amount_step=amount_step,
                 info=info,
                 threshold=threshold,
             )
@@ -470,7 +569,9 @@ class OptionsRebalancer:
 
             params = {
                 "instrument_name": order.instrument,
-                "amount": order.amount,
+                # 数量按 8 位小数序列化：消除 0.30000000000000004 这类浮点残渣
+                # （对抗复审 P0-2），避免严格 decimal-string 网格校验拒单。
+                "amount": round(order.amount, 8),
                 "type": order.order_type,
                 "label": order.label,
                 "reduce_only": order.reduce_only,
@@ -503,7 +604,7 @@ class OptionsRebalancer:
                         f"{filled_amount:.6g}/{order.amount:.6g}，阻止后续短腿"
                     )
                     plan.confirmed_order_ids.append(str(filled.get("order_id", "")))
-                    plan.confirmed_orders.append({
+                    plan.confirmed_orders.append(self._with_fee({
                         "instrument": order.instrument,
                         "action": order.action,
                         "requested_amount": order.amount,
@@ -516,7 +617,7 @@ class OptionsRebalancer:
                         "reduce_only": order.reduce_only,
                         "reason": order.reason,
                         "partial_hedge": True,
-                    })
+                    }))
                     continue
 
                 plan.messages.append(
@@ -524,7 +625,7 @@ class OptionsRebalancer:
                     f"order_id={filled.get('order_id', '?')}"
                 )
                 plan.confirmed_order_ids.append(str(filled.get("order_id", "")))
-                plan.confirmed_orders.append({
+                plan.confirmed_orders.append(self._with_fee({
                     "instrument": order.instrument,
                     "action": order.action,
                     "requested_amount": order.amount,
@@ -536,7 +637,7 @@ class OptionsRebalancer:
                     ),
                     "reduce_only": order.reduce_only,
                     "reason": order.reason,
-                })
+                }))
                 successes += 1
             except TransientError as exc:
                 # 提交侧瞬时错误：订单可能已落地但未拿到 order_id。按 label 对账取消可能
@@ -561,7 +662,7 @@ class OptionsRebalancer:
                 pf_amount = float(partial.get("filled_amount", 0.0) or 0.0)
                 if pf_amount > 1e-12:
                     plan.confirmed_order_ids.append(str(partial.get("order_id", "")))
-                    plan.confirmed_orders.append({
+                    plan.confirmed_orders.append(self._with_fee({
                         "instrument": order.instrument,
                         "action": order.action,
                         "requested_amount": order.amount,
@@ -572,7 +673,7 @@ class OptionsRebalancer:
                         "reduce_only": order.reduce_only,
                         "reason": order.reason,
                         "partial_cancelled": True,
-                    })
+                    }))
                     plan.messages.append(
                         f"部分成交后取消 {order.instrument}: "
                         f"{pf_amount:.6g}/{order.amount:.6g}（已记录部分成交）: {exc}"
@@ -591,6 +692,11 @@ class OptionsRebalancer:
                 failures += 1
                 if order.phase == "B":
                     hedge_barrier_ok = False
+                # 减仓/平仓腿（Phase A/C）失败不能连累其余减仓腿——账户会停在
+                # 更高风险状态。开新仓腿（Phase B/D）失败仍 break：后续新仓可能
+                # 建立在错误前提上（审计 P1-6）。
+                if order.reduce_only:
+                    continue
                 break
 
         # 去重 blocked_dependents

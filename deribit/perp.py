@@ -142,7 +142,8 @@ class PerpExecutor:
             raise RuntimeError(f"{self.symbol} 存在未完成挂单 {ids}")
 
         confirmed_orders: list[dict] = []
-        for index, step in enumerate(plan.get("steps", [plan])):
+        steps = plan.get("steps", [plan])
+        for index, step in enumerate(steps):
             params = self._order_params(step, plan, order_type, limit_offset_pct, index=index)
             try:
                 result = self.rest.private_get(f"private/{step['action']}", params)
@@ -158,6 +159,19 @@ class PerpExecutor:
                 cancelled = reconcile_after_transient(
                     self.rest, instrument=self.symbol, label=params.get("label"),
                 )
+                # 两步反转的第二步（开新仓）失败：账户停在对冲归零状态（审计 P1-7）。
+                # 无论瞬时错误是否伴随落地挂单，同轮都尝试补偿一次——把仓位推向
+                # 目标方向，避免裸暴露到下一轮。补偿失败如实报告。
+                if (
+                    index == len(steps) - 1
+                    and len(steps) > 1
+                    and not step.get("reduce_only", False)
+                    and confirmed_orders
+                ):
+                    recovery = self._recover_reversal(plan, order_type, limit_offset_pct)
+                    raise RuntimeError(
+                        f"{self.symbol} 反转开新仓失败: {exc}；{recovery}"
+                    ) from exc
                 if cancelled:
                     raise RuntimeError(
                         f"{self.symbol} 步骤瞬时错误，已取消可能落地的挂单 {cancelled}: {exc}"
@@ -175,6 +189,42 @@ class PerpExecutor:
             "order": confirmed_orders[-1] if confirmed_orders else {},
             "confirmed_contracts": confirmed_contracts,
         }
+
+    def _recover_reversal(
+        self,
+        plan: dict,
+        order_type: str,
+        limit_offset_pct: float,
+    ) -> str:
+        """两步反转的开新仓腿失败后，朝目标方向重试一次（把仓位推向 target）。
+
+        返回注入到异常消息里的补偿说明；补偿本身失败时如实报告，调用方需人工介入。
+        补偿前必须重读真实仓位（不 allow_fallback）——读取失败说明仓位未知，
+        任何定量补偿都可能超调，此时只报告不动作。
+        """
+        current = self.get_position()  # 读取失败直接抛，不静默回退 0.0
+        target = float(plan["target_contracts"])
+        if abs(current - target) < 1.0:
+            return "补偿检查：当前仓位已等于目标，无需恢复"
+        rebuild = {
+            "action": "buy" if current < target else "sell",
+            "amount": abs(target - current),
+            "reduce_only": False,
+            "reason": "反转失败补偿",
+        }
+        try:
+            params = self._order_params(rebuild, plan, order_type, limit_offset_pct, index=99)
+            result = self.rest.private_get(f"private/{rebuild['action']}", params)
+            wait_for_order_fill(
+                self.rest,
+                result,
+                timeout_seconds=self.fill_timeout_seconds,
+                poll_interval_seconds=self.fill_poll_interval_seconds,
+            )
+            restored = self.get_position()
+            return f"补偿成交 {rebuild['action']} {rebuild['amount']:.0f} 张，仓位恢复至 {restored:.0f}"
+        except RuntimeError as exc2:
+            return f"补偿下单也失败（{exc2}），账户停在对冲归零状态，需人工介入"
 
     def _order_params(
         self,

@@ -110,6 +110,7 @@ def _run_fold_backtest(
         factor_df["atm_iv"],
         factor_df["regime"],
         cfg,
+        delivery_prices=test.delivery_prices if len(test.delivery_prices) else None,
     )
     spot = test.underlying_close.iloc[:, 0]
     opt_syms = [c for c in positions.columns if c != PERP_COL and positions[c].abs().sum() > 0]
@@ -143,11 +144,18 @@ def _link_oos_equity(
     ``1.10→1.0`` 假回撤，且 ``cumulative_return`` 只反映末折。此处用各折
     ``strategy_return``（缺省则从折内 equity 相对 ``initial`` 还原）连续复利，
     并重算 ``equity_btc`` / ``daily_pnl`` / ``cumulative_*``。
+
+    step_days < test_days 时相邻折 test 窗口重叠：同一交易日的收益会出现
+    在多折中。必须在复利循环内按日期去重（P0-5）——重叠折下终值实测
+    1.49 vs 真实 1.27，CAGR 11.3% vs 9.2%，回撤放大一倍。重叠日保留首折
+    收益（该日首次进入 OOS 的真实观测）；复利后再去重会把双重计入的
+    equity 原样保留（groupby.last() 实测无效）。
     """
     if not oos_parts:
         return pd.DataFrame()
     out_parts: list[pd.DataFrame] = []
     equity = float(initial)
+    seen_dates: set = set()
     for part in oos_parts:
         if part is None or part.empty or "equity_btc" not in part.columns:
             continue
@@ -163,14 +171,23 @@ def _link_oos_equity(
                 prev = value
         new_eq: list[float] = []
         new_pnl: list[float] = []
-        for ret in rets:
+        keep_mask: list[bool] = []
+        for dt, ret in zip(p.index, rets):
+            if dt in seen_dates:
+                keep_mask.append(False)
+                continue
+            seen_dates.add(dt)
+            keep_mask.append(True)
             prev = equity
             equity = prev * (1.0 + float(ret))
             new_eq.append(equity)
             new_pnl.append(equity - prev)
+        p = p[keep_mask]
+        if p.empty:
+            continue
         p["equity_btc"] = new_eq
         p["daily_pnl"] = new_pnl
-        p["strategy_return"] = rets
+        p["strategy_return"] = [r for r, keep in zip(rets, keep_mask) if keep]
         p["cumulative_pnl"] = p["equity_btc"] - float(initial)
         p["cumulative_return"] = (
             p["cumulative_pnl"] / float(initial) if initial > 0 else 0.0
@@ -178,7 +195,17 @@ def _link_oos_equity(
         out_parts.append(p)
     if not out_parts:
         return pd.DataFrame()
-    return pd.concat(out_parts).sort_index()
+    linked = pd.concat(out_parts).sort_index()
+    # 重算 USD 口径：各折 equity_usd/cumulative_return_usd 仍是折内重置值，
+    # 与链接后的 equity_btc 互相矛盾；以首行 equity_usd 为基准重算（spot 列
+    # 来自各折 attach_usd_nav，已随行保留）。
+    if "spot" in linked.columns and "equity_btc" in linked.columns and len(linked):
+        linked["equity_usd"] = linked["equity_btc"] * linked["spot"]
+        first_usd = float(linked["equity_usd"].iloc[0])
+        if first_usd > 0:
+            linked["cumulative_return_usd"] = linked["equity_usd"] / first_usd - 1.0
+            linked["strategy_return_usd"] = linked["equity_usd"].pct_change().fillna(0.0)
+    return linked
 
 
 def run_walk_forward(

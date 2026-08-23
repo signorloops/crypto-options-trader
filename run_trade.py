@@ -23,7 +23,7 @@ from common import WHEEL_JOURNAL_PATH, load_config, log_setup
 from deribit.executor import OptionsRebalancer
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
-from deribit.portfolio_margin import simulate_portfolio_mm
+from deribit.portfolio_margin import portfolio_mm_btc, simulate_portfolio_mm
 from deribit.rest import DeribitRest
 from execution.live_state import LiveExecutionState, positions_match
 from execution.lock import live_execution_lock
@@ -113,14 +113,24 @@ def show_account(cfg: dict) -> None:
     else:
         last_pos = {}
     if last_pos:
-        sim_mm = simulate_portfolio_mm(
-            rebalancer.rest,
-            rebalancer.currency,
+        # 离线模型 vs Deribit API 交叉校验（P1-14）：偏差超 pm_divergence_tolerance
+        # 时取保守上界并明确标注，不再让 divergence 防线空转。show_account 无
+        # 本地 cache，spot 用 perp mark 近似即可（仅作 divergence 相对比较）。
+        mc = margin_config_from_dict(cfg)
+        try:
+            spot_hint = float(perp._limit_price("buy", 0.0) or 0.0)
+        except Exception:
+            spot_hint = 0.0
+        mm_btc, mm_source = portfolio_mm_btc(
+            [],
             last_pos,
+            spot=spot_hint,
+            mc=mc,
+            rest=rebalancer.rest,
+            currency=rebalancer.currency,
             spec=perp.spec,
         )
-        if sim_mm is not None:
-            logger.info(f"  simulate_portfolio MM: {sim_mm:.6f} BTC (Deribit API)")
+        logger.info(f"  portfolio MM ({mm_source}): {mm_btc:.6f} BTC")
     logger.info("期权持仓:")
     if positions.empty:
         logger.info("  (无)")
@@ -439,6 +449,7 @@ def _projected_margin_allowed(
     perp: PerpExecutor,
     summary: dict | None,
     target: dict[str, float],
+    current: dict[str, float] | None = None,
     regime: str,
 ) -> bool:
     if summary is None:
@@ -476,6 +487,21 @@ def _projected_margin_allowed(
     logger.info(f"目标组合 MM: {projected_mm:.6f} BTC ({projected_pct:.1%} / 上限 {limit:.0%})")
     if projected_pct <= limit:
         return True
+
+    # 净减仓调仓（每个 symbol |target| ≤ |current| 且至少一个严格减小）降风险，
+    # 即使目标组合 MM 仍超 new_risk 上限也应放行——否则账户卡在风险状态（P1-12）。
+    if current:
+        reduces_risk = all(
+            abs(float(target.get(sym, 0.0))) <= abs(float(cur)) + 1e-9
+            for sym, cur in current.items()
+        ) and any(
+            abs(float(target.get(sym, 0.0))) < abs(float(cur)) - 1e-9
+            for sym, cur in current.items()
+        )
+        if reduces_risk:
+            logger.info("目标组合为净减仓（降风险），越过 new_risk 上限放行")
+            return True
+
     logger.warning("目标组合超过真实账户 MM 上限，拒绝执行")
     return False
 
@@ -609,7 +635,12 @@ def run_strategy(cfg: dict, execute: bool) -> int:
     cfg["data"]["source"] = "deribit"
 
     execution_cfg = dict(cfg.get("execution", {}))
-    execution_cfg["dry_run"] = not execute
+    if execute:
+        # --execute 是真金白银路径：不允许被 execution.dry_run: true 静默降级，
+        # 也不允许用户以为 dry_run=false 就进了实盘（审计 P1-9）。这里显式钉死。
+        execution_cfg["dry_run"] = False
+    else:
+        execution_cfg["dry_run"] = True
     cfg["execution"] = execution_cfg
     try:
         rebalancer, perp, summary, actual = _prepare_live_context(cfg, execute=execute)
@@ -655,6 +686,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         perp=perp,
         summary=summary,
         target=target_dict,
+        current=actual or {},
         regime=regime,
     ):
         return 1
@@ -719,6 +751,13 @@ def main() -> int:
             with live_execution_lock():
                 return adopt_live_state(cfg)
         elif args.execute:
+            dcfg = cfg.get("deribit", {})
+            if not dcfg.get("testnet", False):
+                logger.warning("=" * 60)
+                logger.warning("*** MAINNET — 真实资金 ***")
+                logger.warning(f"    host={dcfg.get('host', 'https://www.deribit.com')}")
+                logger.warning("    即将按目标组合下单，不可撤销")
+                logger.warning("=" * 60)
             with live_execution_lock():
                 return run_strategy(cfg, execute=True)
         else:

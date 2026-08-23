@@ -64,6 +64,15 @@ class AuthError(ApiError):
     """鉴权 / 权限错误（api_key / 签名 / 权限不足）。"""
 
 
+# Deribit JSON-RPC 鉴权/权限错误码（以 docs.deribit.com/articles/errors.md 与
+# ccxt deribit.py/deribit.ts 为准，两个来源逐字一致）：
+#   10000=authorization_required, 13009=unauthorized, 13021=forbidden,
+#   11042=permission_denied, 13004=invalid signature（签名错）, 13006=token 过期。
+# 绝不混入 10009(not_enough_funds)/10028(too_many_requests)/10029(not_owner_of_order)
+# ——前者是资金不足、后两者是限流与订单归属，归为 AuthError 会误导运维并放弃重试。
+# message 匹配仅在 code 缺失时兜底（code 存在但未命中集合 → 视为可重试 ApiError）。
+_AUTH_ERROR_CODES = frozenset({10000, 11042, 13004, 13006, 13009, 13021})
+
 _AUTH_MARKERS = (
     "auth", "signature", "credential", "api key", "login",
     "permission", "authorized", "unauthorized",
@@ -110,13 +119,18 @@ class DeribitRest:
         """本地时钟与 Deribit 服务器对齐校验；偏差过大会让私有接口签名被拒，提前失败。
 
         默认 30s（小于 Deribit 常见 ~60s 签名窗口），为 RTT 留余量。
+        服务器时间不可解析时 fail-closed：此前 server_time_ms 返回 0.0 会静默
+        跳过校验，让时钟漂移的客户端带着会被拒的签名继续下单（审计 P1-8）。
         """
         try:
             server_ms = self.server_time_ms()
         except RuntimeError as exc:
             raise RuntimeError(f"无法获取 Deribit 服务器时间以校准时钟: {exc}") from exc
         if server_ms <= 0:
-            return
+            raise RuntimeError(
+                "Deribit 服务器时间不可解析（public/get_time 返回非正数），"
+                "无法校准时钟——拒绝在时钟状态未知的情况下执行实盘操作"
+            )
         drift_seconds = abs(time.time() * 1000.0 - server_ms) / 1000.0
         if drift_seconds > max_drift_seconds:
             raise RuntimeError(
@@ -194,7 +208,12 @@ class DeribitRest:
             message = err.get("message", err) if isinstance(err, dict) else err
             code = err.get("code") if isinstance(err, dict) else None
             # Deribit 鉴权/权限错误以 HTTP 200 + JSON-RPC error 返回，需在此识别。
-            if any(marker in str(message).lower() for marker in _AUTH_MARKERS):
+            # 优先按稳定错误码分类（审计 P1-10）；message 子串匹配仅在 code 缺失时
+            # 兜底——瞬时错误的 message 恰好含 "unauthorized" 等词不应被误判为
+            # AuthError（那会放弃重试、中断整轮调仓）。
+            if code in _AUTH_ERROR_CODES:
+                raise AuthError(f"Deribit 鉴权错误 (code={code}): {message}")
+            if code is None and any(marker in str(message).lower() for marker in _AUTH_MARKERS):
                 raise AuthError(f"Deribit 鉴权错误 (code={code}): {message}")
             raise ApiError(f"Deribit API 错误 (code={code}): {message}")
         # 成功响应必须含 result 键；代理/captive portal 的 {"status":"ok"} 会变成 None，

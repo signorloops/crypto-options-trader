@@ -162,7 +162,10 @@ class DeribitExecutionTest(unittest.TestCase):
         mm = simulate_portfolio_mm(rest, "BTC", positions, spec=spec)
 
         self.assertEqual(converted["BTC-PERPETUAL"], 10_000.0)
-        self.assertEqual(mm, 0.12)
+        # P1-12：maintenance_margin 是全组合当前 MM（含最近到期合约），
+        # projected_maintenance_margin 剔除最近到期合约、会系统性低估日权组合。
+        # 必须优先取全组合字段。
+        self.assertEqual(mm, 0.03)
         self.assertEqual(rest.params["simulated_positions"], converted)
         # 必须显式 add_positions=False：否则 Deribit 把 simulated_positions 叠加到
         # 当前实际持仓上算 MM，导致实盘保证金系统性高估、误拦合法调仓。
