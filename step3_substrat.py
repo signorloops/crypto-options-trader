@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -1133,17 +1133,19 @@ def simulate_wheel_with_tail(
     for i, date in enumerate(underlying_close.index):
         snap = snap_by_date.get(date)
         decision_ts = datetime(
-            date.year, date.month, date.day, decision_hour_utc, 0, 0, tzinfo=timezone.utc,
+            date.year, date.month, date.day, decision_hour_utc, 0, 0, tzinfo=UTC,
         )
         if snap is None:
             # 缺当日快照：用最近的「已发生」快照（as-of），不用 snapshots[-1]
-            # （后者可能是未来快照，引入前视偏差）；若无任何已发生快照则用首张。
+            # （后者可能是未来快照，引入前视偏差）；若无任何已发生快照则跳过——
+            # 数据起点前没有任何已发生信息，用首张（未来）快照等于前视（P2-24）。
             prior = [
                 s for s in snapshots
                 if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= date
             ]
-            snap = prior[-1] if prior else snapshots[0]
-            snap = _restamp_snapshot(snap, decision_ts)
+            if not prior:
+                continue
+            snap = _restamp_snapshot(prior[-1], decision_ts)
         spot = float(underlying_close.loc[date, col])
         iv = float(_series_value(iv_rank, date, 0.0))
         atm_value = _series_value(iv_series, date, None)

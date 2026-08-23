@@ -23,13 +23,18 @@ WHEEL_JOURNAL_PATH = OUTPUT_DIR / "substrat" / "wheel_journal.json"
 STRATEGY_LEDGER_PATH = OUTPUT_DIR / "substrat" / "strategy_ledger.csv"
 LIVE_STATE_PATH = OUTPUT_DIR / "live" / "execution_state.json"
 LIVE_LOCK_PATH = OUTPUT_DIR / "live" / "execution.lock"
+LIVE_LOG_PATH = OUTPUT_DIR / "live" / "trade.log"
 PNL_PATH = OUTPUT_DIR / "backtest" / "pnl.csv"
 LEDGER_PATH = OUTPUT_DIR / "backtest" / "ledger.csv"
 DEFAULT_CONFIG_PATH = CONFIG_DIR / "default.yaml"
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:
-    """加载 YAML 配置，account.yaml 存在时合并覆盖。"""
+    """加载 YAML 配置，account.yaml 存在时合并覆盖。
+
+    环境变量回退（P2-27）：DERIBIT_API_KEY / DERIBIT_API_SECRET 优先于
+    account.yaml 明文；account.yaml 存在时自动收紧权限为 0600。
+    """
     path = path or DEFAULT_CONFIG_PATH
     with open(path, encoding="utf-8") as fh:
         cfg = yaml.safe_load(fh)
@@ -38,11 +43,25 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
 
     account_path = CONFIG_DIR / "account.yaml"
     if account_path.exists():
+        # 凭证文件权限收紧：默认 umask 0644 会让 api_secret 对同机其他用户可读
+        import contextlib
+        with contextlib.suppress(OSError):
+            account_path.chmod(0o600)
         with open(account_path, encoding="utf-8") as fh:
             account_cfg = yaml.safe_load(fh) or {}
         if not isinstance(account_cfg, dict):
             raise TypeError(f"配置文件 {account_path} 顶层必须是 mapping")
         cfg = _deep_merge(cfg, account_cfg)
+
+    # 环境变量优先于文件（不落地、可注入容器/CI）
+    deribit = cfg.setdefault("deribit", {})
+    env_key = os.environ.get("DERIBIT_API_KEY")
+    env_secret = os.environ.get("DERIBIT_API_SECRET")
+    if env_key:
+        deribit["api_key"] = env_key
+    if env_secret:
+        deribit["api_secret"] = env_secret
+
     validate_config(cfg)
     return cfg
 
@@ -92,6 +111,7 @@ def ensure_output_dirs() -> None:
         STRATEGY_LEDGER_PATH,
         LIVE_STATE_PATH,
         LIVE_LOCK_PATH,
+        LIVE_LOG_PATH,
         PNL_PATH,
         LEDGER_PATH,
     ]:

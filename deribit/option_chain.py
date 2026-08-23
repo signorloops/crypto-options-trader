@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from deribit.rest import DeribitRest
 from models.option_math import black_scholes_delta, years_to_expiry
@@ -10,7 +10,7 @@ from models.symbols import OptionChainSnapshot, OptionQuote, SymbolMeta
 
 
 def _expiry_from_ts(ts_ms: int) -> str:
-    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y%m%d")
+    return datetime.fromtimestamp(ts_ms / 1000, tz=UTC).strftime("%Y%m%d")
 
 
 def parse_deribit_instrument(row: dict) -> SymbolMeta | None:
@@ -38,7 +38,14 @@ def parse_deribit_instrument(row: dict) -> SymbolMeta | None:
         contract_size=float(row.get("contract_size", 1.0)),
         is_active=row.get("is_active", True),
         expiration_timestamp=datetime.fromtimestamp(
-            row["expiration_timestamp"] / 1000, tz=timezone.utc,
+            row["expiration_timestamp"] / 1000, tz=UTC,
+        ),
+        creation_date=(
+            datetime.fromtimestamp(row["creation_timestamp"] / 1000, tz=UTC)
+            .date()
+            .isoformat()
+            if row.get("creation_timestamp")
+            else None
         ),
     )
 
@@ -74,7 +81,7 @@ def fetch_deribit_option_chain(
             except RuntimeError:
                 continue
 
-    now = datetime.now(tz=timezone.utc)
+    now = datetime.now(tz=UTC)
     quotes: list[OptionQuote] = []
 
     for row in summaries:

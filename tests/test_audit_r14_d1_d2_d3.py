@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 from deribit.executor import OptionsRebalancer
@@ -21,7 +21,7 @@ from models.symbols import OptionQuote
 from run_trade import _persist_live_state
 from strategy.wheel import ShortLeg, WheelPhase, WheelState
 
-NOW = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
 
 
 def _put_quote(symbol: str = "BTC-260731-90000-P", *, mark: float = 0.02) -> OptionQuote:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -49,7 +49,7 @@ def fetch_funding_rate_history(
         rate = item.get("interest_8h", item.get("interest_1h"))
         if ms is None or rate is None:
             continue
-        day = datetime.fromtimestamp(float(ms) / 1000.0, tz=timezone.utc)
+        day = datetime.fromtimestamp(float(ms) / 1000.0, tz=UTC)
         day_ts = pd.Timestamp(day).tz_localize(None).normalize()
         rows.append((day_ts, float(rate)))
 

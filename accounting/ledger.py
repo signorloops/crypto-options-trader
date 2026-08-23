@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 import pandas as pd
 
 
-class EventType(str, Enum):
+class EventType(StrEnum):
     OPTION_TRADE = "option_trade"
     OPTION_MTM = "option_mtm"
     OPTION_SETTLEMENT = "option_settlement"

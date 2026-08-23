@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from accounting.ledger import EventType, LedgerEvent
 from models.instruments import PERP_COL
 
 
-class IntentAction(str, Enum):
+class IntentAction(StrEnum):
     BUY_OPTION = "buy_option"
     SELL_OPTION = "sell_option"
     REBALANCE_PERP = "rebalance_perp"

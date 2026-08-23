@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from models.symbols import OptionChainSnapshot, OptionQuote
 
@@ -15,7 +15,7 @@ def _quote(**overrides) -> OptionQuote:
         "expiry_str": "20260101",
         "strike": 100_000,
         "option_type": "P",
-        "timestamp": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "timestamp": datetime(2026, 1, 1, tzinfo=UTC),
     }
     base.update(overrides)
     return OptionQuote(**base)
@@ -40,16 +40,16 @@ class SymbolsTest(unittest.TestCase):
         self.assertAlmostEqual(_quote(mark_price=0.0, bid_price=0.04, ask_price=0.06).mark, 0.05)
 
     def test_dte_uses_timestamp(self) -> None:
-        q = _quote(expiry_str="20260108", timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        q = _quote(expiry_str="20260108", timestamp=datetime(2026, 1, 1, tzinfo=UTC))
         self.assertEqual(q.dte, 7)
         # Past expiry -> floored at 0
         self.assertEqual(
-            _quote(expiry_str="20260101", timestamp=datetime(2026, 1, 5, tzinfo=timezone.utc)).dte,
+            _quote(expiry_str="20260101", timestamp=datetime(2026, 1, 5, tzinfo=UTC)).dte,
             0,
         )
 
     def test_option_chain_filter_by_underlying_expiry_type(self) -> None:
-        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        ts = datetime(2026, 1, 1, tzinfo=UTC)
         btc_put_90 = _quote(raw_symbol="BTC-260101-90000-P", strike=90_000, timestamp=ts)
         btc_put_100 = _quote(raw_symbol="BTC-260101-100000-P", strike=100_000, timestamp=ts)
         btc_call = _quote(raw_symbol="BTC-260101-100000-C", option_type="C", strike=100_000, timestamp=ts)
@@ -68,7 +68,7 @@ class SymbolsTest(unittest.TestCase):
 
     def test_option_chain_filter_malformed_expiry_matches_nothing(self) -> None:
         # A bad expiry filter degrades gracefully to an empty result (no crash).
-        ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        ts = datetime(2026, 1, 1, tzinfo=UTC)
         snap = OptionChainSnapshot("Synthetic", "BTC", ts, [_quote(timestamp=ts)])
         self.assertEqual(snap.filter(expiry="not-a-date"), [])
 

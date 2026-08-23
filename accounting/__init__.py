@@ -6,6 +6,6 @@ __all__ = [
     "EventType",
     "Ledger",
     "LedgerEvent",
-    "PremiumSummary",
     "PositionBook",
+    "PremiumSummary",
 ]

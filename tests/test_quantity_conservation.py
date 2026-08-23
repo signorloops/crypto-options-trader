@@ -7,7 +7,7 @@ tail/wing 按聚合短 Put 风险量匹配。
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -32,7 +32,7 @@ class QuantityConservationTest(unittest.TestCase):
             mark_price=0.12,
             delta=-0.8,
             index_price=90_000,
-            timestamp=datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 1, 1, 9, 0, tzinfo=UTC),
         )
         state = WheelState(
             phase=WheelPhase.SHORT_PUT,
@@ -40,7 +40,7 @@ class QuantityConservationTest(unittest.TestCase):
         )
         cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig(), perp_size_btc=1.0, perp_spec=SPEC)
         snap = OptionChainSnapshot(
-            "Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc), [],
+            "Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=UTC), [],
         )
 
         state, _, _, _ = run_wheel_day(
@@ -54,7 +54,7 @@ class QuantityConservationTest(unittest.TestCase):
 
     def test_short_calls_never_exceed_synthetic_lot(self) -> None:
         spot = 100_000.0
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
         state = WheelState(
             phase=WheelPhase.LONG_PERP,
             perp_contracts=contracts_for_btc_exposure(spot, 1.0, SPEC),
@@ -92,7 +92,7 @@ class QuantityConservationTest(unittest.TestCase):
         self.assertLessEqual(aggregate_calls, lot_btc + 1e-9)
 
     def test_tail_quantity_tracks_aggregate_short_put_quantity(self) -> None:
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
         weekly_put = OptionQuote(
             "BTC-260109-90000-P", "BTC", "20260109", 90_000, "P",
             mark_price=0.05, delta=-0.25, index_price=100_000, timestamp=now,

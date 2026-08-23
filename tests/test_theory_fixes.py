@@ -16,7 +16,7 @@ delivery_risk_floor_btc 以闭式上确界兜底，并接入 estimate_portfolio_
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -38,7 +38,7 @@ from strategy.lots import OPTION_CONTRACT_SIZE_BTC, open_synthetic_lot
 from strategy.wheel import ShortLeg, WheelConfig, WheelState, _settle_expired_legs
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
-NOW = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
 
 
 def _quote(symbol: str, strike: float, opt_type: str, mark: float, delta: float,
@@ -184,7 +184,7 @@ class WingQuantityMatchesPerpExposureTest(unittest.TestCase):
         self.assertAlmostEqual(qty, 1.0, "C 侧无短腿时仍回退配置张数")
 
 
-_TS_P0 = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+_TS_P0 = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
 
 
 def _p0_put(symbol: str, expiry: str, strike: float, mark: float, delta: float) -> OptionQuote:

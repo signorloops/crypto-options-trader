@@ -192,9 +192,8 @@ def _check_constraint(path: str, value: Any, kind: str) -> None:
     elif kind == "bounded":
         if not 0.0 <= number <= 1.0:
             raise ConfigError(f"{path} 必须在 [0, 1] 范围")
-    elif kind == "pct_lt1":
-        if not 0.0 <= number < 1.0:
-            raise ConfigError(f"{path} 必须在 [0, 1) 范围")
+    elif kind == "pct_lt1" and not 0.0 <= number < 1.0:
+        raise ConfigError(f"{path} 必须在 [0, 1) 范围")
 
 
 def validate(cfg: dict[str, Any]) -> None:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from models.option_math import (
@@ -30,6 +30,9 @@ class SymbolMeta:
     # 交易所 instrument metadata 的交割时刻（tz-aware UTC）；缺失时由
     # expiration_utc 回退到 expiry_str 的 Deribit 标准 08:00 UTC。
     expiration_timestamp: datetime | None = None
+    # Deribit instrument 的创建/上市日期（ISO 格式 YYYY-MM-DD）；用于
+    # is_daily_option_expiry_by_creation 区分「周五到期的 daily」与周权。
+    creation_date: str | None = None
 
     @property
     def expiration_utc(self) -> datetime:
@@ -67,6 +70,9 @@ class OptionQuote:
     # 交易所 instrument metadata 的交割时刻（tz-aware UTC）；缺失时回退
     # expiry_str 的 Deribit 标准 08:00 UTC（见 expiration_utc）。
     expiration_timestamp: datetime | None = None
+    # Deribit instrument 的创建/上市日期（ISO 格式 YYYY-MM-DD）；用于
+    # is_daily_option_expiry_by_creation 区分「周五到期的 daily」与周权。
+    creation_date: str | None = None
 
     @property
     def expiration_utc(self) -> datetime:
@@ -77,14 +83,13 @@ class OptionQuote:
     @property
     def hours_to_expiry(self) -> float:
         """距交割的小时数（按 quote timestamp；已交割为负值）。"""
-        now = self.timestamp or datetime.now(timezone.utc)
+        now = self.timestamp or datetime.now(UTC)
         return hours_to_expiry(self.expiration_utc, now)
 
     @property
     def mid_price(self) -> float | None:
-        if self.bid_price is not None and self.ask_price is not None:
-            if self.bid_price > 0 and self.ask_price > 0:
-                return (self.bid_price + self.ask_price) / 2
+        if self.bid_price is not None and self.ask_price is not None and self.bid_price > 0 and self.ask_price > 0:
+            return (self.bid_price + self.ask_price) / 2
         return self.mark_price
 
     @property

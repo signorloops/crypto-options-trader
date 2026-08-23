@@ -32,7 +32,6 @@ def should_roll_tail(
     # 同口径定价判断：候选（~60D）与现腿（近到期、已衰减）期限不同，原始 BTC 价格
     # 不可比（远期天然比近到期腿贵，旧实现因此几乎永不滚动）；改用期限无关的隐含
     # 波动率识别真正异常贵的候选。IV 缺失则跳过该判断，由盘口/资金两道闸把关。
-    if candidate.mark_iv and current.mark_iv:
-        if candidate.mark_iv > current.mark_iv * expensive_mult:
-            return False, "远期隐含波动率过贵"
+    if candidate.mark_iv and current.mark_iv and candidate.mark_iv > current.mark_iv * expensive_mult:
+        return False, "远期隐含波动率过贵"
     return True, "盘口/定价/资金 OK"

@@ -15,11 +15,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
-from common import WHEEL_JOURNAL_PATH, load_config, log_setup
+from common import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs, load_config, log_setup
 from deribit.executor import OptionsRebalancer
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
@@ -51,6 +51,24 @@ logger = logging.getLogger(__name__)
 def show_status(cfg: dict | None = None) -> None:
     cfg = cfg or load_config()
     spec = get_perp_spec(get_perp_symbol(cfg), cfg)
+    # 实盘部署的主数据源是 execution_state.json（含真实成交/持仓/committed
+    # 策略），离线研究 journal 只在无实盘状态时作回退（P2-28）。
+    live_state = LiveExecutionState.load()
+    if live_state is not None:
+        logger.info(f"实盘状态: {live_state.status} ({live_state.updated_at})")
+        logger.info(f"阶段: {live_state.phase}")
+        logger.info(f"regime: {live_state.regime}")
+        actual = live_state.actual_positions
+        if actual:
+            logger.info("实盘持仓:")
+            for sym, qty in actual.items():
+                if sym == PERP_COL:
+                    logger.info(f"  Perp {abs(qty):.0f} 张 {'多' if qty > 0 else '空'}")
+                else:
+                    side = "卖" if qty < 0 else "买"
+                    logger.info(f"  {side} {abs(qty):.1f} 张 {sym}")
+        return
+
     if not WHEEL_JOURNAL_PATH.exists():
         logger.info("尚无 Wheel 日志，请先运行 run_all.py 或 run_trade.py --plan")
         return
@@ -61,9 +79,6 @@ def show_status(cfg: dict | None = None) -> None:
     last = journal[-1]
     logger.info(f"日期: {last['date']}")
     logger.info(f"阶段: {last['phase']}")
-    live_state = LiveExecutionState.load()
-    if live_state is not None:
-        logger.info(f"实盘状态: {live_state.status} ({live_state.updated_at})")
     logger.info(f"IV rank: {last.get('iv_rank', 0):.1%}")
     logger.info(f"现货: {last.get('spot', 0):,.0f}")
     actions = list(last.get("wheel_actions", [])) + list(last.get("tail_actions", []))
@@ -229,7 +244,7 @@ def _persist_live_state(
 
     if commit_strategy:
         committed_strategy = strategy
-        committed_at = datetime.now(timezone.utc).isoformat()
+        committed_at = datetime.now(UTC).isoformat()
     else:
         # plan / partial / adopt：不推进策略账本
         committed_strategy = previous.strategy if previous else None
@@ -319,7 +334,7 @@ def _snapshot_for_decision(cache: dict, decision_date: str, cfg: dict):
     decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
     day = pd.Timestamp(decision_date)
     decision_ts = datetime(
-        day.year, day.month, day.day, decision_hour_utc, 0, 0, tzinfo=timezone.utc,
+        day.year, day.month, day.day, decision_hour_utc, 0, 0, tzinfo=UTC,
     )
     snapshots = cache["snapshots"]
     snap_by_date = {
@@ -729,7 +744,8 @@ def run_strategy(cfg: dict, execute: bool) -> int:
 
 
 def main() -> int:
-    log_setup()
+    ensure_output_dirs()
+    log_setup(log_file=LIVE_LOG_PATH)
     parser = argparse.ArgumentParser(description="Wheel + Perp + Calendar")
     g = parser.add_mutually_exclusive_group(required=True)
     g.add_argument("--plan", action="store_true")

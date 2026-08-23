@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any, Iterator
+from typing import Any
 
 import pandas as pd
 
@@ -172,7 +173,7 @@ def _link_oos_equity(
         new_eq: list[float] = []
         new_pnl: list[float] = []
         keep_mask: list[bool] = []
-        for dt, ret in zip(p.index, rets):
+        for dt, ret in zip(p.index, rets, strict=False):
             if dt in seen_dates:
                 keep_mask.append(False)
                 continue
@@ -187,7 +188,7 @@ def _link_oos_equity(
             continue
         p["equity_btc"] = new_eq
         p["daily_pnl"] = new_pnl
-        p["strategy_return"] = [r for r, keep in zip(rets, keep_mask) if keep]
+        p["strategy_return"] = [r for r, keep in zip(rets, keep_mask, strict=False) if keep]
         p["cumulative_pnl"] = p["equity_btc"] - float(initial)
         p["cumulative_return"] = (
             p["cumulative_pnl"] / float(initial) if initial > 0 else 0.0

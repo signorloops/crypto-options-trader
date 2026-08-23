@@ -375,7 +375,7 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 
 - synthetic 链无真实 funding/跳空/深度；正式 research 需历史 chain + funding 序列
 - 期权日频 MTM；交割价默认要求显式 delivery（或 smoke 开启 proxy）
-- 单槽 wing 尚不能同时持有 Put+Call（见交接文档）
+- 双边 wing 已支持（可同时持有 Put+Call，见 §0.14 修复后的 `strategy/tail.py`）
 
 ---
 
@@ -390,7 +390,7 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 1. 检测捡尸体模式 (carcass)
 2. 检测趋势 (trend)、波动属性偏好 (tenor_bias)
 3. 到期期权现金结算，周 Put/Call 的 ITM 结算切换 Wheel 阶段
-4. 日权止盈检查 (_check_daily_take_profit)     ← volatile only
+4. 日权止盈检查 (_check_daily_take_profit)     ← 按腿上持久 exit policy（不随 regime 失效）
 5. 趋势平逆风腿 (_trim_wind_legs)              ← volatile + 单边
 6. 同步 phase (_sync_phase)
 7. iv_rank 门控通过 → 卖权开仓 + 下跌分批卖 Put
@@ -630,7 +630,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 3. 将真实 `equity` 注入配置，再执行 Step1(deribit) → Step2 → Step3
 4. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`
 5. 调用 `simulate_portfolio(add_positions=false, simulated_positions=target)`，检查 `projected_maintenance_margin`
-6. 增加永续敞口时先成交永续；期权按平空头→买保护→卖旧保护→开空头执行；减少永续时最后执行
+6. 先成交期权（保护腿 / 短腿屏障必须先确认），再成交永续；减少永续时最后执行
 7. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；取消失败同样判定为未完成
 8. 最后重新查询完整仓位，保存 confirmed/partial 状态、成交明细与累计期权成交现金流；默认同一 UTC 日期不重复生成目标
 
@@ -860,7 +860,7 @@ python run_trade.py --execute
 1. **回测**：费率表已落地，但正式 research 仍缺完整历史 chain/funding；synthetic 仅 smoke。
 2. **合成数据**：回撤偏浅，下跌分批 / 捡尸体日志可能很少。
 3. **单标的**：默认仅 BTC；ETH 需扩展 universe 与 perp 配置。
-4. **Wing 单槽**：尚不能同时持有 Put+Call wing。
+4. **Wing 双边**：可同时持有 Put+Call wing（§0.14 修复后）。
 5. **Greeks**：Deribit 链缺 Delta 时用 mark IV 和 Black-Scholes 近似。
 6. **实盘**：默认 `dry_run: true`；上线前须 testnet 端到端验证。
 

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from unittest.mock import patch
 
 import pandas as pd
@@ -32,7 +32,7 @@ from strategy.lots import (
 from strategy.wheel import ShortLeg, WheelPhase, WheelState
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
-NOW = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
 
 
 def _put_quote(symbol: str = "BTC-260731-90000-P", *, mark: float = 0.02) -> OptionQuote:
@@ -54,7 +54,7 @@ def _open_lot(matched: float = 0.0, remaining: float = 1.0) -> SyntheticExposure
         perp_contracts_opened=10_000.0,
         perp_reference_price=100_000.0,
         basis_strike_usd=100_000.0,
-        opened_at=datetime(2026, 7, 17, 8, 0, tzinfo=timezone.utc),
+        opened_at=datetime(2026, 7, 17, 8, 0, tzinfo=UTC),
         remaining_synthetic_btc=remaining,
         matched_short_call_btc=matched,
         status="open",

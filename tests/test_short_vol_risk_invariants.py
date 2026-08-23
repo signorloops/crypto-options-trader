@@ -6,7 +6,7 @@ Phase 4 修复 P1-2；Phase 5 修复 P1-3/P1-4/P1-5。
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -36,7 +36,7 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
             "P",
             mark_price=0.01,
             delta=-0.25,
-            timestamp=datetime(2026, 7, 18, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 18, 9, 0, tzinfo=UTC),
         )
         base = {"account": {"equity_btc": 1.0}, "wheel": {}}
 
@@ -81,7 +81,7 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
             "P",
             mark_price=0.01,
             delta=-0.25,
-            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
         )
 
         mm = estimate_portfolio_mm([ShortLegRef(quote, 1.0)], spot=100_000, mc=MarginConfig())
@@ -102,7 +102,7 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
         self.assertEqual(sides, {"P", "C"}, "双边 short 必须同时持有 Put/Call wings")
 
     def test_tail_budget_strictly_limits_normal_buys(self) -> None:
-        now = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
         state = WheelState()
         state.premium.credit(1.0, "seed", "2026-07-09")
         candidate = OptionQuote(
@@ -143,7 +143,7 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
             "P",
             mark_price=0.10,
             delta=-0.25,
-            timestamp=datetime(2026, 7, 9, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 9, 9, 0, tzinfo=UTC),
         )
         current = OptionQuote(
             entry.raw_symbol,
@@ -153,7 +153,7 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
             "P",
             mark_price=0.01,
             delta=-0.05,
-            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
         )
         state = WheelState(shorts=[ShortLeg(entry, 0.10, "daily", "P", 1.0)])
         actions: list = []

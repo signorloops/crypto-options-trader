@@ -127,7 +127,7 @@ def wait_for_order_fill(
             time.sleep(poll_interval_seconds)
         try:
             current = rest.private_get("private/get_order_state", {"order_id": order_id})
-        except RuntimeError:
+        except RuntimeError as exc:
             # 轮询本身瞬时失败：订单状态未知。重试若干次；持续失败则主动取消
             # （我们持有 order_id）以满足「成交或取消」，再以 OrderNotConfirmed 上抛。
             poll_errors += 1
@@ -136,7 +136,7 @@ def wait_for_order_fill(
                 raise OrderNotConfirmed(
                     f"订单 {order_id} 轮询连续 {poll_errors} 次失败，已尝试取消；成交状态未确认",
                     partial_fill=_capture_partial_fill(rest, order_id),
-                )
+                ) from exc
             continue
         poll_errors = 0
         state = str((current or {}).get("order_state", "")).lower()

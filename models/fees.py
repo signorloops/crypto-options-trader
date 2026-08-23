@@ -57,7 +57,7 @@ class FeeSchedule:
     tiers: tuple[FeeTier, ...] = field(default_factory=lambda: DEFAULT_TIERS)
 
     @classmethod
-    def from_config(cls, cfg: dict | None) -> "FeeSchedule":
+    def from_config(cls, cfg: dict | None) -> FeeSchedule:
         """从 backtest 配置构建；保留旧扁平字段作为覆盖。"""
         cfg = cfg or {}
         b = cfg.get("backtest", {})
@@ -149,3 +149,27 @@ def is_daily_option_expiry(expiry_str: str) -> bool:
     from models.option_math import expiry_date
 
     return expiry_date(expiry_str).weekday() != 4
+
+
+def is_daily_option_expiry_by_creation(expiry_str: str, creation_date_str: str | None) -> bool:
+    """优先用「创建日 → 到期日」的期间差判断 daily；无法确定时回落周五启发式。
+
+    Deribit daily 期权是当日创建、次日或第三日到期（1–2 天）；周权是每周五创建、
+    下周五到期（7 天）；月权是月末周五。用创建-到期差 ≤ 2 天判 daily 比
+    「非周五=日权」更准——周五到期的 daily（如节假日调整）不再被误收交割费。
+    """
+    from models.option_math import expiry_date
+
+    expiry = expiry_date(expiry_str)
+    if creation_date_str:
+        try:
+            from datetime import datetime
+            creation = datetime.strptime(creation_date_str, "%Y-%m-%d").date()
+            delta_days = (expiry - creation).days
+            if 0 < delta_days <= 2:
+                return True
+            if delta_days >= 6:
+                return False
+        except ValueError:
+            pass
+    return expiry.weekday() != 4

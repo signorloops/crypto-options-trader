@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -51,7 +51,7 @@ class AuditResidualA1Test(unittest.TestCase):
         put = OptionQuote(
             "BTC-260102-100000-P", "BTC", "20260102", 100_000, "P",
             mark_price=0.12, delta=-0.8, index_price=spot_open,
-            timestamp=datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 1, 1, 9, 0, tzinfo=UTC),
         )
         state = WheelState(
             phase=WheelPhase.SHORT_PUT,
@@ -59,7 +59,7 @@ class AuditResidualA1Test(unittest.TestCase):
         )
         cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig(), perp_spec=SPEC)
         empty = OptionChainSnapshot(
-            "Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc), [],
+            "Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=UTC), [],
         )
         state, _, _, _ = run_wheel_day(
             state, pd.Timestamp("2026-01-02 09:00:00"), empty, spot_open, 0.0, cfg,
@@ -73,7 +73,7 @@ class AuditResidualA1Test(unittest.TestCase):
         call = OptionQuote(
             "BTC-260109-100000-C", "BTC", "20260109", 100_000, "C",
             mark_price=0.20, delta=0.9, index_price=130_000,
-            timestamp=datetime(2026, 1, 8, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 1, 8, 9, 0, tzinfo=UTC),
         )
         state.shorts = [ShortLeg(call, 0.02, "weekly", "C", 1.0)]
         state.phase = WheelPhase.SHORT_CALL
@@ -92,7 +92,7 @@ class AuditResidualA2Test(unittest.TestCase):
     def test_force_reduce_releases_call_cover_allocation(self) -> None:
         """A2: 强平备兑 Call 必须释放 lot.matched，恢复 cover 容量。"""
         spot = 100_000.0
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
         call = OptionQuote(
             "BTC-260109-105000-C", "BTC", "20260109", 105_000, "C",
             mark_price=0.05, delta=0.3, index_price=spot, timestamp=now,
@@ -188,7 +188,7 @@ class AuditResidualA3A9Test(unittest.TestCase):
         quote = OptionQuote(
             "BTC-260717-90000-P", "BTC", "20260717", 90_000, "P",
             mark_price=0.02, mark_iv=0.50, delta=-0.25, index_price=100_000,
-            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
         )
         snap = OptionChainSnapshot("test", "BTC", quote.timestamp, [quote])
         state = WheelState()

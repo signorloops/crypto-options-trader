@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
@@ -51,7 +51,7 @@ def _weekly_put_state() -> tuple[WheelState, OptionQuote]:
         mark_price=0.12,
         delta=-0.8,
         index_price=90_000,
-        timestamp=datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc),
+        timestamp=datetime(2026, 1, 1, 9, 0, tzinfo=UTC),
     )
     state = WheelState(
         phase=WheelPhase.SHORT_PUT,
@@ -62,7 +62,7 @@ def _weekly_put_state() -> tuple[WheelState, OptionQuote]:
 
 def _run_at(state: WheelState, quote: OptionQuote, when: str):
     ts = pd.Timestamp(when)  # naive → 显式按 UTC 归一化
-    snap_ts = ts.to_pydatetime().replace(tzinfo=timezone.utc)
+    snap_ts = ts.to_pydatetime().replace(tzinfo=UTC)
     snap = OptionChainSnapshot("Synthetic", "BTC", snap_ts, [quote])
     cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig())
     return run_wheel_day(state, ts, snap, 90_000, 0.0, cfg, return_actions=True)
@@ -77,7 +77,7 @@ class PreciseExpiryTimestampTest(unittest.TestCase):
         from models.symbols import SymbolMeta
 
         meta = SymbolMeta("BTC-260103-90000-P", "BTC", "20260103", 90_000, "P", "BTC")
-        self.assertEqual(meta.expiration_utc, datetime(2026, 1, 3, 8, 0, tzinfo=timezone.utc))
+        self.assertEqual(meta.expiration_utc, datetime(2026, 1, 3, 8, 0, tzinfo=UTC))
 
         quote = OptionQuote(
             "BTC-260103-90000-P",
@@ -85,9 +85,9 @@ class PreciseExpiryTimestampTest(unittest.TestCase):
             "20260103",
             90_000,
             "P",
-            timestamp=datetime(2026, 1, 3, 7, 59, 59, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 1, 3, 7, 59, 59, tzinfo=UTC),
         )
-        self.assertEqual(quote.expiration_utc, datetime(2026, 1, 3, 8, 0, tzinfo=timezone.utc))
+        self.assertEqual(quote.expiration_utc, datetime(2026, 1, 3, 8, 0, tzinfo=UTC))
         # 到期日 07:59:59 UTC：尚未交割，剩余时间 > 0
         self.assertGreater(quote.hours_to_expiry, 0.0)
 
@@ -107,17 +107,17 @@ class PreciseExpiryTimestampTest(unittest.TestCase):
         self.assertEqual(meta.expiry_str, "20260103")
         self.assertEqual(
             meta.expiration_timestamp,
-            datetime(2026, 1, 3, 8, 0, tzinfo=timezone.utc),
+            datetime(2026, 1, 3, 8, 0, tzinfo=UTC),
         )
 
     def test_naive_timestamps_are_explicitly_normalized_to_utc(self) -> None:
         from models.option_math import hours_to_expiry, settlement_due
 
-        expiration = datetime(2026, 1, 3, 8, 0, tzinfo=timezone.utc)
+        expiration = datetime(2026, 1, 3, 8, 0, tzinfo=UTC)
         self.assertFalse(settlement_due(expiration, datetime(2026, 1, 3, 7, 59, 59)))
         self.assertTrue(settlement_due(expiration, pd.Timestamp("2026-01-03 08:00:00")))
         self.assertAlmostEqual(
-            hours_to_expiry(expiration, datetime(2026, 1, 2, 8, 0, tzinfo=timezone.utc)),
+            hours_to_expiry(expiration, datetime(2026, 1, 2, 8, 0, tzinfo=UTC)),
             24.0,
         )
 
@@ -126,7 +126,7 @@ class WheelSettlementTimingTest(unittest.TestCase):
     def test_no_settlement_before_0800_utc_on_expiry_day(self) -> None:
         for when in ("2026-01-02 07:29:00", "2026-01-02 07:30:00", "2026-01-02 07:59:59"):
             state, quote = _weekly_put_state()
-            state, positions, _, actions = _run_at(state, quote, when)
+            state, _positions, _, actions = _run_at(state, quote, when)
             self.assertEqual(
                 _settlement_actions(actions),
                 [],
@@ -139,7 +139,7 @@ class WheelSettlementTimingTest(unittest.TestCase):
         expected_payoff = (100_000 - 90_000) / 90_000
         for when in ("2026-01-02 08:00:00", "2026-01-02 08:00:01"):
             state, quote = _weekly_put_state()
-            state, positions, _, actions = _run_at(state, quote, when)
+            state, _positions, _, actions = _run_at(state, quote, when)
             settlements = _settlement_actions(actions)
             self.assertEqual(len(settlements), 1, f"{when} 应结算且只结算一次")
             self.assertAlmostEqual(settlements[0].cashflow_btc, -expected_payoff)
@@ -225,7 +225,7 @@ class BacktestSettlementLedgerTest(unittest.TestCase):
 
 
 class DailySelectorCutoffTest(unittest.TestCase):
-    NOW = datetime(2026, 7, 17, 9, 0, tzinfo=timezone.utc)  # 到期日，已交割
+    NOW = datetime(2026, 7, 17, 9, 0, tzinfo=UTC)  # 到期日，已交割
 
     def _quote(self, symbol: str, expiry: str) -> OptionQuote:
         return OptionQuote(

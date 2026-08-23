@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time
 from math import erf, log, sqrt
 from typing import Any
 
@@ -117,8 +117,8 @@ def coerce_utc(value: Any) -> datetime:
     if not isinstance(value, datetime):
         value = datetime.fromisoformat(str(value))
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def expiry_timestamp_utc(expiry_str: str) -> datetime:
@@ -128,7 +128,7 @@ def expiry_timestamp_utc(expiry_str: str) -> datetime:
     为准（SymbolMeta/OptionQuote.expiration_timestamp），不要只从 symbol 推日期。
     """
     d = expiry_date(expiry_str)
-    return datetime.combine(d, time(DERIBIT_SETTLEMENT_HOUR_UTC), tzinfo=timezone.utc)
+    return datetime.combine(d, time(DERIBIT_SETTLEMENT_HOUR_UTC), tzinfo=UTC)
 
 
 def settlement_due(expiration_ts: Any, now: Any) -> bool:
@@ -168,10 +168,7 @@ def black_scholes_price_btc(
     vol_sqrt_t = iv * sqrt(t_years)
     d1 = (log(spot / strike) + 0.5 * iv * iv * t_years) / vol_sqrt_t
     d2 = d1 - vol_sqrt_t
-    if option_type.upper() == "C":
-        price_usd = spot * norm_cdf(d1) - strike * norm_cdf(d2)
-    else:
-        price_usd = strike * norm_cdf(-d2) - spot * norm_cdf(-d1)
+    price_usd = spot * norm_cdf(d1) - strike * norm_cdf(d2) if option_type.upper() == "C" else strike * norm_cdf(-d2) - spot * norm_cdf(-d1)
     return max(price_usd / spot, 0.0)
 
 

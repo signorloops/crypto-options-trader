@@ -185,10 +185,8 @@ class LiveExecutionTest(unittest.TestCase):
     def test_live_execution_lock_rejects_a_concurrent_process(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "execution.lock"
-            with live_execution_lock(path):
-                with self.assertRaisesRegex(RuntimeError, "另一个实盘进程"):
-                    with live_execution_lock(path):
-                        self.fail("concurrent lock unexpectedly acquired")
+            with live_execution_lock(path), self.assertRaisesRegex(RuntimeError, "另一个实盘进程"), live_execution_lock(path):
+                self.fail("concurrent lock unexpectedly acquired")
 
 
 if __name__ == "__main__":

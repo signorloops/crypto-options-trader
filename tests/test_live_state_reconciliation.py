@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pandas as pd
@@ -48,7 +48,7 @@ def _put_quote(symbol: str = "BTC-260731-90000-P", *, mark: float = 0.02) -> Opt
         mark_iv=0.50,
         delta=-0.25,
         index_price=100_000,
-        timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc),
+        timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
     )
 
 
@@ -64,7 +64,7 @@ def _open_lot() -> SyntheticExposureLot:
         perp_contracts_opened=10_000.0,
         perp_reference_price=90_000.0,
         basis_strike_usd=90_000.0,
-        opened_at=datetime(2026, 7, 17, 8, 0, tzinfo=timezone.utc),
+        opened_at=datetime(2026, 7, 17, 8, 0, tzinfo=UTC),
         remaining_synthetic_btc=1.0,
         matched_short_call_btc=0.0,
         status="open",
@@ -193,7 +193,7 @@ class LiveStateReconciliationTest(unittest.TestCase):
             mark_price=0.01,
             delta=0.20,
             index_price=100_000,
-            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
         )
         snap = OptionChainSnapshot("test", "BTC", quote.timestamp, [quote])
         day = pd.Timestamp("2026-07-10")

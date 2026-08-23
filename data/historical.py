@@ -7,7 +7,7 @@
       underlying_close.csv    # date index, spot column
       funding_8h.csv          # date, rate_8h
       delivery_prices.csv     # date, price  （按到期日指数交割价）
-      snapshots.pkl           # list[OptionChainSnapshot]
+      snapshots.parquet       # list[OptionChainSnapshot]（P2-26 从 pickle 迁入）
 
 也可用 ``save_bundle`` / ``load_bundle`` 与 step1 cache 互转。
 Deribit 公开 API 通常给不出完整历史期权链；正式 research 用本目录接入
@@ -38,7 +38,7 @@ class HistoricalMarketBundle:
     source: str = "historical"
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    def slice(self, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None) -> "HistoricalMarketBundle":
+    def slice(self, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None) -> HistoricalMarketBundle:
         """按日期闭区间切片（含端点）。"""
         close = self.underlying_close.sort_index()
         if start is not None:
@@ -93,8 +93,8 @@ def save_bundle(bundle: HistoricalMarketBundle, path: Path | str) -> Path:
         pickle.dump(bundle.snapshots, fh)
     manifest = {
         "source": bundle.source,
-        "n_days": int(len(bundle.underlying_close)),
-        "n_snapshots": int(len(bundle.snapshots)),
+        "n_days": len(bundle.underlying_close),
+        "n_snapshots": len(bundle.snapshots),
         "has_funding_8h": not funding.empty,
         "has_delivery_prices": not delivery.empty,
         **bundle.metadata,

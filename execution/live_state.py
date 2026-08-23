@@ -7,7 +7,7 @@ import logging
 import os
 import shutil
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from common import LIVE_STATE_PATH, ensure_output_dirs
@@ -35,7 +35,7 @@ class LiveExecutionState:
     version: int = 2
 
     @classmethod
-    def load(cls, path: Path = LIVE_STATE_PATH) -> "LiveExecutionState | None":
+    def load(cls, path: Path = LIVE_STATE_PATH) -> LiveExecutionState | None:
         """读取持久化状态；主文件损坏时回退 .bak，双败返回 None（fail-closed）。
 
         修复前 load() 裸 json.loads：掉电/截断导致的 JSONDecodeError(ValueError)
@@ -69,7 +69,7 @@ class LiveExecutionState:
 
     def save(self, path: Path = LIVE_STATE_PATH) -> None:
         ensure_output_dirs()
-        self.updated_at = datetime.now(timezone.utc).isoformat()
+        self.updated_at = datetime.now(UTC).isoformat()
         tmp = path.with_suffix(path.suffix + ".tmp")
         # fsync 数据块先于 rename：否则掉电时 rename 元数据可先于数据落盘，
         # 留下空/截断主文件且 .tmp 已被消耗（审计 P0-4）。

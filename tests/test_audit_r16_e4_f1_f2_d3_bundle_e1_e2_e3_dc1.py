@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import unittest
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -36,7 +36,7 @@ from strategy.wheel import (
 )
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
-NOW = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
 
 
 def _q(symbol, exp, strike, otype, *, mark=0.02, delta=0.25, spot=100_000.0, ts=None):
@@ -50,7 +50,7 @@ def _q(symbol, exp, strike, otype, *, mark=0.02, delta=0.25, spot=100_000.0, ts=
 class PreLotNakedCallTest(unittest.TestCase):
     def test_no_naked_call_before_perp_and_capacity_sees_orphans(self) -> None:
         """E4/F1：perp=0 不得卖裸 Call；即便历史孤儿 Call 存在，建 lot 后 capacity 也须看见它。"""
-        day0 = datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc)
+        day0 = datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
         put = _q("BTC-260109-90000-P", "20260109", 90_000, "P", mark=0.05, delta=-0.25, ts=day0)
         call = _q("BTC-260116-100000-C", "20260116", 100_000, "C", mark=0.02, delta=0.25, ts=day0)
         margin = MarginConfig(

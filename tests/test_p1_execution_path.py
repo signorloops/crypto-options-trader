@@ -151,15 +151,13 @@ class ClockSyncTest(unittest.TestCase):
         rest = DeribitRest.__new__(DeribitRest)
         rest.timeout = 5.0
         rest._session = None
-        with patch.object(DeribitRest, "server_time_ms", return_value=0.0):
-            with self.assertRaisesRegex(RuntimeError, "时钟状态未知"):
-                rest.assert_clock_synced()
+        with patch.object(DeribitRest, "server_time_ms", return_value=0.0), self.assertRaisesRegex(RuntimeError, "时钟状态未知"):
+            rest.assert_clock_synced()
 
     def test_normal_drift_passes(self) -> None:
         rest = DeribitRest.__new__(DeribitRest)
-        with patch.object(DeribitRest, "server_time_ms", return_value=1787450000000.0):
-            with patch("time.time", return_value=1787450000.0):
-                rest.assert_clock_synced()  # 不抛
+        with patch.object(DeribitRest, "server_time_ms", return_value=1787450000000.0), patch("time.time", return_value=1787450000.0):
+            rest.assert_clock_synced()  # 不抛
 
 
 # ---------- P1-10: 鉴权错误按 code 分类 ----------

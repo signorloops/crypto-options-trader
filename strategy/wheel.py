@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import StrEnum
 
 import pandas as pd
 
@@ -61,7 +61,7 @@ from strategy.vol_attribute import prefer_tenor, vol_tenor_bias
 logger = logging.getLogger(__name__)
 
 
-class WheelPhase(str, Enum):
+class WheelPhase(StrEnum):
     CASH = "cash"
     SHORT_PUT = "short_put"
     LONG_PERP = "long_perp"
@@ -373,10 +373,7 @@ def portfolio_margin_btc(
         tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
         extra_longs=extra_longs,
     )
-    if limit_kind == "reduce":
-        limit = mc.reduce_mm_pct_for(regime)
-    else:
-        limit = mc.max_mm_pct_for(regime)
+    limit = mc.reduce_mm_pct_for(regime) if limit_kind == "reduce" else mc.max_mm_pct_for(regime)
     return mm, mm_utilization(mm, mc, regime), limit
 
 

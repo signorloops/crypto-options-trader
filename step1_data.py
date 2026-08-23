@@ -9,8 +9,9 @@ Step 1 — 数据准备
 from __future__ import annotations
 
 import logging
+import os
 import pickle
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -81,13 +82,13 @@ def generate_synthetic_option_chain(
                         index_price=s,
                         volume=rng.integers(10, 500),
                         open_interest=rng.integers(50, 2000),
-                        timestamp=datetime.combine(date.date(), datetime.min.time(), tzinfo=timezone.utc),
+                        timestamp=datetime.combine(date.date(), datetime.min.time(), tzinfo=UTC),
                     ))
 
         snapshots.append(OptionChainSnapshot(
             exchange="Synthetic",
             underlying=underlying,
-            timestamp=datetime.combine(date.date(), datetime.min.time(), tzinfo=timezone.utc),
+            timestamp=datetime.combine(date.date(), datetime.min.time(), tzinfo=UTC),
             quotes=quotes,
         ))
 
@@ -143,8 +144,13 @@ def save_cache(
         cache["delivery_prices"] = delivery_prices
     if data_source:
         cache["data_source"] = data_source
-    with open(path, "wb") as fh:
+    # 原子写：tmp + replace，避免 --plan/--status 并发读到半截文件（P2-26）
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as fh:
         pickle.dump(cache, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp.replace(path)
     underlying_close.to_csv(UNDERLYING_PATH)
     return path
 

@@ -97,7 +97,7 @@ def _short_option_stress_mm(
     spot: float,
     contracts: float,
     mc: MarginConfig,
-    shorts: list["ShortLegRef"] | None = None,
+    shorts: list[ShortLegRef] | None = None,
 ) -> float:
     mark = quote.mark
     if mark <= 0 or contracts <= 0:
@@ -141,7 +141,7 @@ def _tail_hedged_short_put_mm(
     spot: float,
     contracts: float,
     mc: MarginConfig,
-    shorts: list["ShortLegRef"],
+    shorts: list[ShortLegRef],
     tail: OptionQuote | None,
     tail_contracts: float,
 ) -> float:
@@ -165,7 +165,7 @@ def _tail_hedged_short_put_mm(
     return uncovered_mm + covered_mm
 
 
-def _tail_contracts_used(shorts: list["ShortLegRef"], tail: OptionQuote | None) -> float:
+def _tail_contracts_used(shorts: list[ShortLegRef], tail: OptionQuote | None) -> float:
     if tail is None:
         return 0.0
     return sum(
@@ -329,7 +329,7 @@ def delivery_risk_floor_btc(
         long_remaining[key] = long_remaining.get(key, 0.0) + long_c
 
     pair_candidates: list[tuple[float, tuple, tuple]] = []
-    for skey, sqty in short_remaining.items():
+    for skey, _sqty in short_remaining.items():
         s_strike, s_expiry = skey
         s_exp = expiry_date(s_expiry)
         for lkey, lqty in long_remaining.items():
@@ -468,7 +468,7 @@ def size_short_leg(
         0.0,
         (
             estimate_portfolio_mm(
-                trial + [ShortLegRef(quote, probe)],
+                [*trial, ShortLegRef(quote, probe)],
                 spot=spot, perp_contracts=perp_contracts,
                 tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
             )
@@ -495,7 +495,7 @@ def size_short_leg(
             if hi - lo < precision:
                 break
             trial_mm = estimate_portfolio_mm(
-                trial + [ShortLegRef(quote, mid)],
+                [*trial, ShortLegRef(quote, mid)],
                 spot=spot, perp_contracts=perp_contracts,
                 tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
             )

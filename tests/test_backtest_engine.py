@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -42,8 +42,8 @@ class BacktestEngineTest(unittest.TestCase):
 
     def test_expiry_mark_is_cash_settlement_then_zero(self) -> None:
         snapshots = [
-            OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 1, tzinfo=timezone.utc), []),
-            OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 2, tzinfo=timezone.utc), []),
+            OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 1, tzinfo=UTC), []),
+            OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 2, tzinfo=UTC), []),
         ]
         spot = pd.Series([90_000.0, 88_000.0], index=pd.to_datetime(["2026-01-01", "2026-01-02"]))
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from deribit.rest import DeribitRest, TransientError
 from models.margin import MarginConfig
@@ -16,14 +16,14 @@ from strategy.wheel import ShortLeg, WheelConfig, WheelState, portfolio_margin_b
 
 class A4RestampTest(unittest.TestCase):
     def test_restamp_updates_hours_to_expiry(self) -> None:
-        exp = datetime(2026, 7, 17, 8, 0, tzinfo=timezone.utc)
-        old_ts = datetime(2026, 7, 14, 9, 0, tzinfo=timezone.utc)
+        exp = datetime(2026, 7, 17, 8, 0, tzinfo=UTC)
+        old_ts = datetime(2026, 7, 14, 9, 0, tzinfo=UTC)
         q = OptionQuote(
             "BTC-17JUL26-90000-P", "BTC", "20260717", 90_000, "P",
             mark_price=0.01, timestamp=old_ts, expiration_timestamp=exp,
         )
         snap = OptionChainSnapshot("test", "BTC", old_ts, [q])
-        decision = datetime(2026, 7, 17, 9, 0, tzinfo=timezone.utc)
+        decision = datetime(2026, 7, 17, 9, 0, tzinfo=UTC)
         stamped = _restamp_snapshot(snap, decision)
         self.assertLess(stamped.quotes[0].hours_to_expiry, 0)
         self.assertEqual(stamped.timestamp, decision)
@@ -58,7 +58,7 @@ class A8MissingResultTest(unittest.TestCase):
 
 class DualWingTest(unittest.TestCase):
     def test_manage_tail_can_hold_put_and_call(self) -> None:
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
         weekly_put = OptionQuote(
             "BTC-260109-90000-P", "BTC", "20260109", 90_000, "P",
             mark_price=0.05, delta=-0.25, ask_price=0.051, bid_price=0.049,
@@ -100,16 +100,16 @@ class DualWingTest(unittest.TestCase):
 
 class ExecutableFilterTest(unittest.TestCase):
     def test_wide_spread_sell_leg_rejected(self) -> None:
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
         wide = OptionQuote(
             "BTC-260109-90000-P", "BTC", "20260109", 90_000, "P",
             mark_price=0.05, delta=-0.25, bid_price=0.01, ask_price=0.09,
-            timestamp=now, expiration_timestamp=datetime(2026, 1, 9, 8, 0, tzinfo=timezone.utc),
+            timestamp=now, expiration_timestamp=datetime(2026, 1, 9, 8, 0, tzinfo=UTC),
         )
         tight = OptionQuote(
             "BTC-260109-95000-P", "BTC", "20260109", 95_000, "P",
             mark_price=0.04, delta=-0.22, bid_price=0.039, ask_price=0.041,
-            timestamp=now, expiration_timestamp=datetime(2026, 1, 9, 8, 0, tzinfo=timezone.utc),
+            timestamp=now, expiration_timestamp=datetime(2026, 1, 9, 8, 0, tzinfo=UTC),
         )
         hit = pick_sell_leg(
             [wide, tight], "P", tenor="weekly", weekly_dte=7,

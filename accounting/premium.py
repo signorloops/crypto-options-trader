@@ -18,7 +18,7 @@ class PremiumSummary:
     total_spent_btc: float = 0.0
 
     @classmethod
-    def from_events(cls, events: Iterable[LedgerEvent]) -> "PremiumSummary":
+    def from_events(cls, events: Iterable[LedgerEvent]) -> PremiumSummary:
         earned = 0.0
         spent = 0.0
         balance = 0.0
@@ -35,7 +35,7 @@ class PremiumSummary:
         return cls(balance_btc=balance, total_earned_btc=earned, total_spent_btc=spent)
 
     @classmethod
-    def from_ledger(cls, ledger: Ledger) -> "PremiumSummary":
+    def from_ledger(cls, ledger: Ledger) -> PremiumSummary:
         return cls.from_events(ledger.events)
 
 

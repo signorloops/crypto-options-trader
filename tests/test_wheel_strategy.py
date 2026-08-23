@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -35,7 +35,7 @@ class WheelStrategyTest(unittest.TestCase):
             mark_price=0.12,
             delta=-0.8,
             index_price=90_000,
-            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
         )
         state = WheelState(
             phase=WheelPhase.SHORT_PUT,
@@ -43,12 +43,12 @@ class WheelStrategyTest(unittest.TestCase):
         )
         cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig())
 
-        snap1 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 1, tzinfo=timezone.utc), [quote])
+        snap1 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 1, tzinfo=UTC), [quote])
         state, positions, _ = run_wheel_day(state, pd.Timestamp("2026-01-01"), snap1, 90_000, 0.0, cfg)
         self.assertEqual(state.perp_contracts, 0.0)
         self.assertEqual(positions[quote.raw_symbol], -1.0)
 
-        snap2 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc), [])
+        snap2 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=UTC), [])
         state, positions, logs, actions = run_wheel_day(
             state, pd.Timestamp("2026-01-02 09:00:00"), snap2, 90_000, 0.0, cfg,
             return_actions=True,
@@ -69,7 +69,7 @@ class WheelStrategyTest(unittest.TestCase):
             "P",
             mark_price=0.02,
             delta=-0.80,
-            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, tzinfo=UTC),
         )
 
         selected = pick_sell_leg(
@@ -93,7 +93,7 @@ class WheelStrategyTest(unittest.TestCase):
             "P",
             mark_price=0.20,
             delta=None,
-            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, tzinfo=UTC),
         )
 
         for mode in ("premium", "premium_only"):
@@ -114,11 +114,11 @@ class WheelStrategyTest(unittest.TestCase):
         spot = 90_000.0
         itm_put = OptionQuote(
             "BTC-260717-100000-P", "BTC", "20260717", 100_000, "P",
-            mark_price=0.10, delta=-0.90, timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+            mark_price=0.10, delta=-0.90, timestamp=datetime(2026, 7, 10, tzinfo=UTC),
         )
         otm_put = OptionQuote(
             "BTC-260717-80000-P", "BTC", "20260717", 80_000, "P",
-            mark_price=0.01, delta=-0.20, timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+            mark_price=0.01, delta=-0.20, timestamp=datetime(2026, 7, 10, tzinfo=UTC),
         )
         mc = MarginConfig()
         one = estimate_portfolio_mm([ShortLegRef(itm_put, 1.0)], spot=spot, mc=mc)
@@ -138,7 +138,7 @@ class WheelStrategyTest(unittest.TestCase):
             "P",
             mark_price=0.01,
             delta=-0.25,
-            timestamp=datetime(2026, 7, 1, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 1, tzinfo=UTC),
         )
         current = OptionQuote(
             entry.raw_symbol,
@@ -148,7 +148,7 @@ class WheelStrategyTest(unittest.TestCase):
             "P",
             mark_price=0.10,
             delta=-0.80,
-            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, tzinfo=UTC),
         )
         state = WheelState(shorts=[ShortLeg(entry, 0.01, "weekly", "P", 1.0)])
         cfg = WheelConfig(
@@ -200,7 +200,7 @@ class WheelStrategyTest(unittest.TestCase):
             "P",
             mark_price=0.01,
             delta=-0.45,
-            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, tzinfo=UTC),
         )
         cover = OptionQuote(
             "BTC-260717-99000-P",
@@ -210,7 +210,7 @@ class WheelStrategyTest(unittest.TestCase):
             "P",
             mark_price=0.009,
             delta=-0.44,
-            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, tzinfo=UTC),
         )
         mc = MarginConfig(max_mm_pct_calm=1.0, new_risk_limit_calm=1.0)
         size_full = size_short_leg(
@@ -241,7 +241,7 @@ class WheelStrategyTest(unittest.TestCase):
             mark_iv=0.50,
             delta=-0.25,
             index_price=100_000,
-            timestamp=datetime(2026, 7, 10, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 7, 10, tzinfo=UTC),
         )
         snapshot = OptionChainSnapshot("test", "BTC", quote.timestamp, [quote])
         close = pd.DataFrame({"BTC": [100_000.0]}, index=[date])

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from accounting.ledger import EventType, LedgerEvent
 
 
-class StrategyActionType(str, Enum):
+class StrategyActionType(StrEnum):
     SELL_TO_OPEN_OPTION = "sell_to_open_option"
     BUY_TO_CLOSE_OPTION = "buy_to_close_option"
     OPTION_SETTLEMENT = "option_settlement"

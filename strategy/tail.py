@@ -119,11 +119,16 @@ def should_buy_tail(
             return False, f"已持有 {for_side} wing"
 
     dte = current_tail_dte if current_tail_dte is not None else (current_tail.dte if current_tail else None)
-    if current_tail and dte is not None and dte >= cfg.rollover_dte and for_side is None:
+    if (
+        current_tail
+        and dte is not None
+        and dte >= cfg.rollover_dte
+        and for_side is None
         # 单槽兼容：已有 wing 方向仍覆盖所需时，可暂不滚
-        if current_tail.option_type in sides:
-            if not (cfg.force_hedge_on_short_put and exp.has_short_put and current_tail.option_type != "P"):
-                return False, f"尾部未到期 (DTE={dte})"
+        and current_tail.option_type in sides
+        and not (cfg.force_hedge_on_short_put and exp.has_short_put and current_tail.option_type != "P")
+    ):
+        return False, f"尾部未到期 (DTE={dte})"
 
     if exp.has_short_put and cfg.force_hedge_on_short_put and (for_side in (None, "P")):
         return True, "卖 Put 持仓：建/滚远期 Put 套保压保证金"

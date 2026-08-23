@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -15,7 +15,7 @@ from strategy.wheel import WheelState
 
 def _put(symbol: str, expiry: str, strike: float) -> OptionQuote:
     return OptionQuote(symbol, "BTC", expiry, strike, "P",
-                       mark_price=0.01, timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc))
+                       mark_price=0.01, timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC))
 
 
 class SettlementPriceAlignmentTest(unittest.TestCase):
@@ -27,7 +27,7 @@ class SettlementPriceAlignmentTest(unittest.TestCase):
         st.premium.credit(1.0, "seed", "2026-07-09")
         ctx = _TailContext(
             state=st,
-            snapshot=OptionChainSnapshot("test", "BTC", datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc), [wing]),
+            snapshot=OptionChainSnapshot("test", "BTC", datetime(2026, 7, 10, 9, 0, tzinfo=UTC), [wing]),
             spot=100_000.0,
             date=pd.Timestamp("2026-07-10"),
             date_string="2026-07-10",
@@ -50,7 +50,7 @@ class SettlementPriceAlignmentTest(unittest.TestCase):
         st = WheelState()
         ctx = _TailContext(
             state=st,
-            snapshot=OptionChainSnapshot("test", "BTC", datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc), [wing]),
+            snapshot=OptionChainSnapshot("test", "BTC", datetime(2026, 7, 10, 9, 0, tzinfo=UTC), [wing]),
             spot=100_000.0,
             date=pd.Timestamp("2026-07-10"),
             date_string="2026-07-10",

@@ -10,7 +10,7 @@ import hashlib
 import logging
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -164,7 +164,7 @@ class OptionsRebalancer:
         schedule = getattr(self, "_fee_schedule", None) or FeeSchedule.from_config(None)
         estimated = schedule.option_trade_fee_btc(
             float(price_btc or 0.0), abs(float(amount or 0.0)),
-            datetime.now(timezone.utc).date(),
+            datetime.now(UTC).date(),
         )
         return estimated, "estimated"
 
@@ -280,13 +280,7 @@ class OptionsRebalancer:
         amount = abs(order_delta)
         if amount_step > 0:
             quantized = self._round_amount_down(amount, amount_step)
-            if quantized < amount - 1e-12:
-                plan_message = (
-                    f"{symbol} {label}: 数量 {amount:.6f} 按步长 {amount_step:g} "
-                    f"量化为 {quantized:.6f}"
-                )
-            else:
-                plan_message = None
+            plan_message = f"{symbol} {label}: 数量 {amount:.6f} 按步长 {amount_step:g} " f"量化为 {quantized:.6f}" if quantized < amount - 1e-12 else None
             amount = quantized
         else:
             plan_message = None
@@ -310,10 +304,7 @@ class OptionsRebalancer:
             # 可成交限价：买挂到卖一(ask)之上、卖挂到买一(bid)之下（对齐 perp._limit_price
             # 用 ask/bid-or-mark）。用 mid 会让宽价差 OTM 期权——Wheel 的核心产品——
             # 静默挂在簿内、15s 超时取消、整轮调仓 break。
-            if action == "buy":
-                ref = ask if (ask and ask > 0) else mid
-            else:
-                ref = bid if (bid and bid > 0) else mid
+            ref = (ask if ask and ask > 0 else mid) if action == "buy" else bid if bid and bid > 0 else mid
             raw_price = ref * (1 + offset) if action == "buy" else ref * (1 - offset)
             # 选档基准必须是最终限价而非 mid：offset 可把限价推过 tick 档边界，
             # 用 mid 的细 tick 取整跨档价会得到非 grid 价被 Deribit 拒单（审计 D2）。
@@ -527,7 +518,7 @@ class OptionsRebalancer:
         *,
         valuation_date: str = "",
     ) -> RebalanceResult:
-        vd = valuation_date or datetime.now(timezone.utc).date().isoformat()
+        vd = valuation_date or datetime.now(UTC).date().isoformat()
         plan = self.plan_rebalance(target_positions)
         if self.dry_run:
             plan.messages.append("dry_run=true，未实际下单")
@@ -591,10 +582,7 @@ class OptionsRebalancer:
                                                          getattr(self, "fill_poll_interval_seconds", 0.5))),
                 )
                 # 缺 filled_amount → fail-closed 视为 0（不可默认成请求全量，否则 Phase B 屏障失效）
-                if "filled_amount" in filled and filled.get("filled_amount") is not None:
-                    filled_amount = float(filled.get("filled_amount") or 0.0)
-                else:
-                    filled_amount = 0.0
+                filled_amount = float(filled.get("filled_amount") or 0.0) if "filled_amount" in filled and filled.get("filled_amount") is not None else 0.0
                 # 首版：mandatory hedge 部分成交视为未确认，阻止全部 dependent shorts
                 if order.phase == "B" and filled_amount + 1e-9 < order.amount:
                     hedge_barrier_ok = False

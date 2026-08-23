@@ -14,6 +14,8 @@ dependencies = [
   # urllib3 被 deribit/rest.py 直接 import（Retry/HTTPAdapter），不能只靠
   # requests 传递引入——requests 3.x 移除 vendored urllib3 时会炸（P1-15）。
   "urllib3>=2.0,<3",
+  # 历史数据包快照从 pickle 迁往 parquet（P2-26）：pyarrow 是 pandas parquet 后端。
+  "pyarrow>=14.0",
 ]
 
 [project.optional-dependencies]
@@ -51,4 +53,7 @@ line-length = 160
 extend-exclude = ["output"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# RUF001/2/3（ambiguous-unicode）在中文注释/文档字符串密集的代码库里全是误报；
+# 其余规则保留。UP/B/SIM 能抓真实缺陷（datetime.UTC、raise-from、collapsible-if）。
+ignore = ["RUF001", "RUF002", "RUF003"]
