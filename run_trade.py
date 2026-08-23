@@ -19,7 +19,9 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
+from backtest.research.factors import build_factor_frame
 from common import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs, load_config, log_setup
+from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
@@ -35,8 +37,8 @@ from execution.strategy_state import (
 from models.instruments import PERP_COL
 from models.margin import margin_config_from_dict
 from models.perp import PERP_INSTRUMENT, btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
-from step1_data import load_cache, run_step1
-from step2_factor import build_factor_frame, run_step2
+from step1_data import run_step1
+from step2_factor import run_step2
 from strategy.tail_engine.cli import run_step3
 from strategy.tail_engine.orchestrator import (
     _restamp_snapshot,

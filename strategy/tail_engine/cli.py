@@ -8,16 +8,15 @@ import logging
 from backtest.research.factors import build_factor_frame
 from common import (
     CACHE_PATH,
-    FACTOR_PATH,
     STRATEGY_LEDGER_PATH,
     WEIGHTS_PATH,
     WHEEL_JOURNAL_PATH,
     ensure_output_dirs,
     load_config,
+    log_setup,
 )
+from data.cache import load_cache
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
-from step1_data import load_cache
-from step2_factor import run_step2
 from strategy.tail_engine.orchestrator import latest_target_positions, simulate_wheel_with_tail
 from strategy.wheel import PERP_COL, WheelState
 
@@ -38,9 +37,6 @@ def run_step3(
     return_state=True 时额外返回最终 WheelState 与 wings（P0-5 冷启动 commit）。
     """
     cfg = cfg or load_config()
-    if not FACTOR_PATH.exists():
-        run_step2(cfg)
-
     cache = load_cache(CACHE_PATH)
     uc = cache["underlying_close"]
     factor_df = build_factor_frame(cache, cfg)
@@ -103,3 +99,8 @@ def run_step3(
     if return_state:
         return positions, journal, final_st, final_wings
     return positions, journal
+
+
+if __name__ == "__main__":
+    log_setup()
+    run_step3()

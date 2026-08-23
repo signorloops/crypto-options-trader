@@ -7,7 +7,6 @@ import logging
 import pandas as pd
 
 from backtest.engine import BacktestEngine, BacktestResult
-from common import load_config
 from models.option_math import dte_at, parse_option_symbol, theoretical_mark_btc
 
 logger = logging.getLogger(__name__)
@@ -78,12 +77,11 @@ def run_wheel_backtest(
     positions: pd.DataFrame,
     mark_prices: pd.DataFrame,
     spot: pd.Series,
-    cfg: dict | None = None,
+    cfg: dict,
     *,
     delivery_prices: dict[str, float] | pd.Series | None = None,
     funding_rates_8h: pd.Series | None = None,
 ) -> BacktestResult:
-    cfg = cfg or load_config()
     return BacktestEngine(cfg).run(
         positions,
         mark_prices,
@@ -97,7 +95,7 @@ def wheel_backtest(
     positions: pd.DataFrame,
     mark_prices: pd.DataFrame,
     spot: pd.Series,
-    cfg: dict | None = None,
+    cfg: dict,
 ) -> pd.DataFrame:
     return run_wheel_backtest(positions, mark_prices, spot, cfg).pnl
 

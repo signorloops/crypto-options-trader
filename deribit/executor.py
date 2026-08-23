@@ -515,7 +515,6 @@ class OptionsRebalancer:
     def _execute_orders(
         self,
         plan: RebalanceResult,
-        vd: str,
     ) -> tuple[int, int]:
         """逐腿下单、确认成交、记录 confirmed_orders。返回 (successes, failures)。
 
@@ -708,17 +707,8 @@ class OptionsRebalancer:
             plan.messages.append("无需调仓" if plan.executed else "无可执行订单，但实际仓位未达到目标")
             return plan
 
-        successes, failures = self._execute_orders(plan, vd)
-
-        # 去重 blocked_dependents
-        if plan.blocked_dependents:
-            seen: set[str] = set()
-            unique_blocked: list[str] = []
-            for sym in plan.blocked_dependents:
-                if sym not in seen:
-                    seen.add(sym)
-                    unique_blocked.append(sym)
-            plan.blocked_dependents = unique_blocked
+        # blocked_dependents 去重由 _execute_orders 内部完成
+        successes, failures = self._execute_orders(plan)
 
         try:
             plan.confirmed_positions = self.get_positions().to_dict()

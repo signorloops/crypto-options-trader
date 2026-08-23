@@ -5,8 +5,8 @@
      short put 在下跌冲击下价格相对爆炸最大，旧实现（1−|δ|）方向算反。
   2. strategy/wheel.py：ITM 周 Call 结算平 perp 时，须为其余未到期 short Call
      保留 perp cover，否则残余 Call 变裸卖。
-  3. step3_substrat.py：无同向短腿但持 perp 多头时，P wing 张数按实际 perp BTC
-     敞口匹配，不再回退固定 contracts_per_leg。
+  3. strategy/tail_engine/lifecycle.py：无同向短腿但持 perp 多头时，P wing 张数按实际
+     perp BTC 敞口匹配，不再回退固定 contracts_per_leg。
 
 P0-1（2026-08 审查）：场景网格最深只到 -60% 会截断 inverse 短 Put 的
 (1/S) 发散负债（short 90k + long 50k @100k：网格 1.0 BTC vs -80% 真实 2.0）。
@@ -35,7 +35,8 @@ from models.perp import InversePerpSpec, btc_exposure_from_contracts
 from models.symbols import OptionQuote
 from strategy.lots import OPTION_CONTRACT_SIZE_BTC, open_synthetic_lot
 from strategy.tail_engine.lifecycle import _wing_quantity_for_side
-from strategy.wheel import ShortLeg, WheelConfig, WheelState, _settle_expired_legs
+from strategy.wheel import ShortLeg, WheelConfig, WheelState
+from strategy.wheel_lifecycle import _settle_expired_legs
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
 NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)

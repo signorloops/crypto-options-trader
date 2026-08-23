@@ -21,6 +21,7 @@ from models.option_math import (
 from models.symbols import OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.tail import TailConfig
+from strategy.wheel_ops import _quote_from_snap
 
 logger = logging.getLogger(__name__)
 
@@ -45,13 +46,6 @@ def _tail_config(cfg: dict) -> TailConfig:
 def _expiry_dte(expiry_str: str, date: pd.Timestamp) -> int:
     exp = datetime.strptime(expiry_str, "%Y%m%d").date()
     return max((exp - date.date()).days, 0)
-
-
-def _quote_from_snap(snap, symbol: str) -> OptionQuote | None:
-    for q in snap.quotes:
-        if q.raw_symbol == symbol:
-            return q
-    return None
 
 
 def _refresh_option_quote(

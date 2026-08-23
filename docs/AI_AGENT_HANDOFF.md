@@ -86,7 +86,7 @@ B1 红绿：临时恢复旧 volatile 哨兵 → `nrl_v=0.4 size=0.32`（断言�
 
 - 新增 [`execution/strategy_state.py`](execution/strategy_state.py)：`WheelState` / wings / lots / premium 序列化；`reconcile_strategy_to_actual`（按 actual 裁剪张数、fill VWAP 写 `entry_mark`、premium 以 previous+fills 推进、perp≈0 时 `close_lots_when_perp_flat`）。
 - [`LiveExecutionState`](execution/live_state.py)：`strategy` + `strategy_committed_at`，`version=2`。
-- [`step3_substrat.propose_live_day`](step3_substrat.py)：从循环体抽出单日决策；研究路径 `run_step3` 仍全历史模拟。
+- [`tail_engine.propose_live_day`](strategy/tail_engine/orchestrator.py)：从循环体抽出单日决策；研究路径 `run_step3`（`strategy/tail_engine/cli.py`）仍全历史模拟。（原 `step3_substrat.propose_live_day`，P3 重构已迁移）
 - [`run_trade._resolve_strategy_target`](run_trade.py)：有 `strategy` → 单日 propose（禁止 mark 重放）；无则冷启动 mark-replay + warning；`--plan` 不 commit。
 - 仅 `status=confirmed` 且对账成功后 commit；`partial` / adopt 保留旧 blob（adopt 仍 `strategy=None`，不自动猜 lot）。
 
@@ -122,7 +122,7 @@ git diff --check                  # 无输出，退出码 0
 | C3 | 🔴 High | `run_trade.py:394-399` | `reuse_daily_target` 只判 decision_date、不检查 status；partial 同日 retry 复用陈旧 strategy(S_{N-1}) 当 proposed，reconcile 只遍历 S_{N-1}.shorts → 当日新开腿被静默丢弃（含止盈元数据 + 权利金） | reuse 加 `status == "confirmed"`；partial 落到 `_resolve_from_committed_strategy` 重决策 |
 | C1 | 🟠 Medium | `models/margin.py:230-236` + `_long_option_mm` | 多头 tail/call-wing 的 mark 以正号累加进维持保证金（资产误计为负债）；Deribit 对净多头期权 MM=0，equity 已含其 MTM → headroom 缩水、short-put 定仓被砍 5–30%（高 IV 捡尸体档位最严重） | 删除 `_long_option_mm` 累加（多头贬值已由 scenario_shock 用 payoff 正确扣减）；移除死函数 |
 | F1 | 🟠 Medium | `models/fees.py:113-118` | `option_delivery_fee_btc` 在 cap=0（OTM 作废）时回退 raw，对作废周权收 0.00015 BTC/张，费用随 payoff 非单调（OTM 比 slightly-ITM 收更多），系统性拖低回测 P&L | 改 `min(raw, cap)`（cap=0 → fee=0） |
-| C2 | 🟠 Medium | `step3_substrat.py:932-939` + `_settle_expired_wings` | tail 拒单整盘回滚 `wings = wings_snapshot` 复活当日已结算的到期 wing；`_expiry_dte` 对过期后每天恒 0 且无幂等守卫 → 次日重复结算同一笔交割（污染研究/回测会计；live 被 reconcile 安全网拦住） | 新增 `_wings_excluding_settled`，回滚时排除当日到期 wing（结算不复活） |
+| C2 | 🟠 Medium | `strategy/tail_engine/lifecycle.py`（`_settle_expired_wings` / `_wings_excluding_settled`；原 `step3_substrat.py:932-939`，行号已迁移） | tail 拒单整盘回滚 `wings = wings_snapshot` 复活当日已结算的到期 wing；`_expiry_dte` 对过期后每天恒 0 且无幂等守卫 → 次日重复结算同一笔交割（污染研究/回测会计；live 被 reconcile 安全网拦住） | 新增 `_wings_excluding_settled`，回滚时排除当日到期 wing（结算不复活） |
 | C4 | 🟠 Medium | `execution/strategy_state.py::reconcile` + `run_trade.py:549-567` | reconcile 以 `previous.strategy.premium` 为底叠加 `new_fills`，但 partial 把成交写入 `previous.fills` 不写入 premium → 下次 commit 该成交被 `_new_unique_fills` 去重后永久丢失（实测 Day1 + partial B + Day3 少 0.05 BTC） | 新增 `all_fills` 参数，从全量成交重建 premium；run_trade 传 `existing + new` |
 | C5 | 🟡 Low-Med | `execution/strategy_state.py` cashflow 校验 | `expected_cashflow` 与 `net` 同公式同输入（`_option_cashflow(new_fills)` vs `apply_fills_to_premium(new_fills)`）恒等 → 一致性校验永不告警（虚假安全感） | 改总余额交叉校验：rebuild 余额 vs `previous.gross + 本轮增量`（两条独立路径） |
 | L2 | 🟢 Low | `execution/strategy_state.py::reconcile` shorts 循环 | reconcile 用 actual 改 Call contracts / 丢平仓腿却不调 `release_call_cover`、不重缩 `lot.matched` → 备兑 Call 容量永久泄漏（保守型，侵蚀权利金收入能力） | Call 腿丢弃/缩减时按 delta 调 `release_call_cover` |
@@ -232,7 +232,7 @@ git diff --check                  # 无输出，退出码 0
 | **F2** | 🔴 High | `models/margin.py:250,265` | `scenario_shock_loss_btc` 无条件扣减 tail/extra_longs 翼 payoff，**缺 span 路径强制的到期守卫**（`expiry_date(tail)>=expiry_date(short)`）→ 保护翼先于短腿到期（已结算、无法覆盖）时仍全额扣减 → 崩盘损失低估 ~40%（实测 0.075 vs 真实 0.125）、绕过 new_risk 门控与 force-reduce | round16 3/3 |
 | **D3-回归** | 🔴 High | `execution/strategy_state.py`（entry_mark VWAP） | 第十四轮 D3 把 entry_mark VWAP 改用 `all_fills`，但 `_fill_vwap_by_instrument` **不分成交方向**（buy/sell 都按 abs(qty) 混算）→ 同 symbol 反向成交（先平后重开）混入 VWAP → entry_mark 错、止盈阈值（take_profit_pct）失真；D3 的 all_fills 放大此混算 | round16 finder + solo |
 | bundle-cache | 🟠 Med | `data/historical.py:159` + `run_walk_forward.py:63` | `bundle_from_cache` 只从**参数**取 `funding_8h/delivery_prices`（默认 None→空），**不从 cache 读**；而 `cache_from_bundle`/step1 把它们写进 cache → `run_walk_forward` 的 cache 回退路径静默丢 funding/delivery（回测不计 perp funding、delivery 退 spot proxy） | round16 finder + solo |
-| E1 | 🟠 Med | `step3_substrat.py:643,916` | `_atomic_tail_decisions` 全局拒单（任一 sell_tail 拒 → 全部 buy_tail 拒）错杀未配对的强制 P-wing；`_apply_margin_controls`（含 force_reduce）在 `_execute_strategy_target` 回滚之前已用「含对冲 MM」判定 → 真实无对冲 MM 超 emergency 时强平漏触发 | round15 3/3 |
+| E1 | 🟠 Med | `strategy/tail_engine/manager.py`（`_atomic_tail_decisions` / `_apply_margin_controls`；原 `step3_substrat.py:643,916`，行号已迁移） | `_atomic_tail_decisions` 全局拒单（任一 sell_tail 拒 → 全部 buy_tail 拒）错杀未配对的强制 P-wing；`_apply_margin_controls`（含 force_reduce）在 `_execute_strategy_target` 回滚之前已用「含对冲 MM」判定 → 真实无对冲 MM 超 emergency 时强平漏触发 | round15 3/3 |
 | E2 | 🟢 Low | `strategy/wheel.py:376` | `_trim_wind_legs` 遇快照缺腿直接 `continue`，与同文件 `_check_daily_take_profit`（回退 leg.quote.mark）不对称 → REST 缺口 + 上涨趋势时漏平裸/亏 Call | round15 2/2 |
 | E3 | 🟢 Low | `strategy/premium.py:46` | 回滚只还原 `balance`：`total_earned/total_spent` 经 credit/force_debit 反向冲销双计、`overdraft_btc` 无任何递减路径单向永久累加 | round15 3/3 |
 | F3 | 🟢 Low | `deribit/perp.py:38,166` + `run_trade.py:147` | `float(NaN)` 不抛 → 绕过 `get_position` 的 fail-closed 与 `execute_plan`/`_actual_positions` 的 `abs(x)>=1` 后置校验（inf 不可利用，仅 NaN）；已被 `positions_match` 兜底，低危 | round16 2/2 |
@@ -296,14 +296,14 @@ git diff --check                  # 无输出，退出码 0
 
 ### 0.16 第十八轮（2026-07-19）：对抗深审 + solo 补审 — 发现 R18-1 / R18-2（仅审查，未改代码）
 
-> 第十八轮对抗式审计工作流（10 维度 × 双视角对抗验证，pipeline 模式规避 verify 阶段被 429 整段掐断）。账户 5h 速率上限（**2026-07-19 18:58:33 重置**）在 finder 阶段再次打断：**5 维度 finder 成功跑完但均返回 0 条新发现**（backtest-engine-deep / lot-conservation / strategy-rules-consistency / numerics-data-io / engineering-persistence——这些区域经 17 轮后已干净，本身是有价值的负结果，尤以**从未跑过的 backtest-engine-deep 维度 0 新发现**为最）；**5 维度 finder 被 429 中断无产出**（strategy-state-reconcile / math-theory / premium-tail-budget / margin-risk-model / live-execution-safety）；验证阶段因主 Agent 误用 `parallel(items, mapper)`（`parallel` 只接受 thunk 数组，非 (items, mapper) 形式）而未生效；synthesis agent 也 429。**主 Agent 用已加载的全量代码上下文（已精读 engine / strategy_state / margin / option_math / perp / fees / lots / premium / ledger / portfolio / step3_substrat / wheel / run_trade / executor / orders / live_state / accounting.premium / risk.limits / intents / actions / step2_factor / iv_sizing）solo 补审被中断的 5 维度**，发现并（对 R18-2）实证 2 条新缺陷。本轮**只审查、不改代码**，工作区增量未动。
+> 第十八轮对抗式审计工作流（10 维度 × 双视角对抗验证，pipeline 模式规避 verify 阶段被 429 整段掐断）。账户 5h 速率上限（**2026-07-19 18:58:33 重置**）在 finder 阶段再次打断：**5 维度 finder 成功跑完但均返回 0 条新发现**（backtest-engine-deep / lot-conservation / strategy-rules-consistency / numerics-data-io / engineering-persistence——这些区域经 17 轮后已干净，本身是有价值的负结果，尤以**从未跑过的 backtest-engine-deep 维度 0 新发现**为最）；**5 维度 finder 被 429 中断无产出**（strategy-state-reconcile / math-theory / premium-tail-budget / margin-risk-model / live-execution-safety）；验证阶段因主 Agent 误用 `parallel(items, mapper)`（`parallel` 只接受 thunk 数组，非 (items, mapper) 形式）而未生效；synthesis agent 也 429。**主 Agent 用已加载的全量代码上下文（已精读 engine / strategy_state / margin / option_math / perp / fees / lots / premium / ledger / portfolio / step3_substrat〔P3 重构后为 strategy/tail_engine/〕 / wheel / run_trade / executor / orders / live_state / accounting.premium / risk.limits / intents / actions / step2_factor / iv_sizing）solo 补审被中断的 5 维度**，发现并（对 R18-2）实证 2 条新缺陷。本轮**只审查、不改代码**，工作区增量未动。
 
 **本轮新发现（排除已修 A1–A13/B1/B2/C1–C5/D1–D5/E1–E4/F1–F3/L1/L2/R1/R2/bundle-cache/DC1/DC2）**：
 
 | 编号 | 严重度 | 位置 | 一句话 | 来源 |
 |------|--------|------|--------|------|
 | **R18-2** | 🟠 Med-High | `accounting/premium.py:60-61` + `strategy/premium.py:62-75` | E3 新增的 `reverse_debit` 在池里是 `balance += amount`（正向），但 `premium_events_from_pool_entries` 只把 `type=="credit"` 当正、其余一律 `-amount` → reverse_debit 被记成 `-amount`；rejected buy_tail 回滚时 ledger 回放余额比真实低 `2×cost`，`sync_pool_from_summary` 不仅告警还**覆写**正确的内存池余额为错误值（实证 0.10 → −0.02）→ premium 池/尾部预算系统性压低 | solo 实证（脚本复现） |
-| **R18-1** | 🟡 Med | `step3_substrat.py:981-983` + `:692-741` | `propose_live_day` 在任一 tail 动作被拒时把 `wings` 整盘回滚到 `_manage_tail` 前快照，但 `_rollback_rejected_opens` 只回滚**被拒**动作的 premium；因 `buy_tail` 永不开仓风险（`intents.py:33`）、`sell_tail` 是开仓风险（`:36`），「X 侧滚仓被拒 + Y 侧新买批准」现实可达 → Y 的 wing 被快照抹掉、premium 借记保留、target 仍含它 → live 次日 `positions_match` 误报孤儿 wing 直接 halt | solo trace + 可达性证明 |
+| **R18-1** | 🟡 Med | `strategy/tail_engine/orchestrator.py`（`propose_live_day` wings 回滚，原 `step3_substrat.py:981-983`）+ `strategy/tail_engine/manager.py`（`_rollback_rejected_opens`，原 `:692-741`；行号均已迁移） | `propose_live_day` 在任一 tail 动作被拒时把 `wings` 整盘回滚到 `_manage_tail` 前快照，但 `_rollback_rejected_opens` 只回滚**被拒**动作的 premium；因 `buy_tail` 永不开仓风险（`intents.py:33`）、`sell_tail` 是开仓风险（`:36`），「X 侧滚仓被拒 + Y 侧新买批准」现实可达 → Y 的 wing 被快照抹掉、premium 借记保留、target 仍含它 → live 次日 `positions_match` 误报孤儿 wing 直接 halt | solo trace + 可达性证明 |
 
 ---
 
@@ -315,7 +315,7 @@ git diff --check                  # 无输出，退出码 0
 
 1. **R18-2**（Med-High，先做，机械低风险）：改 1 个函数 + 新增 `tests/test_audit_round18.py`。详见下「R18-2 修复规格」。
 2. **R18-1**（Med）：抽 1 个 helper + 改 `propose_live_day` 2 行 + 新增测试。详见下「R18-1 修复规格」。
-3. **A7 文档对齐**（零代码，5 分钟）：把 §19.3 表格 A7 行的「`reduce_mm_pct_for`/`emergency_reduce_limit` 定义但从不调用」与 §0.4 backlog 「A6 / A10–A13（低优先）」中的 A7 表述改为**已修**——证据：`strategy/wheel.py:363-364`（`limit_kind=="reduce"` 调 `mc.reduce_mm_pct_for`）、`step3_substrat.py:196,232`（force-reduce 用 reduce 档）、`:616-633`（gate 用 new_risk、force-reduce 用 reduce_limit）。
+3. **A7 文档对齐**（零代码，5 分钟）：把 §19.3 表格 A7 行的「`reduce_mm_pct_for`/`emergency_reduce_limit` 定义但从不调用」与 §0.4 backlog 「A6 / A10–A13（低优先）」中的 A7 表述改为**已修**——证据：`strategy/wheel.py:363-364`（`limit_kind=="reduce"` 调 `mc.reduce_mm_pct_for`）、`strategy/tail_engine/manager.py`（`_force_reduce_margin` 用 reduce 档、`_apply_margin_controls` gate 用 new_risk / force-reduce 用 reduce_limit；原 `step3_substrat.py:196,232,616-633`，行号已迁移）。
 4. （可选）速率重置 **2026-07-19 18:58:33** 后：脚本 verify 阶段 `parallel()` bug **本轮已修**，可 `Workflow({scriptPath: ".../round18-adversarial-audit-wf_90ea70a0-432.js", resumeFromRunId: "wf_90ea70a0-432"})` 重放缓存补完对抗验证。
 
 **纪律澄清**：本项目 characterization 测试一律**断言正确行为**——现状因 bug 失败（红），修复后通过（绿）。原文档多处「现状能过、修完即红」口号语义有歧义，**一律以本句为准**。
@@ -328,7 +328,7 @@ git diff --check                  # 无输出，退出码 0
 
 根因：E3 修复（§0.15）在 `PremiumPool` 引入 `reverse_debit`（`strategy/premium.py:62-75`，`balance += amount`，正向）与 `reverse_credit`（`balance -= amount`，负向）。但 `premium_events_from_pool_entries`（`accounting/premium.py:54-69`）的符号判定是 `cashflow = amount if entry_type == "credit" else -amount`——只认 `credit` 为正，`debit`/`reverse_credit`/`reverse_debit` 一律 `-amount`。`reverse_credit` 池效应恰好也是 `-amount`（巧合正确），唯独 `reverse_debit` 池效应是 `+amount` 却被记成 `-amount`。
 
-触发路径（常见）：`_execute_strategy_target`（`step3_substrat.py:744`）→ 风控 `risk.approve` 在 strict + MM 超限时拒绝 `sell_tail`（opening-risk）→ `_atomic_tail_decisions` 原子拒绝同侧 `buy_tail` → `_rollback_rejected_opens`（`:735-740`）对该 `buy_tail` 调 `pool.reverse_debit(cost)`。随后 `_record_new_premium_events`（`:788`）把新池条目（含 `debit` + `reverse_debit`）转成 `PREMIUM_CASHFLOW` 事件写账本，`PremiumSummary.from_ledger`（`:789`）回放得错误余额，`sync_pool_from_summary`（`:790`）**先告警再覆写** `pool.balance/earned/spent`。每条被拒 tail 滚仓都会触发，volatile + strict 高 MM 场景高发。
+触发路径（常见）：`_execute_strategy_target`（`strategy/tail_engine/manager.py`，原 `step3_substrat.py:744`，行号已迁移）→ 风控 `risk.approve` 在 strict + MM 超限时拒绝 `sell_tail`（opening-risk）→ `_atomic_tail_decisions` 原子拒绝同侧 `buy_tail` → `_rollback_rejected_opens`（同文件）对该 `buy_tail` 调 `pool.reverse_debit(cost)`。随后 `_record_new_premium_events`（`strategy/tail_engine/helpers.py`）把新池条目（含 `debit` + `reverse_debit`）转成 `PREMIUM_CASHFLOW` 事件写账本，`PremiumSummary.from_ledger` 回放得错误余额，`sync_pool_from_summary`（`accounting/premium.py`）**先告警再覆写** `pool.balance/earned/spent`。每条被拒 tail 滚仓都会触发，volatile + strict 高 MM 场景高发。
 
 实证（修前，`.venv/bin/python`）：
 
@@ -338,7 +338,7 @@ pool: credit 0.10 → force_debit 0.06 → reverse_debit 0.06   真实 balance=0
 sync_pool_from_summary 告警「0.10 vs -0.02 不一致」后覆写 pool.balance = -0.02   ❌
 ```
 
-影响：premium 池被系统性压低（可至负数）→ 次日 `premium.allocate(cost, pct)=balance*pct` 低估尾部预算 → 漏买/少买保护腿；`_journal_record` 的 `premium_pool` 字段（`step3_substrat.py:857`）与研究产物 `strategy_ledger.csv` 污染；live commit 的 committed premium 同样错。属「会计正确性 + 尾部对冲」类缺陷。
+影响：premium 池被系统性压低（可至负数）→ 次日 `premium.allocate(cost, pct)=balance*pct` 低估尾部预算 → 漏买/少买保护腿；`_journal_record` 的 `premium_pool` 字段（`strategy/tail_engine/orchestrator.py`，原 `step3_substrat.py:857`，行号已迁移）与研究产物 `strategy_ledger.csv` 污染；live commit 的 committed premium 同样错。属「会计正确性 + 尾部对冲」类缺陷。
 
 **R18-2 修复规格**：
 
@@ -400,7 +400,7 @@ if __name__ == "__main__":
 
 **R18-1（Med）— `propose_live_day` tail 拒单的 wings 回滚过粗，抹掉异侧已批准 buy_tail**
 
-根因：`propose_live_day`（`step3_substrat.py:981-983`）在 `_tail_action_rejected(execution.decisions)` 为真时执行 `wings = _wings_excluding_settled(wings_snapshot, date)`——把 wings 整盘恢复到 `_manage_tail` 之前的快照（仅排除当日已结算 wing）。但 `_rollback_rejected_opens`（`:692-741`）只对**被拒**动作（`rejected` 集合，`:703-710`）回滚 premium/释放 cover，**已批准**的 `buy_tail` 的 premium 借记不在其中。两者粒度不一致。
+根因：`propose_live_day`（`strategy/tail_engine/orchestrator.py`，原 `step3_substrat.py:981-983`，行号已迁移）在 `_tail_action_rejected(execution.decisions)` 为真时执行 `wings = _wings_excluding_settled(wings_snapshot, date)`——把 wings 整盘恢复到 `_manage_tail` 之前的快照（仅排除当日已结算 wing）。但 `_rollback_rejected_opens`（`strategy/tail_engine/manager.py`）只对**被拒**动作（`rejected` 集合）回滚 premium/释放 cover，**已批准**的 `buy_tail` 的 premium 借记不在其中。两者粒度不一致。
 
 可达性证明（`strategy/intents.py:31-44`）：`buy_tail` 的 `is_opening_risk` 恒为 `False`（永不因 MM 被拒），`sell_tail` 为 `True`（strict + MM 超限即拒）。故「X 侧滚仓（sell_tail(X) 拒 + buy_tail(X) 原子拒）+ Y 侧新买 buy_tail（批准）」在同日完全可达——`_tail_action_rejected=True` 触发整盘回滚，Y 侧新买的 wing（不在快照内）被抹掉，但 Y 的 premium 借记（`_buy_required_tail:535` force_debit）保留、`target_positions`（来自 `exec_book`）仍含 Y。
 
@@ -412,7 +412,7 @@ if __name__ == "__main__":
 
 **R18-1 修复规格**：
 
-- 根因行：`step3_substrat.py:981-983`，`wings = _wings_excluding_settled(wings_snapshot, date)` 整盘回滚。
+- 根因行：`strategy/tail_engine/orchestrator.py` 的 `propose_live_day`（原 `step3_substrat.py:981-983`，行号已迁移），`wings = _wings_excluding_settled(wings_snapshot, date)` 整盘回滚。
 - 推荐：抽一个按-side 精细回滚的 helper，替换整盘回滚（C2 settled 排除仍生效；同时修正原整盘回滚会误恢复「已批准 sell_tail 卖掉的 wing」的同类问题）：
 
 ```python
@@ -441,7 +441,7 @@ def _rollback_wings_for_rejected_tail(
     return out
 ```
 
-  `propose_live_day`（`step3_substrat.py:981-983`）把：
+  `propose_live_day`（`strategy/tail_engine/orchestrator.py`，原 `step3_substrat.py:981-983`，行号已迁移）把：
 
 ```python
     if _tail_action_rejected(execution.decisions):
@@ -473,7 +473,7 @@ class _Dec:
 class WingsSurgicalRollbackTest(unittest.TestCase):
     def test_approved_buy_tail_on_other_side_survives(self):
         """R18-1：X 侧滚仓被拒 → 仅回滚 X；异侧 Y 已批准 buy_tail 保留。"""
-        from step3_substrat import _rollback_wings_for_rejected_tail  # R18-1 修复才存在；局部 import 让本用例与 R18-2 用例各自独立可跑
+        from strategy.tail_engine.lifecycle import _rollback_wings_for_rejected_tail  # R18-1 修复才存在；局部 import 让本用例与 R18-2 用例各自独立可跑
         old_p = _q("BTC-260918-80000-P", "20260918", 80000, "P")
         new_c = _q("BTC-260918-120000-C", "20260918", 120000, "C")
         decisions = [
@@ -513,8 +513,8 @@ class WingsSurgicalRollbackTest(unittest.TestCase):
 
 **已知项状态修正（非新发现，仅供文档对齐）**：
 
-- **A7 实际已修复**：`portfolio_margin_btc(limit_kind="reduce")` 确调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py:363-364`），`_force_reduce_margin` 用 reduce 档（`step3_substrat.py:196,232`），`_apply_margin_controls` force-reduce 用 `reduce_limit`、gate 用 `new_risk_limit`（`:616-633`）。§19.3「A7 仍开（reduce_mm_pct_for 零调用）」与 §0.4 backlog 已**过时**，应改为已修。
-- **E1 force-reduce 时序半边仍开**（确认）：`_apply_margin_controls` 用「含对冲 MM」（primary/extra_longs wing 都计入）判定 force-reduce，真实「无对冲 MM」超 emergency 时仍可能漏触发（`step3_substrat.py:616-626`）。
+- **A7 实际已修复**：`portfolio_margin_btc(limit_kind="reduce")` 确调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py:363-364`），`_force_reduce_margin` 用 reduce 档、`_apply_margin_controls` force-reduce 用 `reduce_limit`、gate 用 `new_risk_limit`（`strategy/tail_engine/manager.py`；原 `step3_substrat.py:196,232,616-633`，行号已迁移）。§19.3「A7 仍开（reduce_mm_pct_for 零调用）」与 §0.4 backlog 已**过时**，应改为已修。
+- **E1 force-reduce 时序半边仍开**（确认）：`_apply_margin_controls` 用「含对冲 MM」（primary/extra_longs wing 都计入）判定 force-reduce，真实「无对冲 MM」超 emergency 时仍可能漏触发（`strategy/tail_engine/manager.py` 的 `_apply_margin_controls`；原 `step3_substrat.py:616-626`，行号已迁移）。
 - **A6 分数张期权仍开**：`deribit/executor.py:197` `amount=abs(order_delta)` 未取整，IV 档位（0.25/0.5×）产生的分数张目标在实盘会被 Deribit 拒/错配；dry_run 不暴露。
 - **F3 / D4 / D5 / R1 / R2 / C-系列**：抽样复核均按 §0.11–§0.15 描述落地，无回归。
 
@@ -659,14 +659,14 @@ git diff --stat                # (empty)
 | 编号 | 严重度 | 位置 | 一句话 |
 |------|--------|------|--------|
 | A1 | 🔴 Critical | `strategy/lots.py` + `wheel.py:261-283` | rally 中备兑 Call ITM 结算后留「幽灵 lot」→ 静默裸卖 Call |
-| A2 | 🟠 High | `step3_substrat.py:204` | `_force_reduce_margin` 强平备兑 Call 不释放 lot allocation |
-| A3 | 🟠 High | `step3_substrat.py:620` | 被拒 SELL_TAIL/BUY_TAIL 不回滚 → 幽灵权利金 + 状态分裂 |
-| A4 | 🟠 High | `step3_substrat.py:783-790` | 缺当日快照回退旧快照不重打 timestamp → DTE/hours_to_expiry 错算 |
+| A2 | 🟠 High | `strategy/tail_engine/manager.py`（`_force_reduce_margin`；原 `step3_substrat.py:204`，行号已迁移） | `_force_reduce_margin` 强平备兑 Call 不释放 lot allocation |
+| A3 | 🟠 High | `strategy/tail_engine/manager.py`（`_rollback_rejected_opens`；原 `step3_substrat.py:620`，行号已迁移） | 被拒 SELL_TAIL/BUY_TAIL 不回滚 → 幽灵权利金 + 状态分裂 |
+| A4 | 🟠 High | `strategy/tail_engine/orchestrator.py`（快照回退 + `_restamp_snapshot`；原 `step3_substrat.py:783-790`，行号已迁移） | 缺当日快照回退旧快照不重打 timestamp → DTE/hours_to_expiry 错算 |
 | A5 | 🟠 High | `deribit/executor.py:472` | Phase B 成交回报缺 `filled_amount` 被当全部成交 → 屏障失效 |
 | A6 | 🟡 Medium | `deribit/executor.py:188` | 实盘发送分数张期权数量（perp 取整、option 不取整） |
 | A7 | 🟡 Medium | `models/margin.py:50-52` | ~~`reduce_mm_pct_for`/`emergency_reduce_limit` 定义但从不调用~~ → **已修**（见 §0.17；`limit_kind="reduce"` 已接线） |
 | A8 | 🟡 Medium | `deribit/rest.py:197` | 无 result 的 200 JSON 返回 None → TypeError 逃过所有 `except RuntimeError` |
-| A9 | 🟡 Medium | `step3_substrat.py:653-679` | cursor/summary 在 rollback 之前冻结 → 当日 journal 高估被拒权利金（末日永久） |
+| A9 | 🟡 Medium | `strategy/tail_engine/manager.py`（`_execute_strategy_target` 的 cursor/summary 冻结时序；原 `step3_substrat.py:653-679`，行号已迁移） | cursor/summary 在 rollback 之前冻结 → 当日 journal 高估被拒权利金（末日永久） |
 | A10 | 🟢 Low | `deribit/perp.py:152` | market 单 + 读超时：秒成单扫不到 → 成功成交误报 partial |
 | A11 | 🟢 Low | `run_trade.py:147-153` | 空 order_id 复合键去重撞键 → 丢真实成交、现金流少计 |
 | A12 | 🟢 Low | `deribit/rest.py:109` | 时钟阈值 60s == Deribit 拒绝窗口 → 边界漂移过预检但签名被拒 |
@@ -1145,7 +1145,7 @@ exit policy 应在开仓时写入每个 leg，之后无论当前 regime 如何�
 
 ### P1-5：PremiumPool tail budget 可被绕过
 
-`step3_substrat.py` 中存在类似逻辑：
+`strategy/tail_engine/lifecycle.py`（`_buy_required_tail`；原 `step3_substrat.py`，已迁移）中存在类似逻辑：
 
 ```python
 can_afford = budget >= cost or balance >= cost
@@ -1699,7 +1699,7 @@ call_cover_capacity_btc(...) = sum(lot.unmatched_btc) = 0.3077   # 忽略 perp=0
 
 #### A2：`_force_reduce_margin` 强平备兑 Call 时不释放 lot allocation
 
-**涉及位置**：`step3_substrat.py:204`（`st.shorts = [s for s in st.shorts if s is not leg]` 直接重赋值）；对比 `strategy/wheel.py:177-181`（`_remove_leg` 对 C 腿调 `release_call_cover`）。
+**涉及位置**：`strategy/tail_engine/manager.py` 的 `_force_reduce_margin`（原 `step3_substrat.py:204`，行号已迁移；`st.shorts = [s for s in st.shorts if s is not leg]` 直接重赋值）；对比 `strategy/wheel.py:177-181`（`_remove_leg` 对 C 腿调 `release_call_cover`）。
 
 **已复现行为**：`_trim_wind_legs`(381) / `_check_daily_take_profit`(446) / `_rollback_rejected_opens`(630) 关 Call 都正确走 `_remove_leg`/`release_call_cover`；唯独强平路径直接重赋值，**不释放 `matched_short_call_btc`**。结果该 lot 的 `unmatched_btc` 永久偏小 → 未来备兑 Call 容量被永久卡死（并掩盖 A1）。strict 模式下 MM 越过开仓限额且持备兑 Call 时即可触发。
 
@@ -1707,7 +1707,7 @@ call_cover_capacity_btc(...) = sum(lot.unmatched_btc) = 0.3077   # 忽略 perp=0
 
 #### A3：被拒绝的 SELL_TAIL / BUY_TAIL 不回滚 → 幽灵权利金 + 策略/exec 状态分裂
 
-**涉及位置**：`step3_substrat.py:619-621`（`_rollback_rejected_opens` 仅处理 `SELL_TO_OPEN_OPTION`）；`:274-275`（`_sell_tail` 在风控前 `credit`）；`:465-468`（`_buy_required_tail` 在风控前 `debit/force_debit`）；`:592-597`（`_atomic_tail_decisions` 只翻 flag，不回滚 premium）；`strategy/intents.py:35-36`（`sell_tail` 被判为 opening-risk）。
+**涉及位置**（原 `step3_substrat.py` 行号已迁移，P3 重构后各函数分布如下）：`strategy/tail_engine/manager.py` 的 `_rollback_rejected_opens`（原 `:619-621`，仅处理 `SELL_TO_OPEN_OPTION`）与 `_atomic_tail_decisions`（原 `:592-597`，只翻 flag，不回滚 premium）；`strategy/tail_engine/state.py` 的 `_sell_tail`（原 `:274-275`，在风控前 `credit`）；`strategy/tail_engine/lifecycle.py` 的 `_buy_required_tail`（原 `:465-468`，在风控前 `debit/force_debit`）；`strategy/intents.py:35-36`（`sell_tail` 被判为 opening-risk）。
 
 **已复现行为**（会计 agent 端到端脚本）
 
@@ -1729,7 +1729,7 @@ _manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策
 
 #### A4：缺当日快照回退旧快照，但不重打 timestamp → DTE / hours_to_expiry 错算
 
-**涉及位置**：`step3_substrat.py:783-790`（`snap = prior[-1] if prior else snapshots[0]`，复用旧 `OptionChainSnapshot` 对象）；`models/symbols.py:77-99`（`OptionQuote.dte` / `hours_to_expiry` 从 `self.timestamp` 计算）；`strategy/calendar.py:67-76`（`_drop_near_expiry` 用 `hours_to_expiry`）。
+**涉及位置**：`strategy/tail_engine/orchestrator.py`（`simulate_wheel_with_tail` 的快照回退，原 `step3_substrat.py:783-790`，行号已迁移；`snap = prior[-1] if prior else snapshots[0]`，复用旧 `OptionChainSnapshot` 对象，修复后经 `_restamp_snapshot` 重打时间戳）；`models/symbols.py:77-99`（`OptionQuote.dte` / `hours_to_expiry` 从 `self.timestamp` 计算）；`strategy/calendar.py:67-76`（`_drop_near_expiry` 用 `hours_to_expiry`）。
 
 **已复现行为**：某日 D 缺快照 → 回退到 D-3 快照，quotes 的 `timestamp` 仍是 D-3。`_drop_near_expiry` 与 tenor 选择按 D-3 评估到期距离：实际距交割 ≤ cutoff 的合约被判为「还有时间」→ **可能开进已进入交割窗口/已到期的合约**；DTE 选择也会选错期限。（reachability：主要 deribit `append_history` 研究/回测路径；live 单日有当日快照不触发。）
 
@@ -1751,9 +1751,9 @@ _manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策
 
 #### A7：`reduce_mm_pct_for` / `emergency_reduce_limit` — **已修**（§0.17 文档对齐）
 
-> 原第八轮描述「定义但从不调用」已过时。代码现状：`portfolio_margin_btc(limit_kind="reduce")` 调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py:363-364`）；`_force_reduce_margin` 与 `_apply_margin_controls` 的强平判定用 reduce 档、开仓门控仍用 `new_risk`（`step3_substrat.py:193-196,231-233,616-633`）。`emergency_reduce_limit` 旋钮生效。保留本节仅作历史记录。
+> 原第八轮描述「定义但从不调用」已过时。代码现状：`portfolio_margin_btc(limit_kind="reduce")` 调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py:363-364`）；`_force_reduce_margin` 与 `_apply_margin_controls` 的强平判定用 reduce 档、开仓门控仍用 `new_risk`（`strategy/tail_engine/manager.py`；原 `step3_substrat.py:193-196,231-233,616-633`，行号已迁移）。`emergency_reduce_limit` 旋钮生效。保留本节仅作历史记录。
 
-~~**涉及位置**：`models/margin.py:50-52`（`reduce_mm_pct_for` 定义）、`:30`/`config/schema.py:63`（`emergency_reduce_limit` 默认 1.0）；`step3_substrat.py:192`（`_force_reduce_margin` 用 `portfolio_margin_btc` → `max_mm_pct_for`，即开仓限额）。grep 确认 `reduce_mm_pct_for` 在非测试代码**零调用**。后果：strict 模式下 MM 一越过开仓限额（calm 10% / volatile 5%）就强平，**无视更宽的 `emergency_reduce_limit` 容忍带** → 波动期过早止损变现 + 透支 premium 池；用户调 `emergency_reduce_limit` 完全不生效。**修改要求**：force-reduce 判定改用 `reduce_mm_pct_for`（或在 `_force_reduce_margin` 与开仓门控间明确两段阈值）。~~
+~~**涉及位置**：`models/margin.py:50-52`（`reduce_mm_pct_for` 定义）、`:30`/`config/schema.py:63`（`emergency_reduce_limit` 默认 1.0）；`strategy/tail_engine/manager.py` 的 `_force_reduce_margin`（原 `step3_substrat.py:192`，行号已迁移；当时用 `portfolio_margin_btc` → `max_mm_pct_for`，即开仓限额）。grep 确认 `reduce_mm_pct_for` 在非测试代码**零调用**。后果：strict 模式下 MM 一越过开仓限额（calm 10% / volatile 5%）就强平，**无视更宽的 `emergency_reduce_limit` 容忍带** → 波动期过早止损变现 + 透支 premium 池；用户调 `emergency_reduce_limit` 完全不生效。**修改要求**：force-reduce 判定改用 `reduce_mm_pct_for`（或在 `_force_reduce_margin` 与开仓门控间明确两段阈值）。~~
 
 #### A8：`rest._call` 对「无 result 的 200 JSON」返回 None → TypeError 逃过所有 `except RuntimeError`
 
@@ -1761,7 +1761,7 @@ _manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策
 
 #### A9：`_execute_strategy_target` 里 cursor/summary 在 rollback **之前**冻结 → 当日 journal 高估被拒权利金
 
-**涉及位置**：`step3_substrat.py:653`（cursor 推进）→ `:654`（summary 冻结）→ `:655`（`sync_pool_from_summary`）→ `:679`（`_rollback_rejected_opens` 的 `force_debit` 在**之后**）；`accounting/premium.py:42-49`（`sync_pool_from_summary` warn-then-overwrite，每天只跑一次）。
+**涉及位置**：`strategy/tail_engine/manager.py` 的 `_execute_strategy_target`（原 `step3_substrat.py:653-679`，行号已迁移；当时的顺序为 cursor 推进 → summary 冻结 → `sync_pool_from_summary` → `_rollback_rejected_opens` 的 `force_debit` 在**之后**，修复后已前置回滚）；`accounting/premium.py:42-49`（`sync_pool_from_summary` warn-then-overwrite，每天只跑一次）。
 
 **已复现行为**（会计 agent 脚本）：拒掉一笔 0.016 的 `sell_to_open` 后，`state.premium.balance_btc == 0.0`（内存池正确，现有测试就断言到这），但 `result.premium_summary.balance_btc == 0.016`、`PremiumSummary.from_ledger(ledger) == 0.016`、journal 记 `premium_pool = 0.016`。回滚的 `force_debit` 正好追加在 cursor 索引上，当天不回放进主账本、也不计入返回 summary，要等次日 `_record_new_premium_events` 补；`sync_pool_from_summary` 当天不再重跑故告警不响。次日自愈——**除非这是最后一个模拟日**，则 `strategy_ledger.csv` / `wheel_journal.json` 永久高估。比 A3 更广：**连正常回滚的 `SELL_TO_OPEN_OPTION` 也受影响**。
 

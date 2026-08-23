@@ -33,7 +33,6 @@ py-modules = [
   "run_walk_forward",
   "step1_data",
   "step2_factor",
-  "step3_substrat",
   "step4_backtest",
 ]
 

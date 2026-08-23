@@ -12,21 +12,9 @@ import pandas as pd
 
 from backtest.research.factors import build_factor_frame
 from common import CACHE_PATH, FACTOR_PATH, ensure_output_dirs, load_config, log_setup
-from models.symbols import OptionChainSnapshot
-from step1_data import load_cache
+from data.cache import load_cache
 
 logger = logging.getLogger(__name__)
-
-
-def atm_iv_from_snapshot(snap: OptionChainSnapshot, spot: float) -> float | None:
-    if not snap.quotes:
-        return None
-    calls = [q for q in snap.quotes if q.option_type == "C" and q.mark_iv is not None]
-    if not calls:
-        return None
-    nearest_exp = min(q.expiry_str for q in calls)
-    atm_calls = [q for q in calls if q.expiry_str == nearest_exp]
-    return min(atm_calls, key=lambda q: abs(q.strike - spot)).mark_iv
 
 
 def run_step2(cfg: dict | None = None) -> pd.DataFrame:

@@ -14,8 +14,35 @@ from strategy.lots import OPTION_CONTRACT_SIZE_BTC, aggregate_short_contracts
 from strategy.rollover import should_roll_tail
 from strategy.tail import PortfolioExposure, estimate_tail_cost, pick_tail_leg, should_buy_tail
 from strategy.tail_engine.helpers import _expiry_dte, _tail_side_from_decision, _tail_value_btc, _unit_price_btc
-from strategy.tail_engine.state import _sell_tail, _TailContext, _TailTransition
+from strategy.tail_engine.state import _TailContext, _TailTransition
 from strategy.wheel import WheelState
+
+
+def _sell_tail(
+    st: WheelState,
+    tail: OptionQuote,
+    snap,
+    spot: float,
+    date: pd.Timestamp,
+    ds: str,
+    opt_size: float,
+    reason: str,
+    metadata: dict,
+) -> StrategyAction:
+    old_value = _tail_value_btc(tail, snap, spot, date, opt_size)
+    if old_value > 0:
+        st.premium.credit(old_value, reason, ds)
+    return StrategyAction(
+        date=ds,
+        action_type=StrategyActionType.SELL_TAIL,
+        symbol=tail.raw_symbol,
+        quantity_delta=-opt_size,
+        target_quantity=0.0,
+        price_btc=_unit_price_btc(old_value, opt_size),
+        cashflow_btc=old_value,
+        reason=reason,
+        metadata=metadata,
+    )
 
 
 def _settle_expired_wings(

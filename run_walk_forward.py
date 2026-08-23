@@ -21,8 +21,9 @@ import pandas as pd
 
 from backtest.walk_forward import run_walk_forward
 from common import CACHE_PATH, OUTPUT_DIR, ensure_output_dirs, load_config, log_setup
+from data.cache import load_cache
 from data.historical import HistoricalMarketBundle, bundle_from_cache, load_bundle, save_bundle
-from step1_data import generate_synthetic_option_chain, load_cache
+from step1_data import generate_synthetic_option_chain
 
 logger = logging.getLogger(__name__)
 

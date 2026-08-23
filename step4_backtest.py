@@ -13,9 +13,9 @@ import pandas as pd
 from backtest.metrics import attach_usd_nav, build_performance_report
 from backtest.research.backtest import build_mark_matrix, run_wheel_backtest
 from common import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs, load_config, log_setup
+from data.cache import load_cache
 from models.instruments import PERP_COL
 from models.perp import get_perp_spec, get_perp_symbol
-from step1_data import load_cache
 from strategy.tail_engine.cli import run_step3
 
 logger = logging.getLogger(__name__)

@@ -9,15 +9,13 @@ Step 1 — 数据准备
 from __future__ import annotations
 
 import logging
-import os
-import pickle
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from common import CACHE_PATH, UNDERLYING_PATH, ensure_output_dirs, load_config, log_setup
+from common import CACHE_PATH, load_config, log_setup
+from data.cache import load_cache, save_cache
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.rest import DeribitRest
 from models.option_math import black_scholes_delta, black_scholes_price_btc
@@ -125,39 +123,6 @@ def fetch_deribit_chain(cfg: dict) -> tuple[pd.DataFrame, list[OptionChainSnapsh
     today = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
     underlying_close = pd.DataFrame({currency: [price]}, index=[today])
     return underlying_close, [snap]
-
-
-def save_cache(
-    underlying_close: pd.DataFrame,
-    snapshots: list[OptionChainSnapshot],
-    path=CACHE_PATH,
-    *,
-    funding_8h: pd.Series | None = None,
-    delivery_prices: pd.Series | None = None,
-    data_source: str | None = None,
-) -> Path:
-    ensure_output_dirs()
-    cache: dict = {"underlying_close": underlying_close, "snapshots": snapshots}
-    if funding_8h is not None and len(funding_8h) > 0:
-        cache["funding_8h"] = funding_8h
-    if delivery_prices is not None and len(delivery_prices) > 0:
-        cache["delivery_prices"] = delivery_prices
-    if data_source:
-        cache["data_source"] = data_source
-    # 原子写：tmp + replace，避免 --plan/--status 并发读到半截文件（P2-26）
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "wb") as fh:
-        pickle.dump(cache, fh)
-        fh.flush()
-        os.fsync(fh.fileno())
-    tmp.replace(path)
-    underlying_close.to_csv(UNDERLYING_PATH)
-    return path
-
-
-def load_cache(path=CACHE_PATH) -> dict:
-    with open(path, "rb") as fh:
-        return pickle.load(fh)
 
 
 def _append_history_if_compatible(

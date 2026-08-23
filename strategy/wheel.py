@@ -43,12 +43,13 @@ from strategy.lots import (
     SyntheticExposureLot,
     allocate_call_cover,
     call_cover_capacity_btc,
-    release_call_cover,
 )
 from strategy.premium import PremiumPool
 from strategy.trend import detect_trend
 from strategy.vol_attribute import prefer_tenor, vol_tenor_bias
 from strategy.wheel_lifecycle import _check_daily_take_profit, _settle_expired_legs
+from strategy.wheel_ops import _quote_from_snap, _remove_leg
+from strategy.wheel_ops import _short_profit_pct as _short_profit_pct  # 重导出：保持 wheel 命名空间兼容
 
 logger = logging.getLogger(__name__)
 
@@ -107,13 +108,6 @@ class WheelConfig:
     margin: MarginConfig | None = None
 
 
-def _quote_from_snap(snap: OptionChainSnapshot, symbol: str) -> OptionQuote | None:
-    for q in snap.quotes:
-        if q.raw_symbol == symbol:
-            return q
-    return None
-
-
 def _refresh_short_quotes(
     st: WheelState,
     snap: OptionChainSnapshot,
@@ -166,19 +160,6 @@ def sync_phase(st: WheelState) -> None:
         st.phase = WheelPhase.SHORT_PUT
     else:
         st.phase = WheelPhase.CASH
-
-
-def _remove_leg(st: WheelState, leg: ShortLeg) -> None:
-    # OTM/主动平仓的 short Call 只释放 lot allocation；ITM 关仓另见 settlement。
-    if leg.option_type == "C" and leg.contracts > 0 and st.lots:
-        release_call_cover(st.lots, leg.contracts * OPTION_CONTRACT_SIZE_BTC)
-    st.shorts = [s for s in st.shorts if s is not leg]
-
-
-def _short_profit_pct(leg: ShortLeg, current_mark: float) -> float:
-    if leg.entry_mark <= 0:
-        return 0.0
-    return (leg.entry_mark - current_mark) / leg.entry_mark
 
 
 def portfolio_margin_btc(

@@ -23,7 +23,8 @@ from strategy.actions import StrategyActionType
 from strategy.tail import PortfolioExposure, TailConfig, choose_tail_side
 from strategy.tail_engine.lifecycle import _buy_required_tail
 from strategy.tail_engine.state import _TailContext, _TailTransition
-from strategy.wheel import ShortLeg, WheelConfig, WheelState, _check_daily_take_profit
+from strategy.wheel import ShortLeg, WheelConfig, WheelState
+from strategy.wheel_lifecycle import _check_daily_take_profit
 
 
 class ShortVolRiskInvariantTest(unittest.TestCase):

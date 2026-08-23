@@ -124,7 +124,7 @@ CASH ──卖 Put──► SHORT_PUT ──Put 到期 ITM 结算──► 开 s
 flowchart TB
     subgraph research [研究路径 run_all.py]
         S1[step1_data.py] --> S2[step2_factor.py]
-        S2 --> S3[step3_substrat.py]
+        S2 --> S3[strategy/tail_engine/]
         S3 --> S4[step4_backtest.py]
     end
 
@@ -150,7 +150,7 @@ flowchart TB
 |----|------------|----------|
 | **数据** | 今天标的价格多少？期权链长什么样？ | `step1_data.py`, `deribit/option_chain.py` |
 | **因子** | 今天 IV 贵不贵？市场乱不乱？ | `step2_factor.py`, `strategy/regime.py` |
-| **策略** | 该持有哪些合约？Wheel 处于哪一阶段？ | `step3_substrat.py`, `strategy/wheel.py`, `strategy/actions.py` |
+| **策略** | 该持有哪些合约？Wheel 处于哪一阶段？ | `strategy/tail_engine/`, `strategy/wheel.py`, `strategy/wheel_lifecycle.py`, `strategy/actions.py` |
 | **会计 / 账本** | 发生了哪些交易、现金流、MTM、NAV？ | `accounting/ledger.py`, `accounting/portfolio.py` |
 | **回测** | 历史持仓赚了多少？ | `step4_backtest.py`, `backtest/engine.py` |
 | **意图 / 风控 / 模拟成交** | 策略目标如何变成可审计 fill？ | `strategy/intents.py`, `risk/limits.py`, `execution/paper.py` |
@@ -171,16 +171,19 @@ crypto_options_trader/
 │   ├── default.yaml        # 主配置
 │   └── account.example.yaml # API 凭证模板 → 复制为 account.yaml
 ├── step1_data.py           # 数据
-├── step2_factor.py         # 因子
-├── step3_substrat.py       # 策略编排 + 尾部
-├── step4_backtest.py       # 回测
+├── step2_factor.py         # 因子（纯函数在 backtest/research/factors.py）
+├── step4_backtest.py       # 回测（引擎包装在 backtest/research/backtest.py）
 ├── accounting/
 │   ├── ledger.py           # 事件账本：交易、MTM、NAV
 │   ├── premium.py          # 从事件账本推导溢价池视图
 │   └── portfolio.py        # 持仓视图
 ├── backtest/
 │   ├── engine.py           # 事件驱动回测引擎
-│   └── metrics.py          # 双计价 NAV / CAGR / smoke 标签
+│   ├── metrics.py          # 双计价 NAV / CAGR / smoke 标签
+│   ├── walk_forward.py     # walk-forward 折叠与跨折复利
+│   └── research/           # 研究层（不 import 顶层脚本）
+│       ├── factors.py      # IV Rank / regime 因子帧
+│       └── backtest.py     # mark 矩阵 + wheel 回测包装
 ├── execution/
 │   ├── paper.py            # Intent/RiskDecision → Fill
 │   ├── orders.py           # 实盘订单成交确认与超时取消
@@ -194,7 +197,15 @@ crypto_options_trader/
 │   ├── fees.py             # Deribit 费率（trade/delivery/funding，带生效日）
 │   └── perp.py             # 币本位永续公式（张数/PnL 换算）
 ├── strategy/
-│   ├── wheel.py            # ★ Wheel 主引擎
+│   ├── wheel.py            # ★ Wheel 主引擎（阶段状态机 + 开平仓）
+│   ├── wheel_lifecycle.py  # 到期腿结算 / 日内止盈（从 wheel.py 拆出）
+│   ├── tail_engine/        # 策略编排 + 尾部套保引擎（原 step3_substrat.py）
+│   │   ├── cli.py          # step3 CLI：读 cache、跑模拟、落盘研究产物
+│   │   ├── helpers.py      # 纯函数：配置映射、定价、premium 事件
+│   │   ├── state.py        # WheelState / wings / lots 快照与尾部持仓合并
+│   │   ├── lifecycle.py    # wing 结算 / 滚动 / 买卖 / 拒单回滚
+│   │   ├── manager.py      # 保证金门控、tail 原子决策、执行目标会计
+│   │   └── orchestrator.py # 单日编排（wheel + tail + margin + 执行）与研究主循环
 │   ├── actions.py          # 策略动作事件：开仓、平仓、尾部、Perp 切换
 │   ├── intents.py          # 目标仓位差分 → TradeIntent
 │   ├── calendar.py         # 选合约
@@ -305,8 +316,8 @@ crypto_options_trader/
 
 ## 7. 流水线 Step 3：策略
 
-**文件**：`step3_substrat.py`
-**入口**：`run_step3(cfg)`
+**文件**：`strategy/tail_engine/`（`cli.py` 入口、`orchestrator.py` 主循环；原 `step3_substrat.py` 已按 P3 重构拆分为 `helpers` / `state` / `lifecycle` / `manager` / `orchestrator` / `cli` 六个子模块）
+**入口**：`run_step3(cfg)`（`strategy/tail_engine/cli.py`）
 
 ### 7.1 主循环 `simulate_wheel_with_tail`
 
@@ -796,7 +807,7 @@ python run_all.py
 ```bash
 python step1_data.py
 python step2_factor.py
-python step3_substrat.py
+python -m strategy.tail_engine.cli
 python step4_backtest.py
 ```
 

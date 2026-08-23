@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 if TYPE_CHECKING:
-    from strategy.wheel import ShortLeg, WheelConfig
+    from strategy.wheel import ShortLeg, WheelConfig, WheelState
 
 from models.instruments import PERP_COL
 from models.option_math import coerce_date, expiry_date, option_payoff_btc, settlement_due
@@ -22,11 +22,12 @@ from strategy.lots import (
     open_synthetic_lot,
     reduce_lots_on_itm_call,
 )
+from strategy.wheel_ops import _quote_from_snap, _remove_leg, _short_profit_pct
 
 logger = logging.getLogger(__name__)
 
 def _settle_expired_legs(
-    st,
+    st: WheelState,
     date: pd.Timestamp,
     spot: float,
     cfg: WheelConfig,
@@ -34,7 +35,6 @@ def _settle_expired_legs(
     ds: str,
     actions: list[StrategyAction],
 ) -> list[str]:
-    from strategy.wheel import _remove_leg
     logs: list[str] = []
     # perp_size_btc 不再用于 Put takeover 定仓（数量由到期 Put 合约数决定）。
     _ = cfg
@@ -192,7 +192,7 @@ def _settle_expired_legs(
 
 
 def _check_daily_take_profit(
-    st,
+    st: WheelState,
     snap: OptionChainSnapshot,
     cfg: WheelConfig,
     regime: str,
@@ -201,7 +201,6 @@ def _check_daily_take_profit(
     actions: list[StrategyAction],
 ) -> list[str]:
     """日权止盈按腿上持久化的 exit policy 执行，不依赖当前 regime。"""
-    from strategy.wheel import _quote_from_snap, _remove_leg, _short_profit_pct
     logs: list[str] = []
     _ = regime  # 保留参数以兼容调用方；exit policy 已与 regime 解耦
     default_threshold = cfg.volatile_daily_take_profit_pct

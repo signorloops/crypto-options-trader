@@ -8,9 +8,8 @@ import pandas as pd
 
 from accounting.premium import PremiumSummary
 from models.symbols import OptionChainSnapshot, OptionQuote
-from strategy.actions import StrategyAction, StrategyActionType
+from strategy.actions import StrategyAction
 from strategy.tail import PortfolioExposure, TailConfig
-from strategy.tail_engine.helpers import _tail_value_btc, _unit_price_btc
 from strategy.wheel import WheelState
 
 
@@ -75,33 +74,6 @@ class TargetExecutionResult:
     intents: list
     decisions: list
     executed_positions: dict[str, float]
-
-
-def _sell_tail(
-    st: WheelState,
-    tail: OptionQuote,
-    snap,
-    spot: float,
-    date: pd.Timestamp,
-    ds: str,
-    opt_size: float,
-    reason: str,
-    metadata: dict,
-) -> StrategyAction:
-    old_value = _tail_value_btc(tail, snap, spot, date, opt_size)
-    if old_value > 0:
-        st.premium.credit(old_value, reason, ds)
-    return StrategyAction(
-        date=ds,
-        action_type=StrategyActionType.SELL_TAIL,
-        symbol=tail.raw_symbol,
-        quantity_delta=-opt_size,
-        target_quantity=0.0,
-        price_btc=_unit_price_btc(old_value, opt_size),
-        cashflow_btc=old_value,
-        reason=reason,
-        metadata=metadata,
-    )
 
 
 @dataclass
