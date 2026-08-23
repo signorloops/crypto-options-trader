@@ -127,7 +127,7 @@ class WingsSettlementIdempotencyTest(unittest.TestCase):
         """C2：tail 拒单整盘回滚 wings 快照时，不得复活当日已到期（已被
         _settle_expired_wings 结算并删除）的 wing —— 否则次日 _expiry_dte 恒 0
         会把同一笔交割重复结算。结算是不应被交易拒单回滚的真实经济事件。"""
-        from step3_substrat import _wings_excluding_settled
+        from strategy.tail_engine.lifecycle import _wings_excluding_settled
 
         expired_put_wing = OptionQuote(
             "BTC-260724-80000-P", "BTC", "20260724", 80_000, "P",

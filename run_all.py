@@ -6,8 +6,8 @@ import logging
 from common import log_setup
 from step1_data import run_step1
 from step2_factor import run_step2
-from step3_substrat import run_step3
 from step4_backtest import run_step4
+from strategy.tail_engine.cli import run_step3
 
 logger = logging.getLogger(__name__)
 

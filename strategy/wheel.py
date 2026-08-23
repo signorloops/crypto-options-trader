@@ -23,18 +23,12 @@ from models.margin import (
 )
 from models.option_math import (
     black_scholes_delta,
-    coerce_date,
-    expiry_date,
-    option_payoff_btc,
-    settlement_due,
     theoretical_mark_btc,
     years_to_expiry,
 )
 from models.perp import (
     PERP_INSTRUMENT,
     InversePerpSpec,
-    btc_exposure_from_contracts,
-    contracts_for_btc_exposure,
     get_perp_spec,
     get_perp_symbol,
 )
@@ -49,14 +43,12 @@ from strategy.lots import (
     SyntheticExposureLot,
     allocate_call_cover,
     call_cover_capacity_btc,
-    close_lots_when_perp_flat,
-    open_synthetic_lot,
-    reduce_lots_on_itm_call,
     release_call_cover,
 )
 from strategy.premium import PremiumPool
 from strategy.trend import detect_trend
 from strategy.vol_attribute import prefer_tenor, vol_tenor_bias
+from strategy.wheel_lifecycle import _check_daily_take_profit, _settle_expired_legs
 
 logger = logging.getLogger(__name__)
 
@@ -189,171 +181,6 @@ def _short_profit_pct(leg: ShortLeg, current_mark: float) -> float:
     return (leg.entry_mark - current_mark) / leg.entry_mark
 
 
-def _settle_expired_legs(
-    st: WheelState,
-    date: pd.Timestamp,
-    spot: float,
-    cfg: WheelConfig,
-    spec: InversePerpSpec,
-    ds: str,
-    actions: list[StrategyAction],
-) -> list[str]:
-    logs: list[str] = []
-    # perp_size_btc 不再用于 Put takeover 定仓（数量由到期 Put 合约数决定）。
-    _ = cfg
-    # 精确到交割时刻（到期日 08:00 UTC）：之前 date-only 的 dte<=0 会在到期日
-    # 08:00 之前把旧腿提前结算，还可能再开一笔同日到期腿。
-    expired = [leg for leg in st.shorts if settlement_due(leg.quote.expiration_utc, date)]
-    if not expired:
-        return logs
-
-    # 用结算前的 perp 状态决定生命周期，避免逐腿交替开/平导致的顺序依赖
-    # （同日周 Put + 周 Call 都 ITM 时，结果曾随 st.shorts 插入顺序而变）。
-    pre_perp = st.perp_contracts
-    # 周 Put ITM 且结算前无 Perp → 按实际合约数开合成敞口（可多笔 lot）
-    put_takeovers: list[tuple[ShortLeg, float, str]] = []
-    # 周 Call ITM 且结算前有 Perp → 仅关闭该 Call 对应比例的 Perp
-    call_close_btc = 0.0
-    call_close_settle = 0.0
-
-    # Phase 1：批量现金结算所有到期腿，记录唯一的 perp 转移意图。
-    for leg in expired:
-        if expiry_date(leg.quote.expiry_str) < coerce_date(date):
-            # 数据缺口/周末导致晚于到期日才结算：按运行日 spot 近似，可能偏离真实到期结算价。
-            logger.warning(
-                "腿 %s 到期日 %s 迟至 %s 才结算，按当日 spot 近似 payoff",
-                leg.quote.raw_symbol, leg.quote.expiry_str, ds,
-            )
-        payoff = option_payoff_btc(spot, leg.quote.strike, leg.option_type)
-        settlement = payoff * leg.contracts
-        if settlement > 0:
-            st.premium.force_debit(settlement, f"到期结算 {leg.quote.raw_symbol}", ds)
-        settlement_event_id = f"settle:{ds}:{leg.quote.raw_symbol}:{leg.contracts}"
-        actions.append(StrategyAction(
-            date=ds,
-            action_type=StrategyActionType.OPTION_SETTLEMENT,
-            symbol=leg.quote.raw_symbol,
-            quantity_delta=leg.contracts,
-            target_quantity=0.0,
-            price_btc=payoff,
-            cashflow_btc=-settlement,
-            reason=f"到期结算 {leg.quote.raw_symbol}",
-            metadata={
-                "option_type": leg.option_type,
-                "tenor": leg.tenor,
-                "strike": leg.quote.strike,
-                "settlement_event_id": settlement_event_id,
-            },
-        ))
-
-        itm = settlement > 0
-        if leg.tenor == "weekly" and leg.option_type == "P" and itm and pre_perp <= 0:
-            put_takeovers.append((leg, settlement, settlement_event_id))
-        elif leg.tenor == "weekly" and leg.option_type == "C" and itm and pre_perp > 0:
-            call_close_btc += leg.contracts * OPTION_CONTRACT_SIZE_BTC
-            call_close_settle += settlement
-        else:
-            tag = "日权" if leg.tenor == "daily" else "周期权"
-            state = "ITM" if itm else "OTM"
-            logs.append(f"{tag} {leg.option_type} {leg.quote.raw_symbol} 到期 {state}，现金结算 {settlement:.4f} BTC")
-        _remove_leg(st, leg)
-
-    # Phase 2：据结算前状态一次性施加 perp 转移——call 平仓优先于 put 开仓。
-    # ITM Call 只关闭对应比例的合成敞口；OTM Call 已在 _remove_leg 中释放 allocation。
-    if call_close_btc > 0 and pre_perp > 0:
-        open_btc = btc_exposure_from_contracts(pre_perp, spot, spec)
-        # cover 守恒：平仓量须为其余未到期 short Call 保留 perp 对冲，否则残余
-        # Call 在 perp 被全平后变裸卖（rally 后 perp BTC 敞口缩小，可能 < 到期
-        # Call 名义，旧逻辑 close_btc=min(call, open) 会把 perp 平光）。
-        remaining_call_btc = sum(
-            leg.contracts * OPTION_CONTRACT_SIZE_BTC
-            for leg in st.shorts
-            if leg.option_type == "C" and leg.contracts > 0
-        )
-        close_btc = min(call_close_btc, max(open_btc - remaining_call_btc, 0.0))
-        if st.lots:
-            close_btc = reduce_lots_on_itm_call(st.lots, close_btc)
-        perp_delta = -contracts_for_btc_exposure(spot, close_btc, spec)
-        st.perp_contracts = max(0.0, st.perp_contracts + perp_delta)
-        if st.perp_contracts <= 1e-12:
-            st.perp_contracts = 0.0
-            st.basis_strike = 0.0
-            # inverse perp BTC 敞口随 spot 上涨缩小；全平后 lot 可能仍有剩余 → 幽灵 cover
-            close_lots_when_perp_flat(st.lots)
-        actions.append(StrategyAction(
-            date=ds,
-            action_type=StrategyActionType.PERP_REBALANCE,
-            symbol=PERP_COL,
-            quantity_delta=perp_delta,
-            target_quantity=st.perp_contracts,
-            reason="weekly_call_itm_close_perp",
-            metadata={"spot": spot, "closed_synthetic_btc": close_btc},
-        ))
-        logs.append(
-            f"周期 Call 到期 ITM 现金结算 {call_close_settle:.4f} BTC "
-            f"→ 平 Perp 敞口 {close_btc:.4f} BTC"
-        )
-        if remaining_call_btc > 0 and close_btc < call_close_btc - 1e-12:
-            logs.append(
-                f"为 {remaining_call_btc:.4f} BTC 未到期 short Call 保留 perp cover，"
-                f"少平 {call_close_btc - close_btc:.4f} BTC"
-            )
-    elif put_takeovers and pre_perp <= 0:
-        total_synth = 0.0
-        total_settlement = 0.0
-        basis = 0.0
-        for leg, settlement, event_id in put_takeovers:
-            synth = leg.contracts * OPTION_CONTRACT_SIZE_BTC
-            perp_contracts = contracts_for_btc_exposure(spot, synth, spec)
-            lot = open_synthetic_lot(
-                source_put_symbol=leg.quote.raw_symbol,
-                settlement_event_id=event_id,
-                option_contracts=leg.contracts,
-                perp_instrument=spec.symbol,
-                perp_contracts=perp_contracts,
-                perp_reference_price=spot,
-                basis_strike_usd=leg.quote.strike,
-                opened_at=leg.quote.expiration_utc,
-            )
-            st.lots.append(lot)
-            total_synth += synth
-            total_settlement += settlement
-            basis = leg.quote.strike
-        st.perp_contracts = contracts_for_btc_exposure(spot, total_synth, spec)
-        st.basis_strike = basis
-        # 审计 E4/F1：Put takeover 建 lot 前可能已有未分配的 short Call；
-        # 立即按现有 Call 名义 FIFO 配平，避免 capacity 漏记孤儿 Call。
-        preexisting_call_btc = sum(
-            leg.contracts * OPTION_CONTRACT_SIZE_BTC
-            for leg in st.shorts
-            if leg.option_type == "C" and leg.contracts > 0
-        )
-        if preexisting_call_btc > 0:
-            allocate_call_cover(st.lots, preexisting_call_btc)
-        actions.append(StrategyAction(
-            date=ds,
-            action_type=StrategyActionType.PERP_REBALANCE,
-            symbol=PERP_COL,
-            quantity_delta=st.perp_contracts,
-            target_quantity=st.perp_contracts,
-            reason="weekly_put_itm_takeover",
-            metadata={
-                "basis_strike": st.basis_strike,
-                "spot": spot,
-                "synthetic_btc": total_synth,
-                "source_put_contracts": sum(leg.contracts for leg, _, _ in put_takeovers),
-                "lot_ids": [lot.lot_id for lot in st.lots[-len(put_takeovers):]],
-            },
-        ))
-        logs.append(
-            f"周期 Put 到期 ITM 现金结算 {total_settlement:.4f} BTC "
-            f"→ 多 Perp {st.perp_contracts:.0f} 张 "
-            f"(synthetic {total_synth:.4f} BTC, basis {st.basis_strike:.0f})"
-        )
-
-    return logs
-
-
 def portfolio_margin_btc(
     st: WheelState,
     spot: float,
@@ -427,59 +254,6 @@ def _trim_wind_legs(
             ))
             _remove_leg(st, leg)
             logs.append(f"单边下跌 → 平逆风 Put {leg.quote.raw_symbol}")
-    return logs
-
-
-def _check_daily_take_profit(
-    st: WheelState,
-    snap: OptionChainSnapshot,
-    cfg: WheelConfig,
-    regime: str,
-    ds: str,
-    carcass: bool,
-    actions: list[StrategyAction],
-) -> list[str]:
-    """日权止盈按腿上持久化的 exit policy 执行，不依赖当前 regime。"""
-    logs: list[str] = []
-    _ = regime  # 保留参数以兼容调用方；exit policy 已与 regime 解耦
-    default_threshold = cfg.volatile_daily_take_profit_pct
-
-    for leg in list(st.shorts):
-        if leg.tenor != "daily":
-            continue
-        threshold = leg.take_profit_pct if leg.take_profit_pct is not None else default_threshold
-        if carcass:
-            threshold = min(threshold, cfg.carcass_take_profit_floor_pct)
-        # 快照缺该腿时用 _refresh_short_quotes 已刷新的理论 mark，而非直接跳过——
-        # 否则盈利的日权腿（合约退市 / REST 不再返回）永远无法止盈。
-        cur = _quote_from_snap(snap, leg.quote.raw_symbol)
-        cur_mark = cur.mark if cur is not None else leg.quote.mark
-        pct = _short_profit_pct(leg, cur_mark)
-        if pct >= threshold:
-            cost = cur_mark * leg.contracts
-            st.premium.force_debit(cost, f"买回日权 {leg.quote.raw_symbol}", ds)
-            actions.append(StrategyAction(
-                date=ds,
-                action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
-                symbol=leg.quote.raw_symbol,
-                quantity_delta=leg.contracts,
-                target_quantity=0.0,
-                price_btc=cur_mark,
-                cashflow_btc=-cost,
-                reason=f"买回日权 {leg.quote.raw_symbol}",
-                metadata={
-                    "profit_pct": pct,
-                    "carcass": carcass,
-                    "exit_policy_id": leg.exit_policy_id,
-                    "take_profit_pct": threshold,
-                },
-            ))
-            _remove_leg(st, leg)
-            tag = "捡尸体止盈" if carcass else "日权止盈"
-            logs.append(
-                f"{tag} {pct:.0%}：买回 {leg.quote.raw_symbol} ×{leg.contracts:.0f} "
-                f"(入场 {leg.quote.mark:.4f} → 现价 {cur_mark:.4f} BTC)"
-            )
     return logs
 
 

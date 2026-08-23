@@ -8,8 +8,9 @@ from datetime import UTC, datetime
 import pandas as pd
 
 from models.symbols import OptionChainSnapshot, OptionQuote
-from step3_substrat import _settle_expired_wings, _TailContext, _TailTransition
 from strategy.tail import TailConfig
+from strategy.tail_engine.lifecycle import _settle_expired_wings
+from strategy.tail_engine.state import _TailContext, _TailTransition
 from strategy.wheel import WheelState
 
 

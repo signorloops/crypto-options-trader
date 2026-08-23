@@ -45,7 +45,7 @@ class _Dec:
 class WingsSurgicalRollbackTest(unittest.TestCase):
     def test_approved_buy_tail_on_other_side_survives(self):
         """R18-1：X 侧滚仓被拒 → 仅回滚 X；异侧 Y 已批准 buy_tail 保留。"""
-        from step3_substrat import _rollback_wings_for_rejected_tail
+        from strategy.tail_engine.lifecycle import _rollback_wings_for_rejected_tail
 
         old_p = _q("BTC-260918-80000-P", "20260918", 80000, "P")
         new_c = _q("BTC-260918-120000-C", "20260918", 120000, "C")

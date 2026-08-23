@@ -14,8 +14,9 @@ import pandas as pd
 from models.margin import MarginConfig
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, contracts_for_btc_exposure
 from models.symbols import OptionChainSnapshot, OptionQuote
-from step3_substrat import _buy_required_tail, _exposure, _TailContext, _TailTransition
 from strategy.tail import TailConfig
+from strategy.tail_engine.lifecycle import _buy_required_tail
+from strategy.tail_engine.state import _exposure, _TailContext, _TailTransition
 from strategy.wheel import ShortLeg, WheelConfig, WheelPhase, WheelState, run_wheel_day
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")

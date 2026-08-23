@@ -10,9 +10,9 @@ from common import load_config
 from models.instruments import PERP_COL
 from models.margin import MarginConfig, size_short_leg
 from models.symbols import OptionChainSnapshot, OptionQuote
-from step3_substrat import simulate_wheel_with_tail
 from strategy.actions import StrategyActionType
 from strategy.calendar import pick_sell_leg
+from strategy.tail_engine.orchestrator import simulate_wheel_with_tail
 from strategy.wheel import (
     ShortLeg,
     WheelConfig,

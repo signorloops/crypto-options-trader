@@ -33,8 +33,8 @@ from models.margin import (
 from models.option_math import option_payoff_btc
 from models.perp import InversePerpSpec, btc_exposure_from_contracts
 from models.symbols import OptionQuote
-from step3_substrat import _wing_quantity_for_side
 from strategy.lots import OPTION_CONTRACT_SIZE_BTC, open_synthetic_lot
+from strategy.tail_engine.lifecycle import _wing_quantity_for_side
 from strategy.wheel import ShortLeg, WheelConfig, WheelState, _settle_expired_legs
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")

@@ -8,9 +8,10 @@ from datetime import UTC, datetime
 from deribit.rest import DeribitRest, TransientError
 from models.margin import MarginConfig
 from models.symbols import OptionChainSnapshot, OptionQuote
-from step3_substrat import _manage_tail, _restamp_snapshot
 from strategy.calendar import pick_sell_leg
 from strategy.tail import PortfolioExposure, TailConfig, choose_tail_side
+from strategy.tail_engine.manager import _manage_tail
+from strategy.tail_engine.orchestrator import _restamp_snapshot
 from strategy.wheel import ShortLeg, WheelConfig, WheelState, portfolio_margin_btc
 
 

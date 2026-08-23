@@ -512,39 +512,15 @@ class OptionsRebalancer:
             blocked_dependents=blocked,
         )
 
-    def execute_rebalance(
+    def _execute_orders(
         self,
-        target_positions: dict[str, float],
-        *,
-        valuation_date: str = "",
-    ) -> RebalanceResult:
-        vd = valuation_date or datetime.now(UTC).date().isoformat()
-        plan = self.plan_rebalance(target_positions)
-        if self.dry_run:
-            plan.messages.append("dry_run=true，未实际下单")
-            return plan
+        plan: RebalanceResult,
+        vd: str,
+    ) -> tuple[int, int]:
+        """逐腿下单、确认成交、记录 confirmed_orders。返回 (successes, failures)。
 
-        try:
-            pending = self.get_open_orders()
-        except RuntimeError as exc:
-            plan.messages.append(f"调仓未开始：无法查询挂单（{exc}）")
-            return plan
-        if pending:
-            ids = ", ".join(str(order.get("order_id", "?")) for order in pending)
-            plan.messages.append(f"调仓未开始：账户存在未完成期权挂单 {ids}")
-            return plan
-
-        if not plan.orders:
-            plan.confirmed_positions = self.get_positions().to_dict()
-            plan.executed, _ = positions_match(
-                plan.confirmed_positions,
-                plan.target_positions,
-                valuation_date=vd,
-                option_tolerance=float(getattr(self, "rebalance_threshold", 0.1)),
-            )
-            plan.messages.append("无需调仓" if plan.executed else "无可执行订单，但实际仓位未达到目标")
-            return plan
-
+        Phase B 屏障：任一 mandatory hedge 失败/部分成交/未确认 → 阻止 Phase C/D。
+        """
         successes = 0
         failures = 0
         # Phase B barrier：任一 mandatory hedge 失败/部分成交/未确认 → 阻止 Phase C/D
@@ -686,6 +662,53 @@ class OptionsRebalancer:
                 if order.reduce_only:
                     continue
                 break
+
+        # 去重 blocked_dependents
+        if plan.blocked_dependents:
+            seen: set[str] = set()
+            unique_blocked: list[str] = []
+            for sym in plan.blocked_dependents:
+                if sym not in seen:
+                    seen.add(sym)
+                    unique_blocked.append(sym)
+            plan.blocked_dependents = unique_blocked
+
+        return successes, failures
+
+    def execute_rebalance(
+        self,
+        target_positions: dict[str, float],
+        *,
+        valuation_date: str = "",
+    ) -> RebalanceResult:
+        vd = valuation_date or datetime.now(UTC).date().isoformat()
+        plan = self.plan_rebalance(target_positions)
+        if self.dry_run:
+            plan.messages.append("dry_run=true，未实际下单")
+            return plan
+
+        try:
+            pending = self.get_open_orders()
+        except RuntimeError as exc:
+            plan.messages.append(f"调仓未开始：无法查询挂单（{exc}）")
+            return plan
+        if pending:
+            ids = ", ".join(str(order.get("order_id", "?")) for order in pending)
+            plan.messages.append(f"调仓未开始：账户存在未完成期权挂单 {ids}")
+            return plan
+
+        if not plan.orders:
+            plan.confirmed_positions = self.get_positions().to_dict()
+            plan.executed, _ = positions_match(
+                plan.confirmed_positions,
+                plan.target_positions,
+                valuation_date=vd,
+                option_tolerance=float(getattr(self, "rebalance_threshold", 0.1)),
+            )
+            plan.messages.append("无需调仓" if plan.executed else "无可执行订单，但实际仓位未达到目标")
+            return plan
+
+        successes, failures = self._execute_orders(plan, vd)
 
         # 去重 blocked_dependents
         if plan.blocked_dependents:

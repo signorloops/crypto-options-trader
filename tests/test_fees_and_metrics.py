@@ -12,10 +12,10 @@ from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from backtest.engine import BacktestEngine
 from backtest.metrics import attach_usd_nav, build_performance_report
+from backtest.research.backtest import run_wheel_backtest
 from models.fees import FeeSchedule, FeeTier, is_daily_option_expiry
 from models.instruments import PERP_COL
 from models.perp import InversePerpSpec
-from step4_backtest import run_wheel_backtest
 
 
 class FeeScheduleTest(unittest.TestCase):

@@ -37,11 +37,11 @@ from models.margin import margin_config_from_dict
 from models.perp import PERP_INSTRUMENT, btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from step1_data import load_cache, run_step1
 from step2_factor import build_factor_frame, run_step2
-from step3_substrat import (
+from strategy.tail_engine.cli import run_step3
+from strategy.tail_engine.orchestrator import (
     _restamp_snapshot,
     latest_target_positions,
     propose_live_day,
-    run_step3,
     seed_exec_book_from_strategy,
 )
 

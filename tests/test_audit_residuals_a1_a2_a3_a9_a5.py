@@ -18,18 +18,18 @@ from models.margin import MarginConfig
 from models.perp import InversePerpSpec, contracts_for_btc_exposure
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
-from step3_substrat import (
-    _execute_strategy_target,
-    _force_reduce_margin,
-    _rollback_rejected_opens,
-    _tail_action_rejected,
-)
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.intents import IntentAction, TradeIntent
 from strategy.lots import (
     allocate_call_cover,
     call_cover_capacity_btc,
     open_synthetic_lot,
+)
+from strategy.tail_engine.manager import (
+    _execute_strategy_target,
+    _force_reduce_margin,
+    _rollback_rejected_opens,
+    _tail_action_rejected,
 )
 from strategy.wheel import (
     ShortLeg,

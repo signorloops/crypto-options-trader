@@ -32,8 +32,8 @@ from run_trade import (
     _resolve_from_committed_strategy,
     _resolve_strategy_target,
 )
-from step3_substrat import _execute_strategy_target
 from strategy.lots import SyntheticExposureLot
+from strategy.tail_engine.manager import _execute_strategy_target
 from strategy.wheel import ShortLeg, WheelConfig, WheelPhase, WheelState, run_wheel_day
 
 

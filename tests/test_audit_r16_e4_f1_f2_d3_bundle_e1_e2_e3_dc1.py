@@ -22,10 +22,10 @@ from models.margin import MarginConfig, scenario_shock_loss_btc
 from models.option_math import option_payoff_btc
 from models.perp import InversePerpSpec
 from models.symbols import OptionChainSnapshot, OptionQuote
-from step3_substrat import _atomic_tail_decisions
 from strategy.intents import IntentAction, TradeIntent
 from strategy.lots import allocate_call_cover, call_cover_capacity_btc, open_synthetic_lot
 from strategy.premium import PremiumPool
+from strategy.tail_engine.manager import _atomic_tail_decisions
 from strategy.wheel import (
     ShortLeg,
     WheelConfig,

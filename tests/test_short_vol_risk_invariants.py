@@ -19,9 +19,10 @@ from models.margin import (
 )
 from models.option_math import option_payoff_btc
 from models.symbols import OptionChainSnapshot, OptionQuote
-from step3_substrat import _buy_required_tail, _TailContext, _TailTransition
 from strategy.actions import StrategyActionType
 from strategy.tail import PortfolioExposure, TailConfig, choose_tail_side
+from strategy.tail_engine.lifecycle import _buy_required_tail
+from strategy.tail_engine.state import _TailContext, _TailTransition
 from strategy.wheel import ShortLeg, WheelConfig, WheelState, _check_daily_take_profit
 
 
