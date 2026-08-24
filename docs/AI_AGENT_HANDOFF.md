@@ -4,7 +4,7 @@
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）** 已落地；A6/A10–A13、E1 的 force-reduce 时序半边与完整 event-sourcing 仍开；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 
 ---
@@ -280,7 +280,7 @@ git diff --check                  # 无输出，退出码 0
 | DC1 | 移除 `__post_init__` calm 哨兵；测试显式设 `new_risk_limit_calm` |
 | DC2 | `default.yaml` proxy 默认 `false`；synthetic smoke 在 step4/walk_forward 入口显式开启 |
 
-**未修（本轮明确留下）**：E1 后半——`_apply_margin_controls` 在 execute/rollback 前用含对冲 MM 判定 force-reduce（需重排 propose 日循环）；A6/A10–A13；backtest-engine-deep。
+**未修（本轮明确留下）**：~~E1 后半——`_apply_margin_controls` 在 execute/rollback 前用含对冲 MM 判定 force-reduce（需重排 propose 日循环）~~（→ 已修：`2369580` 的 `reduce_wings` 接线，见 §0.18）；A6/A10–A13；backtest-engine-deep。
 
 **测试**（`tests/test_audit_round16.py`，9 用例）：E4/F1、F2、D3 VWAP/reconcile、bundle-cache、E1 side-scope、E2 trim、E3 reverse、DC1。
 
@@ -514,8 +514,8 @@ class WingsSurgicalRollbackTest(unittest.TestCase):
 **已知项状态修正（非新发现，仅供文档对齐）**：
 
 - **A7 实际已修复**：`portfolio_margin_btc(limit_kind="reduce")` 确调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py:363-364`），`_force_reduce_margin` 用 reduce 档、`_apply_margin_controls` force-reduce 用 `reduce_limit`、gate 用 `new_risk_limit`（`strategy/tail_engine/manager.py`；原 `step3_substrat.py:196,232,616-633`，行号已迁移）。§19.3「A7 仍开（reduce_mm_pct_for 零调用）」与 §0.4 backlog 已**过时**，应改为已修。
-- **E1 force-reduce 时序半边仍开**（确认）：`_apply_margin_controls` 用「含对冲 MM」（primary/extra_longs wing 都计入）判定 force-reduce，真实「无对冲 MM」超 emergency 时仍可能漏触发（`strategy/tail_engine/manager.py` 的 `_apply_margin_controls`；原 `step3_substrat.py:616-626`，行号已迁移）。
-- **A6 分数张期权仍开**：`deribit/executor.py:197` `amount=abs(order_delta)` 未取整，IV 档位（0.25/0.5×）产生的分数张目标在实盘会被 Deribit 拒/错配；dry_run 不暴露。
+- ~~**E1 force-reduce 时序半边仍开**（确认）~~ → **已修**（`2369580` 接线 `reduce_wings`，见 §0.18）：~~`_apply_margin_controls` 用「含对冲 MM」（primary/extra_longs wing 都计入）判定 force-reduce，真实「无对冲 MM」超 emergency 时仍可能漏触发~~（`strategy/tail_engine/manager.py` 的 `_apply_margin_controls`；原 `step3_substrat.py:616-626`，行号已迁移）。
+- **A6 分数张期权仍开**（**executor 半边已由 `47919ba` 修复**：`_order_plan` 按逐合约 `amount_step`/`quantity_increment` 向下量化，见 §0.18.2；剩 sizing 层 `min_contracts` 与整张约束统一）：`deribit/executor.py:197` `amount=abs(order_delta)` 未取整（**P0 后该行已量化**），IV 档位（0.25/0.5×）产生的分数张目标在实盘会被 Deribit 拒/错配；dry_run 不暴露。
 - **F3 / D4 / D5 / R1 / R2 / C-系列**：抽样复核均按 §0.11–§0.15 描述落地，无回归。
 
 **审计覆盖 / 未覆盖**：
@@ -538,7 +538,7 @@ class WingsSurgicalRollbackTest(unittest.TestCase):
 1. ~~**R18-2**~~ → **已在 §0.17 修复**。
 2. ~~**R18-1**~~ → **已在 §0.17 修复**。
 3. ~~**A7 文档对齐**~~ → **已在 §0.17 完成**。
-4. 速率重置后：重跑补对抗验证 → E1 force-reduce 时序半边 → A6 → 可选 event-sourcing。
+4. 速率重置后：重跑补对抗验证 → ~~E1 force-reduce 时序半边~~（已修，§0.18）→ A6 → 可选 event-sourcing。
 
 ### 0.17 第十九轮（2026-07-19）：修复 §0.16 R18-1 / R18-2 + A7 文档对齐
 
@@ -570,9 +570,64 @@ class WingsSurgicalRollbackTest(unittest.TestCase):
 git diff --check                  # 无输出，退出码 0
 ```
 
-**仍未解决 / 已知**：A6 / A10–A13；E1 force-reduce 时序半边；完整 event-sourcing。
+**仍未解决 / 已知**：A6 / A10–A13；完整 event-sourcing。~~E1 force-reduce 时序半边~~ → **已修**（`2369580` 接线 `reduce_wings`，见 §0.18）。
 
-**建议下一步**：E1 force-reduce 时序 → A6 → A10–A13 → 可选 event-sourcing。
+**建议下一步**：~~E1 force-reduce 时序~~ → A6 → A10–A13 → 可选 event-sourcing。
+
+### 0.18 第二十轮（2026-08-23，补记）：理论修复 + P0–P3 四轮落地
+
+> 补记性质：本节为**文档同步**（遵守 §8 行维护约定），把第十九轮之后已合入 master 的 5 个 commit 记入进度账。其中 47919ba/0d7e408/978ce3e/dba042b 四轮在提交时漏更新本文件（即本节要修的漂移）；2369580 的 E1 接线修复此前同样未被任何「第 N 轮」小节记录。本轮**未改任何业务代码**（工作区未提交改动保持原样，见 §3）。
+
+#### 0.18.1 理论修复（`2369580`，2026-07-21）：保证金方向 / ITM Call cover / wing 张数 + E1 force-reduce 时序半边
+
+| 修复 | 内容 |
+|------|------|
+| 保证金压力乘数方向 | `models/margin.py`：span 压力乘数分母改为 \|δ\|（put/call 对称）；旧 put 分支用 `1−\|δ\|` 方向算反，远 OTM short put 的 MM 被低估 4–40 倍 |
+| ITM Call 平仓保留 cover | `strategy/wheel.py`：ITM 周 Call 结算平 perp 时为其余未到期 short Call 保留 cover，避免 rally 后 perp 全平导致残余 Call 变裸卖 |
+| wing 按 perp 敞口匹配 | `step3_substrat.py`（P3 后为 `strategy/tail_engine/`）：仅持 perp 多头时 P wing 张数按实际 perp BTC 敞口匹配，不再回退固定 `contracts_per_leg`（欠套保） |
+| **E1 force-reduce 时序半边（已修）** | `_apply_margin_controls` 新增 `reduce_wings` 参数（`strategy/tail_engine/manager.py:95-122`）：**force-reduce 判定改用 manage 前已持翼**（propose 在 `_manage_tail` 之前 snapshot），**新开仓门控仍用含计划翼的 projected wings**；`strategy/tail_engine/orchestrator.py:192` 以 `reduce_wings=wings_snapshot` 接线（注释引审计 E1）。裸仓真实无翼时不再因「计划买翼」压低 MM 而漏触发。§0.14 表 E1 行的「后半仍未修」自此失效 |
+
+回归测试：`tests/test_theory_fixes.py`（7 例）。
+
+#### 0.18.2 P0+P1（`47919ba`）：深崩保证金下限 / 张数步长 / 真实费用 / 状态持久化 / walk-forward 去重 / 执行加固
+
+**P0（资金/正确性）**：
+- `models/margin.py`：`DEFAULT_SPOT_SHOCKS` 扩到 −0.75/−0.90；`delivery_risk_floor_btc` 封住 inverse short-put 的 1/S 发散（uncovered 腿按 `qty·K/S_min` 无 equity 上限计价、covered 腿按 `width/S_min`）；`estimate_portfolio_mm = max(span, shock, floor)`；`size_short_leg` unit_shock 改用目标张数平均斜率 + 凸性二分收缩（修对抗审查发现的 cover-耗尽 kink 回归：0.1 张 wing + 1.0 目标 short 以 0.2 入场而真实 MM 超新风险上限 10 倍）。
+- `deribit/executor.py`：订单数量按 `amount_step`/`quantity_increment`（Deribit 0.1 张步长）量化，保证金定仓的分数张不再被拒；`confirmed_orders` 携带 `get_user_trades_by_order` 的真实费用（order 对象无 fee 字段），`FeeSchedule` 估算兜底。**注：§19.3 A6（分数张期权）的 executor 量化半边由此落地；sizing 层 `min_contracts` 与整张约束统一（A6 后半）仍开。**
+- `execution/live_state.py`：`save()` fsync 文件与目录、replace 前轮转 `.bak`；`load()` 捕获 `(OSError, ValueError)` 回退 `.bak`，双败返回 None（fail-closed）——`--adopt-state` 不再被损坏 JSON 锁死。
+- `backtest/walk_forward.py`：`_link_oos_equity` 在复利循环内对日期去重（`step_days < test_days` 不再对同一交易日重复复利）；链接后重算 `equity_usd`/`cumulative_return_usd`；`backtest/metrics.py` `_cagr` 对 `DatetimeIndex` 改用日历跨度。
+
+**P1（风险/对齐/基建）**：reduce_only（close）腿 `ApiError` 继续循环而非 break（open 腿仍 break）；`deribit/perp.py` 两步 reversal 开腿失败同轮回补目标（先重读真实仓位，无静默 0.0 兜底）；`rest.py` 时钟校验 fail-closed、auth 错误按 JSON-RPC code（10000/11042/13004/13006/13009/13021）分类（10009/10028/10029 不再误判 AuthError）；`run_trade.py --execute` 主网真金横幅 + 钉死 `dry_run=False`、`_projected_margin_allowed` 放行净减险 rebalance、`show_account` 交叉验证 MM；`portfolio_margin.py` 优先 `maintenance_margin`；`MarginConfig.dynamic_equity_btc` 动态 NAV；结算 `delivery_price` 全链路（propose/simulate/run_step3/walk_forward）；`TailConfig.roll_max_spread_pct/rollover_expensive_mult`；`pyproject.toml` 打包修复。
+
+回归测试：`test_theory_fixes`（P0-1 kink）、`test_wheel_strategy`、`test_live_execution_amount_step`、`test_live_execution_fees`、`test_live_state_durability`、`test_walk_forward_overlap`、`test_p1_execution_path`、`test_p1_alignment`、`test_p1_settlement_alignment`、`test_p1_second_pass`。
+
+#### 0.18.3 P2（`0d7e408`）：ruff 规则 / 日志持久化 / 数据健壮性 / 清理
+
+- **Infra**：`pyproject.toml` ruff select E,F,I,UP,B,SIM,RUF（忽略 RUF001/2/3 中文注释歧义噪声）；`run_trade.py` 落盘 `output/live/trade.log`；`common.py` 支持 `DERIBIT_API_KEY/SECRET` 环境变量、`account.yaml` chmod 0600。
+- **数据/回测**：无前快照的决策日跳过（首个未来快照不再引入 look-ahead）；`is_daily_option_expiry_by_creation` 用「创建-到期间隔 ≤2 天」先于周五启发式（周五到期的 daily 不再被误收交割费，`creation_date` 自 instrument metadata 透传）；step1 cache 原子写（tmp+fsync+replace）。
+- **清理**：`docs/audits/` 归档 4 个 `.claude_audit_*.js`；测试文件按主题重命名（`test_audit_r13_*` 等）；`PROJECT_GUIDE.md` 三处对齐代码。
+- **遗留**：`.github/workflows/ci.yml` 已写就但**未提交**（gh OAuth token 缺 `workflow` scope），需 `gh auth refresh -s workflow` 后手动提交。
+
+#### 0.18.4 P3（`978ce3e`）+ P3 follow-up（`dba042b`）：架构拆分与分层反转修复
+
+- **P3（978ce3e）**：`step3_substrat.py`（1260 行）拆为 `strategy/tail_engine/`（`helpers.py` 纯函数/`state.py` 不可变快照/`lifecycle.py` 尾翼结算-滚仓-买卖-回滚/`manager.py` 保证金门控-原子尾翼决策-执行目标记账/`orchestrator.py` 单日编排/`cli.py` step3 CLI）；`strategy/wheel.py`（877 行）拆出 `wheel_lifecycle.py`（245 行，`_settle_expired_legs`/`_check_daily_take_profit`）；`executor.execute_rebalance` 拆出 `_execute_orders`（Phase B 屏障/部分成交/异常恢复可独立测试）；**分层反转修复**——`backtest/` 不再 import 顶层脚本（纯因子函数迁 `backtest/research/factors.py`、`build_mark_matrix`/`run_wheel_backtest` 迁 `backtest/research/backtest.py`）；`step3_substrat.py` 删除，全部调用方改 import `strategy/tail_engine/`。
+- **P3 follow-up（dba042b）**：`data/cache.py` 抽出 `load_cache/save_cache`（顶层脚本不再被包 import）；`strategy/wheel_ops.py` 抽出 `_remove_leg`/`_quote_from_snap`/`_short_profit_pct`（消除 lazy import 与重复副本）；**`_sell_tail` 自 `state.py` 迁至 `lifecycle.py:21`**（state.py 只余不可变快照）；`__init__.py` 重导出公共 API；`PROJECT_GUIDE.md` 目录图/分层表更新、25 处 `step3_substrat.py` 陈旧引用替换；死代码清除（重复 `atm_iv_from_snapshot`、`run_wheel_backtest` 隐式 `load_config()` 磁盘读）。
+
+#### 0.18.5 验证证据（各轮提交时 + 本轮补记复核）
+
+```text
+# 各轮提交时（commit message 记录）：
+#   47919ba / 0d7e408 / 978ce3e / dba042b：.venv/bin/python -m pytest → 205 passed；ruff clean
+#   2369580：新增 tests/test_theory_fixes.py 7 例（较 §0.17 基线 153 passed 增 7）
+# 本轮补记（仅改本文件，2026-08-24 复核，含工作区未提交增量）：
+.venv/bin/python -m pytest        # 227 passed, 8 subtests passed
+.venv/bin/ruff check .            # All checks passed!
+git diff --check                  # 无输出，退出码 0
+```
+
+**仍未解决 / 已知**：A6 后半（sizing 层 `min_contracts` 与整张约束统一；executor 量化半边已由 47919ba 落地）；A10–A13（低）；完整 live event-sourcing；`.github/workflows/ci.yml` 待手动提交（P2 遗留）。
+
+**建议下一步**：A6 后半 → A10–A13 → 可选 live event-sourcing → 提交 CI workflow 文件。
 
 ### 0.8 第十轮（2026-07-18）：对抗式深度审计第二轮 — 发现 B1/B2，确认 A1–A9 修复成立
 
@@ -613,7 +668,7 @@ git diff --check                  # 无输出，退出码 0
 
 **审计 backlog（速率重置后补完）**：7 个维度未完成对抗验证，可用 `Workflow({scriptPath: ".claude_audit_workflow.js", resumeFromRunId: "wf_0d274435-ad9"})` 重放缓存、只重跑失败部分。重点待覆盖：premium-tail 回滚会计（`_rollback_rejected_opens` 对称性更深查）、execution 屏障（`break on RuntimeError` 留下未对账订单）、strategy-rules（`_trim_wind_legs` + `_sell_drawdown_candidates` 同日 close/reopen，P1-4 是否仍存）、回测会计更深、settlement 双账本资金流。
 
-**建议实施顺序**（B1/B2/P0-5 MVP 已完成）：补完剩余 7 维度对抗审计 → A6 / A10–A13。
+**建议实施顺序**（B1/B2/P0-5 MVP 已完成；E1 force-reduce 时序半边已在 `2369580` 修复，见 §0.18）：补完剩余 7 维度对抗审计 → A6 / A10–A13。
 
 ### 0.7 第九轮（2026-07-18）：历史数据包 + walk-forward
 
@@ -1624,12 +1679,12 @@ git status --short
 你正在接手 /home/linus/Documents/crypto_options_trader。
 
 先完整阅读 docs/AI_AGENT_HANDOFF.md：§0 是进度。Phase 0–6、审计优先批、历史数据包 / walk-forward、
-§0.9–§0.16、§0.17 第十九轮（R18-1/R18-2 修复 + A7 文档对齐）已落地。
-§19 中 A6、A10–A13 仍为 backlog；A7 已修；E1 force-reduce 时序半边仍开；
+§0.9–§0.16、§0.17 第十九轮（R18-1/R18-2 修复 + A7 文档对齐）、§0.18 P0–P3 四轮修复（47919ba/0d7e408/978ce3e/dba042b）已落地。
+§19 中 A6、A10–A13 仍为 backlog；A7 已修；E1 force-reduce 时序半边已修（§0.18）；
 backtest-engine-deep 维度已跑（0 新发现，已覆盖）。
 再执行 git status --short、git diff --stat、git diff --check。严禁 reset/checkout 覆盖用户修改。
 
-优先：E1 force-reduce 时序半边 → A6/A10–A13 → 可选 live event-sourcing。
+优先：A6/A10–A13 → 可选 live event-sourcing。
 不要连接主网，保持 `dry_run: true`。不要把 synthetic / smoke walk-forward 当作收益结论。
 每阶段跑全量 pytest、ruff、git diff --check。
 ```
@@ -1707,7 +1762,7 @@ call_cover_capacity_btc(...) = sum(lot.unmatched_btc) = 0.3077   # 忽略 perp=0
 
 #### A3：被拒绝的 SELL_TAIL / BUY_TAIL 不回滚 → 幽灵权利金 + 策略/exec 状态分裂
 
-**涉及位置**（原 `step3_substrat.py` 行号已迁移，P3 重构后各函数分布如下）：`strategy/tail_engine/manager.py` 的 `_rollback_rejected_opens`（原 `:619-621`，仅处理 `SELL_TO_OPEN_OPTION`）与 `_atomic_tail_decisions`（原 `:592-597`，只翻 flag，不回滚 premium）；`strategy/tail_engine/state.py` 的 `_sell_tail`（原 `:274-275`，在风控前 `credit`）；`strategy/tail_engine/lifecycle.py` 的 `_buy_required_tail`（原 `:465-468`，在风控前 `debit/force_debit`）；`strategy/intents.py:35-36`（`sell_tail` 被判为 opening-risk）。
+**涉及位置**（原 `step3_substrat.py` 行号已迁移，P3 重构后各函数分布如下）：`strategy/tail_engine/manager.py` 的 `_rollback_rejected_opens`（原 `:619-621`，仅处理 `SELL_TO_OPEN_OPTION`）与 `_atomic_tail_decisions`（原 `:592-597`，只翻 flag，不回滚 premium）；`strategy/tail_engine/lifecycle.py:21` 的 `_sell_tail`（原 `:274-275`，在风控前 `credit`；dba042b 起从 `state.py` 迁至 `lifecycle.py`）；`strategy/tail_engine/lifecycle.py` 的 `_buy_required_tail`（原 `:465-468`，在风控前 `debit/force_debit`）；`strategy/intents.py:35-36`（`sell_tail` 被判为 opening-risk）。
 
 **已复现行为**（会计 agent 端到端脚本）
 
@@ -1745,9 +1800,9 @@ _manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策
 
 ### 19.3 Medium
 
-#### A6：实盘发送分数张期权数量（perp 取整、option 不取整）
+#### A6：实盘发送分数张期权数量（perp 取整、option 不取整）— **executor 半边已修**（`47919ba`，见 §0.18.2）
 
-**涉及位置**：`deribit/executor.py:188`（`amount = abs(order_delta)`，无取整）；对比 `deribit/perp.py:62-63`（perp `round`）。IV 档位（0.25/0.5×）、下跌分批（0.8×）会产生 0.5 张目标（`tests/test_wheel_strategy.py::test_iv_sizing_allows_fractional_contract_target` 断言 0.5）。期权须整张，Deribit 会拒/错配。**修改要求**：option 路径按 `min_trade_amount`/整张取整（与 perp 对称），并在 sizing 层把 `min_contracts` 与整张约束统一。
+**涉及位置**：~~`deribit/executor.py:188`（`amount = abs(order_delta)`，无取整）~~ → **已量化**：`_order_plan` 按逐合约 `amount_step`/`quantity_increment` 向下取整（`deribit/executor.py:262-284`，`_instrument_rules`/`_round_amount_down`，P0 回归测试 `tests/test_live_execution_amount_step.py`）。对比 `deribit/perp.py:62-63`（perp `round`）。IV 档位（0.25/0.5×）、下跌分批（0.8×）会产生 0.5 张目标（`tests/test_wheel_strategy.py::test_iv_sizing_allows_fractional_contract_target` 断言 0.5）。**剩余半边**：sizing 层把 `min_contracts`（`models/margin.py:40`，默认 0.1）与交易所整张/步长约束统一，避免目标本身带不可成交粒度。
 
 #### A7：`reduce_mm_pct_for` / `emergency_reduce_limit` — **已修**（§0.17 文档对齐）
 

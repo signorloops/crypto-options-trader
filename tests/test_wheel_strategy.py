@@ -220,10 +220,14 @@ class WheelStrategyTest(unittest.TestCase):
             short, 100_000, [], mc=mc, iv_multiplier=0.5, tail=cover, tail_contracts=1.0,
         )
         self.assertGreater(size_full, 0.0)
-        self.assertLessEqual(size_half, size_full)
         self.assertGreater(size_half, 0.0)
-        # multiplier 减半不应让 size 跌破一半的 80%（二分只向下对齐，不大幅缩张）
-        self.assertGreaterEqual(size_half, size_full * 0.4)
+        # 严格小于：multiplier 减半必须让 size 变小。若取等说明 iv_multiplier
+        # 被完全忽略（size 只由保证金门控决定）——该参数对定仓零弹性即接线断裂。
+        self.assertLess(size_half, size_full)
+        # multiplier 减半不应让 size 跌破一半的 90%（下限收紧：防「完全忽略
+        # multiplier」在 target 侧失效后仅靠门控截断的退化突变——二分只向下
+        # 对齐到 1/32 粒度，健康实现实测 ratio ≈ 0.4995）
+        self.assertGreaterEqual(size_half, size_full * 0.45)
 
     def test_nan_first_iv_rank_does_not_open_a_short(self) -> None:
         cfg = copy.deepcopy(load_config())

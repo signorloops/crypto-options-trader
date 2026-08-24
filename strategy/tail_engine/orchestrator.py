@@ -287,6 +287,7 @@ def simulate_wheel_with_tail(
     wings: dict[str, tuple[OptionQuote, float]] = {}
     all_cols: set[str] = set()
     rows: list[dict] = []
+    decision_dates: list[pd.Timestamp] = []
     journal: list[dict] = []
     strategy_ledger = Ledger(initial_equity_btc=0.0)
     exec_book = PositionBook()
@@ -345,11 +346,15 @@ def simulate_wheel_with_tail(
         executed_pos = day.target_positions
         all_cols.update(executed_pos)
         rows.append(executed_pos)
+        decision_dates.append(date)
         journal.append(day.journal_row)
 
     columns = sorted(all_cols)
     data = [[row.get(c, 0.0) for c in columns] for row in rows]
-    positions = pd.DataFrame(data, index=underlying_close.index, columns=columns)
+    # 索引必须是实际决策过的日期（P2-24 跳过数据起点前无已发生快照的日子），
+    # 不能直接用 underlying_close.index——跳过会让行数与索引长度失配，
+    # 一旦后续任意日开仓（列非空）就 ValueError。
+    positions = pd.DataFrame(data, index=pd.DatetimeIndex(decision_dates), columns=columns)
     if return_state and return_ledger:
         return positions, journal, strategy_ledger, st, wings
     if return_state:

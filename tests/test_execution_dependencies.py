@@ -23,8 +23,8 @@ def _rebalancer(rest, *, dry_run: bool = False, min_order_value: float = 0.0) ->
     rebalancer.limit_offset_pct = 0.02
     rebalancer.min_order_value = min_order_value
     rebalancer.rebalance_threshold = 0.1
-    rebalancer.fills_timeout_seconds = 0.0
-    rebalancer.fills_poll_interval_seconds = 0.0
+    rebalancer.fill_timeout_seconds = 0.0
+    rebalancer.fill_poll_interval_seconds = 0.0
     rebalancer.order_label_prefix = "test"
     return rebalancer
 

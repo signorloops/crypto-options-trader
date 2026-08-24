@@ -187,8 +187,8 @@ class PartialFillOnCancelTest(unittest.TestCase):
         rebalancer.min_order_value = 0.0
         rebalancer.rebalance_threshold = 0.1
         rebalancer.order_label_prefix = "test"
-        rebalancer.fills_timeout_seconds = 0.05
-        rebalancer.fills_poll_interval_seconds = 0.01
+        rebalancer.fill_timeout_seconds = 0.05
+        rebalancer.fill_poll_interval_seconds = 0.01
 
         plan = rebalancer.execute_rebalance(
             {"BTC-260731-90000-P": -1.0}, valuation_date="2026-07-10",

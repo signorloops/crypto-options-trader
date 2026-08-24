@@ -57,7 +57,6 @@ wheel:
   carcass_take_profit_floor_pct: 0.65  # 捡尸体模式日权止盈上限（不低于此）
   drawdown_size_multiplier: 0.8        # 下跌分批卖 Put 的张数折扣
   trend_lookback: 10
-  perp_size_btc: 1.0
   decision_hour_utc: 9                 # 日频决策时刻（Deribit 08:00 UTC 交割之后）
   min_hours_to_expiry: 0.0             # 开仓 cutoff：距交割不足该小时数不可开新腿
   max_entry_spread_pct: 0.15           # 新开短腿最大盘口价差；缺 bid/ask 则跳过

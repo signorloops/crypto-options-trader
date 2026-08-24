@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 import unittest
+from datetime import UTC, datetime
 
 import pandas as pd
 
 from backtest.metrics import _cagr
 from backtest.walk_forward import _link_oos_equity, iter_walk_forward_folds
+from common import load_config
+from models.symbols import OptionChainSnapshot, OptionQuote
+from strategy.tail_engine.orchestrator import simulate_wheel_with_tail
 
 
 def _fold_frame(dates, rets, spot_val=100_000.0):
@@ -68,6 +73,62 @@ class WalkForwardOverlapTest(unittest.TestCase):
         self.assertGreater(len(folds), 1)
         # 折间确有重叠（触发 P0-5 场景的入口）
         self.assertLess(folds[1].test_start, folds[0].test_end)
+
+
+class NoPriorSnapshotSkipsDecisionTest(unittest.TestCase):
+    """P2-24：数据起点前无任何「已发生」快照时，该日不得用首张（未来）快照决策。"""
+
+    def _run(self, *, new_risk_limit: float) -> tuple[pd.DataFrame, list[dict]]:
+        cfg = copy.deepcopy(load_config())
+        cfg["tail"]["enabled"] = False
+        cfg["margin"]["max_mm_pct_calm"] = 1.0
+        cfg["margin"]["new_risk_limit_calm"] = new_risk_limit
+        cfg["margin"]["min_contracts"] = 0.1
+        # 快照 2026-07-11 才首次出现；underlying_close 从 07-10 开始。
+        snap_ts = datetime(2026, 7, 11, 9, 0, tzinfo=UTC)
+        quote = OptionQuote(
+            "BTC-260718-90000-P", "BTC", "20260718", 90_000, "P",
+            mark_price=0.02, mark_iv=0.50, delta=-0.25, index_price=100_000,
+            bid_price=0.019, ask_price=0.021, timestamp=snap_ts,
+        )
+        snapshot = OptionChainSnapshot("test", "BTC", snap_ts, [quote])
+        close = pd.DataFrame(
+            {"BTC": [100_000.0, 100_000.0, 101_000.0]},
+            index=pd.DatetimeIndex(["2026-07-10", "2026-07-11", "2026-07-12"]),
+        )
+        iv = pd.Series([0.8, 0.8, 0.8], index=close.index)
+        return simulate_wheel_with_tail(
+            [snapshot], close, iv, iv,
+            pd.Series(["normal"] * 3, index=close.index), cfg,
+        )
+
+    def test_day_before_first_snapshot_makes_no_decision(self) -> None:
+        # 07-10 早于首张快照：该日无任何已发生信息，不得用首张（未来）快照决策。
+        # 旧实现 snapshots[0] 前视：07-10 就会开 short put → journal 首行是 07-10。
+        positions, journal = self._run(new_risk_limit=1.0)
+
+        journal_dates = [row["date"] for row in journal]
+        self.assertNotIn("2026-07-10", journal_dates, "无已发生快照的交易日不得出现在 journal")
+        self.assertEqual(journal_dates[0], "2026-07-11")
+        self.assertEqual(journal_dates, ["2026-07-11", "2026-07-12"])
+        # 该日无动作、无持仓：直接不出现在决策索引里（无行即无持仓/无动作）
+        self.assertNotIn(pd.Timestamp("2026-07-10"), positions.index)
+        self.assertEqual(str(positions.index[0].date()), "2026-07-11")
+
+    def test_skip_does_not_break_positions_frame_when_later_day_opens(self) -> None:
+        # 跳过一天后 rows 数 < underlying_close 行数：positions 构建不得
+        # ValueError，且后续正常日仍可开仓（07-11 起用已发生快照决策）。
+        positions, _journal = self._run(new_risk_limit=1.0)
+
+        self.assertFalse(positions.empty)
+        self.assertEqual(
+            list(positions.index),
+            list(pd.DatetimeIndex(["2026-07-11", "2026-07-12"])),
+        )
+        # 07-11 iv_rank 0.8 ≥ 0.3 且快照已发生 → 应已开出 short put 仓位
+        short_col = "BTC-260718-90000-P"
+        self.assertIn(short_col, positions.columns)
+        self.assertLess(float(positions[short_col].iloc[0]), 0.0)
 
 
 if __name__ == "__main__":

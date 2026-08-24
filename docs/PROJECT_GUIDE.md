@@ -711,7 +711,6 @@ wheel:
   volatile_daily_take_profit_pct: 0.80
   put_delta: 0.25
   call_delta: 0.25
-  perp_size_btc: 1.0           # 周 Put 到期 ITM 后目标 BTC 敞口
 ```
 
 ### 15.4 尾部

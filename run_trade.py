@@ -19,7 +19,6 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from backtest.research.factors import build_factor_frame
 from common import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs, load_config, log_setup
 from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
@@ -361,8 +360,8 @@ def _resolve_from_committed_strategy(
 ) -> tuple[dict[str, float], str, str, dict]:
     """有 committed strategy 时：单日 propose，禁止全量 mark 重放。"""
     cache = load_cache()
-    run_step2(cfg)
-    factor_df = build_factor_frame(cache, cfg)
+    # run_step2 内部已 build_factor_frame 并落盘，直接复用返回值，避免重复计算。
+    factor_df = run_step2(cfg)
     uc = cache["underlying_close"]
     col = uc.columns[0]
     snap, day = _snapshot_for_decision(cache, decision_date, cfg)
@@ -447,7 +446,7 @@ def _resolve_strategy_target(
         "无 committed strategy（冷启动/adopt）；全量 mark 重放生成目标，"
         "lot/premium 仅在首次 confirmed 执行后固化"
     )
-    run_step2(cfg)
+    # run_step3 内部自行 load_cache + build_factor_frame，无需先跑 run_step2。
     positions, journal, final_st, final_wings = run_step3(
         cfg, persist=False, return_state=True,
     )
@@ -693,8 +692,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
     if perp_contracts:
         logger.info(f"目标 Perp: {perp_contracts:.0f} 张 {perp_sym} (inverse)")
     else:
-        target_btc = cfg.get("wheel", {}).get("perp_size_btc", 0)
-        logger.info(f"目标 Perp: 0 张 (若接管目标 ≈{target_btc} BTC)")
+        logger.info("目标 Perp: 0 张")
 
     if not _projected_margin_allowed(
         cfg,

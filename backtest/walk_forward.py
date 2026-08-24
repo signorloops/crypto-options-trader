@@ -123,6 +123,7 @@ def _run_fold_backtest(
         cfg,
         delivery_prices=test.delivery_prices if len(test.delivery_prices) else None,
         funding_rates_8h=test.funding_8h if len(test.funding_8h) else None,
+        snapshots=test.snapshots,
     )
     pnl = attach_usd_nav(result.pnl, spot)
     report = build_performance_report(

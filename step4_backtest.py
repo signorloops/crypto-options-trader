@@ -47,6 +47,7 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
         cfg,
         delivery_prices=delivery if isinstance(delivery, (pd.Series, dict)) else None,
         funding_rates_8h=funding if isinstance(funding, pd.Series) else None,
+        snapshots=snapshots,
     )
     pnl = result.pnl
     if pnl.empty:

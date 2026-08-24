@@ -290,8 +290,8 @@ class AuditResidualA5Test(unittest.TestCase):
         rebalancer.limit_offset_pct = 0.02
         rebalancer.min_order_value = 0.0
         rebalancer.rebalance_threshold = 0.1
-        rebalancer.fills_timeout_seconds = 0.0
-        rebalancer.fills_poll_interval_seconds = 0.0
+        rebalancer.fill_timeout_seconds = 0.0
+        rebalancer.fill_poll_interval_seconds = 0.0
         rebalancer.order_label_prefix = "test"
 
         with patch(

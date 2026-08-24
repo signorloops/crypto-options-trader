@@ -82,7 +82,6 @@ SCHEMA: dict[str, dict[str, str]] = {
         "carcass_take_profit_floor_pct": "bounded",
         "drawdown_size_multiplier": "bounded",
         "trend_lookback": "positive_int",
-        "perp_size_btc": "nonnegative",
         "decision_hour_utc": "nonnegative",
         "min_hours_to_expiry": "nonnegative",
         "max_entry_spread_pct": "nonnegative",

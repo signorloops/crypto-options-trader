@@ -27,6 +27,7 @@ from models.margin import (
     _short_option_stress_mm,
     delivery_risk_floor_btc,
     estimate_portfolio_mm,
+    estimate_span_lite_mm,
     scenario_shock_loss_btc,
     size_short_leg,
 )
@@ -290,6 +291,35 @@ class DeepCrashMarginFloorTest(unittest.TestCase):
             short, 100_000, [], mc=MarginConfig(), tail=cover, tail_contracts=1.0,
         )
         self.assertGreater(size, 0.5)
+
+    def test_estimate_portfolio_mm_returns_floor_when_floor_dominates(self) -> None:
+        # 钉死 estimate_portfolio_mm 对 delivery floor 的接线：构造 floor 唯一
+        # 主导的组合。裸 short put：floor = K/S_min，最深场景网格 shock =
+        # (K−S_min)/S_min = floor − 1，两者只在 S_min 处差 1 BTC/张——要让
+        # floor 压倒 shock，选贴近 S_min（spot 100k × −90% = 10k）的行权价：
+        # K=10.5k 时 shock 仅 0.05（浅崩全 OTM），floor=1.05（S→0 发散上确界），
+        # mark 取 0.0001 让 span ~0.011。三者中 floor 严格最大且 >10 倍于
+        # 其余分量；若接线突变（max 不再含 floor / floor 计算回归），
+        # 返回值掉回 span|shock 量级，本测试必红。
+        short = _p0_put("BTC-260731-10500-P", "20260731", 10_500, 0.0001, -0.001)
+        legs = [ShortLegRef(short, 1.0)]
+        mc = MarginConfig()
+
+        span = estimate_span_lite_mm(legs, spot=100_000, mc=mc)
+        shock = scenario_shock_loss_btc(legs, spot=100_000)
+        floor = delivery_risk_floor_btc(legs, spot=100_000)
+        # 前置条件：floor 严格大于 span 与 shock，且差距显著（>10 倍）——
+        # 保证「返回值 == floor」确实由 floor 分支主导。
+        self.assertGreater(floor, span * 10.0, f"构造失败：floor {floor} 未压倒 span {span}")
+        self.assertGreater(floor, shock * 10.0, f"构造失败：floor {floor} 未压倒 shock {shock}")
+
+        mm = estimate_portfolio_mm(legs, spot=100_000, mc=mc)
+        self.assertAlmostEqual(
+            mm, floor, places=9,
+            msg=f"floor 主导时组合 MM 必须等于 delivery floor {floor}（实际 {mm}）",
+        )
+        # 与弱化实现的区分度：返回值必须显著高于 span/shock 的较大者
+        self.assertGreater(mm, max(span, shock) * 1.5)
 
 
 if __name__ == "__main__":

@@ -551,10 +551,8 @@ class OptionsRebalancer:
                 filled = wait_for_order_fill(
                     self.rest,
                     result,
-                    timeout_seconds=float(getattr(self, "fills_timeout_seconds",
-                                                   getattr(self, "fill_timeout_seconds", 15.0))),
-                    poll_interval_seconds=float(getattr(self, "fills_poll_interval_seconds",
-                                                         getattr(self, "fill_poll_interval_seconds", 0.5))),
+                    timeout_seconds=self.fill_timeout_seconds,
+                    poll_interval_seconds=self.fill_poll_interval_seconds,
                 )
                 # 缺 filled_amount → fail-closed 视为 0（不可默认成请求全量，否则 Phase B 屏障失效）
                 filled_amount = float(filled.get("filled_amount") or 0.0) if "filled_amount" in filled and filled.get("filled_amount") is not None else 0.0

@@ -9,7 +9,7 @@ import pandas as pd
 
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
-from models.fees import FeeSchedule, is_daily_option_expiry
+from models.fees import FeeSchedule, is_daily_option_expiry_by_creation
 from models.instruments import PERP_COL
 from models.option_math import (
     expiry_date,
@@ -72,7 +72,16 @@ class BacktestEngine:
         *,
         delivery_prices: dict[str, float] | pd.Series | None = None,
         funding_rates_8h: pd.Series | None = None,
+        snapshots: list | None = None,
     ) -> BacktestResult:
+        # 期权合约的创建日期映射（symbol → YYYY-MM-DD），用于区分「周五到期的
+        # daily」与周权（P2 修复接线：is_daily_option_expiry_by_creation）。
+        self._creation_dates = {}
+        for snap in snapshots or []:
+            for q in getattr(snap, "quotes", []):
+                cd = getattr(q, "creation_date", None)
+                if cd:
+                    self._creation_dates[q.raw_symbol] = cd
         raw_spot = spot
         positions = target_positions.copy().sort_index().fillna(0.0)
         spot = spot.reindex(positions.index).ffill()
@@ -266,10 +275,14 @@ class BacktestEngine:
                 symbol, parsed.expiry_str, delivery_prices, raw_spot, curr_spot,
             )
             payoff = option_payoff_btc(price, parsed.strike, parsed.option_type)
+            # 优先用创建-到期期间差判 daily（creation_date 来自 Deribit instrument
+            # metadata，经 snapshots 透传）；缺失时回落周五启发式（P2 修复接线）。
+            creation = getattr(self, "_creation_dates", {}).get(symbol)
+            is_daily = is_daily_option_expiry_by_creation(parsed.expiry_str, creation)
             delivery_fee = self.fees.option_delivery_fee_btc(
                 amount=qty,
                 option_price_btc=payoff,
-                is_daily=is_daily_option_expiry(parsed.expiry_str),
+                is_daily=is_daily,
                 as_of=date,
             )
             cashflow = qty * payoff - delivery_fee  # long 收、short 付；交割费恒为成本
@@ -292,7 +305,7 @@ class BacktestEngine:
                     "delivery_price": price,
                     "delivery_price_proxy": is_proxy,
                     "delivery_fee_btc": delivery_fee,
-                    "is_daily_expiry": is_daily_option_expiry(parsed.expiry_str),
+                    "is_daily_expiry": is_daily,
                     "settlement_event_id": event_id,
                 },
             ))

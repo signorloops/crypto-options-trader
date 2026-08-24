@@ -206,8 +206,7 @@ class LiveStateReconciliationTest(unittest.TestCase):
 
         with (
             patch("run_trade.load_cache", return_value=cache),
-            patch("run_trade.run_step2"),
-            patch("run_trade.build_factor_frame", return_value=factor),
+            patch("run_trade.run_step2", return_value=factor),
             patch("run_trade.run_step3") as mock_step3,
         ):
             target, phase, regime, proposed = _resolve_from_committed_strategy(

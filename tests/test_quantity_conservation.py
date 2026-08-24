@@ -39,7 +39,7 @@ class QuantityConservationTest(unittest.TestCase):
             phase=WheelPhase.SHORT_PUT,
             shorts=[ShortLeg(quote, 0.12, "weekly", "P", 0.3)],
         )
-        cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig(), perp_size_btc=1.0, perp_spec=SPEC)
+        cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig(), perp_spec=SPEC)
         snap = OptionChainSnapshot(
             "Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=UTC), [],
         )

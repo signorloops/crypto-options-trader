@@ -49,7 +49,6 @@ from strategy.trend import detect_trend
 from strategy.vol_attribute import prefer_tenor, vol_tenor_bias
 from strategy.wheel_lifecycle import _check_daily_take_profit, _settle_expired_legs
 from strategy.wheel_ops import _quote_from_snap, _remove_leg
-from strategy.wheel_ops import _short_profit_pct as _short_profit_pct  # 重导出：保持 wheel 命名空间兼容
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +87,6 @@ class WheelState:
 class WheelConfig:
     put_delta: float = 0.25
     call_delta: float = 0.25
-    perp_size_btc: float = 1.0
     iv_rank_min: float = 0.30
     perp_spec: InversePerpSpec | None = None
     sell_mode: str = "premium"
@@ -612,7 +610,6 @@ def wheel_config_from_dict(cfg: dict) -> WheelConfig:
     return WheelConfig(
         put_delta=w.get("put_delta", 0.25),
         call_delta=w.get("call_delta", 0.25),
-        perp_size_btc=w.get("perp_size_btc", 1.0),
         iv_rank_min=fac.get("iv_rank_min", 0.30),
         perp_spec=get_perp_spec(perp_sym, cfg),
         sell_mode=w.get("sell_mode", "premium"),

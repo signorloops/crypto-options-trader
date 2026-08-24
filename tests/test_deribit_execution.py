@@ -342,6 +342,20 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertEqual(executor._round_price_to_tick(101101.3, "buy"), 101101.5)
         self.assertEqual(executor._round_price_to_tick(101101.3, "sell"), 101101.0)
 
+    def test_options_round_price_is_side_aware(self) -> None:
+        # 期权限价取整方向钉死：buy 向上取整（积极跨价、确保可成交），
+        # sell 向下取整。若 ceil/floor 互换，买单被向下取整到对手价之下 →
+        # 被动挂单超时不成交，卖单同理挂到对手价之上 → 整轮调仓 break。
+        # 0.0123 在 0.0005 tick 网格上：buy → 0.0125（向上），sell → 0.0120（向下）。
+        self.assertEqual(OptionsRebalancer._round_price(0.0123, 0.0005, "buy"), 0.0125)
+        self.assertEqual(OptionsRebalancer._round_price(0.0123, 0.0005, "sell"), 0.0120)
+        # 恰在网格上的价格不受方向影响（浮点残渣由 1e-12 容差吸收）
+        self.assertEqual(OptionsRebalancer._round_price(0.0120, 0.0005, "buy"), 0.0120)
+        self.assertEqual(OptionsRebalancer._round_price(0.0120, 0.0005, "sell"), 0.0120)
+        # 跨大 tick（perp 0.5）：与 PerpExecutor._round_price_to_tick 行为一致
+        self.assertEqual(OptionsRebalancer._round_price(101101.3, 0.5, "buy"), 101101.5)
+        self.assertEqual(OptionsRebalancer._round_price(101101.3, 0.5, "sell"), 101101.0)
+
     def test_perp_spec_query_rejects_missing_contract_size(self) -> None:
         class FakeRest:
             def public_get(self, method, params):

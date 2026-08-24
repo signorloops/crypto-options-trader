@@ -81,6 +81,7 @@ def run_wheel_backtest(
     *,
     delivery_prices: dict[str, float] | pd.Series | None = None,
     funding_rates_8h: pd.Series | None = None,
+    snapshots: list | None = None,
 ) -> BacktestResult:
     return BacktestEngine(cfg).run(
         positions,
@@ -88,6 +89,7 @@ def run_wheel_backtest(
         spot,
         delivery_prices=delivery_prices,
         funding_rates_8h=funding_rates_8h,
+        snapshots=snapshots,
     )
 
 
