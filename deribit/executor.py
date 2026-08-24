@@ -11,6 +11,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 
 import pandas as pd
 
@@ -20,6 +21,36 @@ from execution.orders import OrderNotConfirmed, reconcile_after_transient, wait_
 from models.fees import FeeSchedule
 
 logger = logging.getLogger(__name__)
+
+
+class OrderOutcome(StrEnum):
+    """单腿执行结果，供 _execute_orders 薄编排做计数 / Phase B 屏障 / 中止决策。"""
+
+    FILLED = "filled"            # 足额成交（含非 B 腿的部分成交——屏障只看 mandatory hedge）
+    PARTIAL_HEDGE = "partial_hedge"  # mandatory hedge 部分成交：视为未确认，须阻止后续短腿
+    SKIPPED = "skipped"          # 瞬时错误 / 未确认：该腿已干净跳过（成交或取消契约已满足）
+    FAILED = "failed"            # 硬失败但 reduce_only：不连累其余减仓腿，继续下一腿
+    ABORTED = "aborted"          # 硬失败且开新仓：后续新仓可能建立在错误前提上，中止
+
+
+def _filled_amount_of(fill: dict) -> float:
+    """filled_amount 缺失 / None → fail-closed 记 0。
+
+    不可默认成请求全量——否则 mandatory hedge 部分成交会被当成足额，
+    Phase B 屏障失效（审计 D4 同族 fail-closed 原则）。
+    """
+    return float(fill.get("filled_amount") or 0.0)
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    """去重保序（blocked_dependents 可能被计划期与执行期各 append 一次）。"""
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
 
 
 @dataclass
@@ -459,13 +490,7 @@ class OptionsRebalancer:
                 continue
             kept.append(order)
         # 去重但保序
-        seen: set[str] = set()
-        blocked_unique: list[str] = []
-        for sym in blocked:
-            if sym not in seen:
-                seen.add(sym)
-                blocked_unique.append(sym)
-        return kept, planning_errors, unexecutable, blocked_unique
+        return kept, planning_errors, unexecutable, _dedupe(blocked)
 
     def plan_rebalance(
         self,
@@ -512,17 +537,151 @@ class OptionsRebalancer:
             blocked_dependents=blocked,
         )
 
+    @staticmethod
+    def _order_params(order: OrderPlan) -> dict:
+        """OrderPlan → Deribit private/buy|sell 请求参数。"""
+        params = {
+            "instrument_name": order.instrument,
+            # 数量按 8 位小数序列化：消除 0.30000000000000004 这类浮点残渣
+            # （对抗复审 P0-2），避免严格 decimal-string 网格校验拒单。
+            "amount": round(order.amount, 8),
+            "type": order.order_type,
+            "label": order.label,
+            "reduce_only": order.reduce_only,
+        }
+        if order.order_type == "limit" and order.limit_price:
+            params["price"] = round(order.limit_price, 6)
+        return params
+
+    def _record_fill(
+        self,
+        plan: RebalanceResult,
+        *,
+        order: OrderPlan,
+        fill: dict,
+        order_state: str | None = None,
+        **markers: bool,
+    ) -> None:
+        """把一笔已落地成交写入 plan.confirmed_order_ids / confirmed_orders。
+
+        fill 为 wait_for_order_fill 的返回（或 OrderNotConfirmed.partial_fill 的字段）；
+        order_state / markers（partial_hedge、partial_cancelled）覆盖默认值以区分场景。
+        """
+        record = {
+            "instrument": order.instrument,
+            "action": order.action,
+            "requested_amount": order.amount,
+            "order_id": str(fill.get("order_id", "")),
+            "order_state": str(fill.get("order_state", "filled")),
+            "filled_amount": _filled_amount_of(fill),
+            "average_price": float(
+                fill.get("average_price", fill.get("price", 0.0)) or 0.0
+            ),
+            "reduce_only": order.reduce_only,
+            "reason": order.reason,
+        }
+        if order_state is not None:
+            record["order_state"] = order_state
+        record.update(markers)
+        plan.confirmed_order_ids.append(record["order_id"])
+        plan.confirmed_orders.append(self._with_fee(record))
+
+    def _execute_single_order(self, order: OrderPlan) -> tuple[OrderOutcome, dict]:
+        """下单 → 确认成交。只做这一腿，不触碰 plan（记录/计数归编排层）。
+
+        返回 (FILLED, fill) 或 (PARTIAL_HEDGE, fill)——mandatory hedge 部分成交
+        视为未确认（首版策略：阻止全部 dependent shorts）；其余异常交给
+        _handle_order_exception。
+        """
+        result = self.rest.private_get(f"private/{order.action}", self._order_params(order))
+        filled = wait_for_order_fill(
+            self.rest,
+            result,
+            timeout_seconds=self.fill_timeout_seconds,
+            poll_interval_seconds=self.fill_poll_interval_seconds,
+        )
+        if order.phase == "B" and _filled_amount_of(filled) + 1e-9 < order.amount:
+            return OrderOutcome.PARTIAL_HEDGE, filled
+        return OrderOutcome.FILLED, filled
+
+    def _handle_order_exception(
+        self,
+        plan: RebalanceResult,
+        order: OrderPlan,
+        exc: Exception,
+    ) -> OrderOutcome:
+        """三种异常恢复路径，返回该腿结果（均计失败，不影响调用方计数语义）。
+
+        - TransientError：提交侧瞬时错误，订单可能已落地但未拿到 order_id。按 label
+          对账取消可能落地的挂单，满足「成交或取消」，再跳过该腿。
+        - OrderNotConfirmed：限价单超时/轮询失败后已干净取消（契约已满足）：跳过该腿。
+          取消前若已部分成交，真实成交已落地（持仓已变），必须记录进 confirmed_orders，
+          否则权利金与 entry_mark 永久丢失（审计 D4）。
+        - RuntimeError（其他硬失败）：减仓/平仓腿（reduce_only）失败不能连累其余减仓腿
+          ——账户会停在更高风险状态；开新仓腿失败则中止（后续新仓可能建立在错误
+          前提上，审计 P1-6）。
+        """
+        if isinstance(exc, TransientError):
+            cancelled = reconcile_after_transient(
+                self.rest, instrument=order.instrument, label=order.label,
+            )
+            note = f"已取消可能落地的挂单 {cancelled}" if cancelled else "未发现可取消的挂单"
+            plan.messages.append(f"瞬时错误，跳过 {order.instrument}: {exc}（{note}）")
+            if order.phase == "B":
+                plan.messages.append(
+                    f"mandatory hedge 失败 {order.instrument}，阻止后续 dependent shorts"
+                )
+            return OrderOutcome.SKIPPED
+        if isinstance(exc, OrderNotConfirmed):
+            outcome = self._handle_not_confirmed(plan, order, exc)
+            if order.phase == "B":
+                plan.messages.append(
+                    f"mandatory hedge 未确认 {order.instrument}，阻止后续 dependent shorts"
+                )
+            return outcome
+        plan.messages.append(f"下单失败 {order.instrument}: {exc}")
+        return OrderOutcome.FAILED if order.reduce_only else OrderOutcome.ABORTED
+
+    def _handle_not_confirmed(
+        self,
+        plan: RebalanceResult,
+        order: OrderPlan,
+        exc: OrderNotConfirmed,
+    ) -> OrderOutcome:
+        """OrderNotConfirmed 恢复路径：零成交跳过；部分成交先记录再跳过（审计 D4）。"""
+        partial = getattr(exc, "partial_fill", None) or {}
+        pf_amount = float(partial.get("filled_amount", 0.0) or 0.0)
+        if pf_amount <= 1e-12:
+            plan.messages.append(f"未成交/已取消 {order.instrument}: {exc}")
+            return OrderOutcome.SKIPPED
+        self._record_fill(plan, order=order, fill=partial,
+                          order_state="cancelled", partial_cancelled=True)
+        plan.messages.append(
+            f"部分成交后取消 {order.instrument}: "
+            f"{pf_amount:.6g}/{order.amount:.6g}（已记录部分成交）: {exc}"
+        )
+        return OrderOutcome.SKIPPED
+
+    def _run_single_leg(self, plan: RebalanceResult, order: OrderPlan) -> OrderOutcome:
+        """执行单腿并把成交/异常落到 plan（消息 + confirmed_orders），返回结果。"""
+        try:
+            outcome, filled = self._execute_single_order(order)
+        except (TransientError, OrderNotConfirmed, RuntimeError) as exc:
+            return self._handle_order_exception(plan, order, exc)
+        self._on_fill_outcome(plan, order=order, outcome=outcome, fill=filled)
+        return outcome
+
     def _execute_orders(
         self,
         plan: RebalanceResult,
     ) -> tuple[int, int]:
-        """逐腿下单、确认成交、记录 confirmed_orders。返回 (successes, failures)。
+        """薄编排：遍历 plan.orders，维护 Phase B 屏障，逐腿调 _run_single_leg，
+        按 OrderOutcome 计数/拉屏障/中止。返回 (successes, failures)。
 
         Phase B 屏障：任一 mandatory hedge 失败/部分成交/未确认 → 阻止 Phase C/D。
         """
         successes = 0
         failures = 0
-        # Phase B barrier：任一 mandatory hedge 失败/部分成交/未确认 → 阻止 Phase C/D
         hedge_barrier_ok = True
         for order in plan.orders:
             if order.phase in {"C", "D"} and not hedge_barrier_ok:
@@ -533,144 +692,42 @@ class OptionsRebalancer:
                 failures += 1
                 continue
 
-            params = {
-                "instrument_name": order.instrument,
-                # 数量按 8 位小数序列化：消除 0.30000000000000004 这类浮点残渣
-                # （对抗复审 P0-2），避免严格 decimal-string 网格校验拒单。
-                "amount": round(order.amount, 8),
-                "type": order.order_type,
-                "label": order.label,
-                "reduce_only": order.reduce_only,
-            }
-            if order.order_type == "limit" and order.limit_price:
-                params["price"] = round(order.limit_price, 6)
-
-            method = f"private/{order.action}"
-            try:
-                result = self.rest.private_get(method, params)
-                filled = wait_for_order_fill(
-                    self.rest,
-                    result,
-                    timeout_seconds=self.fill_timeout_seconds,
-                    poll_interval_seconds=self.fill_poll_interval_seconds,
-                )
-                # 缺 filled_amount → fail-closed 视为 0（不可默认成请求全量，否则 Phase B 屏障失效）
-                filled_amount = float(filled.get("filled_amount") or 0.0) if "filled_amount" in filled and filled.get("filled_amount") is not None else 0.0
-                # 首版：mandatory hedge 部分成交视为未确认，阻止全部 dependent shorts
-                if order.phase == "B" and filled_amount + 1e-9 < order.amount:
-                    hedge_barrier_ok = False
-                    failures += 1
-                    plan.messages.append(
-                        f"mandatory hedge 部分成交 {order.instrument}: "
-                        f"{filled_amount:.6g}/{order.amount:.6g}，阻止后续短腿"
-                    )
-                    plan.confirmed_order_ids.append(str(filled.get("order_id", "")))
-                    plan.confirmed_orders.append(self._with_fee({
-                        "instrument": order.instrument,
-                        "action": order.action,
-                        "requested_amount": order.amount,
-                        "order_id": str(filled.get("order_id", "")),
-                        "order_state": str(filled.get("order_state", "filled")),
-                        "filled_amount": filled_amount,
-                        "average_price": float(
-                            filled.get("average_price", filled.get("price", 0.0)) or 0.0
-                        ),
-                        "reduce_only": order.reduce_only,
-                        "reason": order.reason,
-                        "partial_hedge": True,
-                    }))
-                    continue
-
-                plan.messages.append(
-                    f"已成交 {order.action} {order.amount} {order.instrument} "
-                    f"order_id={filled.get('order_id', '?')}"
-                )
-                plan.confirmed_order_ids.append(str(filled.get("order_id", "")))
-                plan.confirmed_orders.append(self._with_fee({
-                    "instrument": order.instrument,
-                    "action": order.action,
-                    "requested_amount": order.amount,
-                    "order_id": str(filled.get("order_id", "")),
-                    "order_state": str(filled.get("order_state", "filled")),
-                    "filled_amount": filled_amount,
-                    "average_price": float(
-                        filled.get("average_price", filled.get("price", 0.0)) or 0.0
-                    ),
-                    "reduce_only": order.reduce_only,
-                    "reason": order.reason,
-                }))
+            outcome = self._run_single_leg(plan, order)
+            if outcome is OrderOutcome.FILLED:
                 successes += 1
-            except TransientError as exc:
-                # 提交侧瞬时错误：订单可能已落地但未拿到 order_id。按 label 对账取消可能
-                # 落地的挂单，满足「成交或取消」，再按 phase 决定是否阻断后续短腿。
-                cancelled = reconcile_after_transient(
-                    self.rest, instrument=order.instrument, label=order.label,
-                )
-                note = f"已取消可能落地的挂单 {cancelled}" if cancelled else "未发现可取消的挂单"
-                plan.messages.append(f"瞬时错误，跳过 {order.instrument}: {exc}（{note}）")
+            else:
                 failures += 1
+                # mandatory hedge 任何未足额确认（部分成交/瞬时错误/未确认/硬失败）
+                # 都拉下屏障，阻止后续 Phase C/D。
                 if order.phase == "B":
                     hedge_barrier_ok = False
-                    plan.messages.append(
-                        f"mandatory hedge 失败 {order.instrument}，阻止后续 dependent shorts"
-                    )
-                continue
-            except OrderNotConfirmed as exc:
-                # 限价单超时/轮询失败后已干净取消（契约已满足）：跳过该腿。
-                # 但取消前若已部分成交，真实成交已落地（持仓已变），必须记录进
-                # confirmed_orders，否则权利金与 entry_mark 永久丢失（审计 D4）。
-                partial = getattr(exc, "partial_fill", None) or {}
-                pf_amount = float(partial.get("filled_amount", 0.0) or 0.0)
-                if pf_amount > 1e-12:
-                    plan.confirmed_order_ids.append(str(partial.get("order_id", "")))
-                    plan.confirmed_orders.append(self._with_fee({
-                        "instrument": order.instrument,
-                        "action": order.action,
-                        "requested_amount": order.amount,
-                        "order_id": str(partial.get("order_id", "")),
-                        "order_state": str(partial.get("order_state", "cancelled")),
-                        "filled_amount": pf_amount,
-                        "average_price": float(partial.get("average_price", 0.0) or 0.0),
-                        "reduce_only": order.reduce_only,
-                        "reason": order.reason,
-                        "partial_cancelled": True,
-                    }))
-                    plan.messages.append(
-                        f"部分成交后取消 {order.instrument}: "
-                        f"{pf_amount:.6g}/{order.amount:.6g}（已记录部分成交）: {exc}"
-                    )
-                else:
-                    plan.messages.append(f"未成交/已取消 {order.instrument}: {exc}")
-                failures += 1
-                if order.phase == "B":
-                    hedge_barrier_ok = False
-                    plan.messages.append(
-                        f"mandatory hedge 未确认 {order.instrument}，阻止后续 dependent shorts"
-                    )
-                continue
-            except RuntimeError as exc:
-                plan.messages.append(f"下单失败 {order.instrument}: {exc}")
-                failures += 1
-                if order.phase == "B":
-                    hedge_barrier_ok = False
-                # 减仓/平仓腿（Phase A/C）失败不能连累其余减仓腿——账户会停在
-                # 更高风险状态。开新仓腿（Phase B/D）失败仍 break：后续新仓可能
-                # 建立在错误前提上（审计 P1-6）。
-                if order.reduce_only:
-                    continue
-                break
-
-        # 去重 blocked_dependents
-        if plan.blocked_dependents:
-            seen: set[str] = set()
-            unique_blocked: list[str] = []
-            for sym in plan.blocked_dependents:
-                if sym not in seen:
-                    seen.add(sym)
-                    unique_blocked.append(sym)
-            plan.blocked_dependents = unique_blocked
-
+                if outcome is OrderOutcome.ABORTED:
+                    break
+        plan.blocked_dependents = _dedupe(plan.blocked_dependents)
         return successes, failures
+
+    def _on_fill_outcome(
+        self,
+        plan: RebalanceResult,
+        *,
+        order: OrderPlan,
+        outcome: OrderOutcome,
+        fill: dict,
+    ) -> None:
+        """成交路径的消息 + 记录：足额成交常规记录；mandatory hedge 部分成交单独标注。"""
+        if outcome is OrderOutcome.PARTIAL_HEDGE:
+            amount = _filled_amount_of(fill)
+            plan.messages.append(
+                f"mandatory hedge 部分成交 {order.instrument}: "
+                f"{amount:.6g}/{order.amount:.6g}，阻止后续短腿"
+            )
+            self._record_fill(plan, order=order, fill=fill, partial_hedge=True)
+            return
+        plan.messages.append(
+            f"已成交 {order.action} {order.amount} {order.instrument} "
+            f"order_id={fill.get('order_id', '?')}"
+        )
+        self._record_fill(plan, order=order, fill=fill)
 
     def execute_rebalance(
         self,

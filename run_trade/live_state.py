@@ -1,0 +1,182 @@
+"""live state 持久化与实盘上下文采集。
+
+从原 run_trade.py 原样迁出（含审计注释）。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+
+import pandas as pd
+
+from deribit.executor import OptionsRebalancer
+from deribit.perp import PerpExecutor
+from execution.live_state import LiveExecutionState
+from models.instruments import PERP_COL
+from models.perp import get_perp_symbol
+
+logger = logging.getLogger(__name__)
+
+
+def _actual_positions(rebalancer: OptionsRebalancer, perp: PerpExecutor) -> dict[str, float]:
+    positions = rebalancer.get_positions().to_dict()
+    perp_contracts = perp.get_position()
+    if abs(perp_contracts) >= 1.0:
+        positions[PERP_COL] = perp_contracts
+    return positions
+
+
+def _new_unique_fills(existing: list[dict], incoming: list[dict]) -> list[dict]:
+    def _key(fill: dict):
+        # order_id 优先；空 order_id（get_order_state 未返回 id）时用复合键，
+        # 否则无 id 的成交每次持久化都被重复 append、重复计入现金流。
+        oid = str(fill.get("order_id") or "")
+        if oid:
+            return ("id", oid)
+        return (
+            "comp",
+            str(fill.get("instrument", "")),
+            str(fill.get("action", "")),
+            round(float(fill.get("filled_amount", 0.0) or 0.0), 8),
+            round(float(fill.get("average_price", 0.0) or 0.0), 8),
+        )
+
+    known = {_key(fill) for fill in existing}
+    unique: list[dict] = []
+    for fill in incoming:
+        key = _key(fill)
+        if key in known:
+            continue
+        unique.append(fill)
+        known.add(key)
+    return unique
+
+
+def _option_cashflow(fills: list[dict]) -> float:
+    """期权成交净现金流：权利金方向 × 数量 × 均价 − 交易所手续费。"""
+    total = 0.0
+    for fill in fills:
+        if str(fill.get("instrument", "")).endswith("-PERPETUAL"):
+            continue
+        signed = -1.0 if fill.get("action") == "buy" else 1.0
+        gross = (
+            signed
+            * float(fill.get("filled_amount", 0.0) or 0.0)
+            * float(fill.get("average_price", 0.0) or 0.0)
+        )
+        fee = abs(float(fill.get("fee", 0.0) or 0.0))
+        total += gross - fee
+    return total
+
+
+def _persist_live_state(
+    *,
+    decision_date: str,
+    status: str,
+    desired: dict[str, float],
+    actual: dict[str, float],
+    order_ids: list[str],
+    fills: list[dict] | None = None,
+    phase: str,
+    regime: str,
+    strategy: dict | None = None,
+    commit_strategy: bool = False,
+) -> None:
+    previous = LiveExecutionState.load()
+    existing_fills = list(previous.fills) if previous else []
+    new_fills = _new_unique_fills(existing_fills, fills or [])
+    # 不截断 fills（审计 D1/cluster 1，C4 回归根因）：reconcile 从 all_fills 重建
+    # premium，gross_option_cashflow_btc 却无界累加；若 previous.fills 被 [-1000:]
+    # 截断而 gross 不截，二者永久偏离 → committed premium 系统性低估、尾部预算被压低。
+    # premium.ledger 本就随成交无界增长，截断 fills 只造成口径不一致。正式长跑部署应
+    # 改为独立的成交事件账本 + 定期压缩，而非此处截断。
+    all_fills = existing_fills + new_fills
+    previous_cashflow = previous.gross_option_cashflow_btc if previous else 0.0
+    option_cashflow = previous_cashflow + _option_cashflow(new_fills)
+
+    if commit_strategy:
+        committed_strategy = strategy
+        committed_at = datetime.now(UTC).isoformat()
+    else:
+        # plan / partial / adopt：不推进策略账本
+        committed_strategy = previous.strategy if previous else None
+        committed_at = previous.strategy_committed_at if previous else ""
+
+    LiveExecutionState(
+        decision_date=decision_date,
+        status=status,
+        desired_positions={k: float(v) for k, v in desired.items() if abs(v) > 1e-9},
+        actual_positions={k: float(v) for k, v in actual.items() if abs(v) > 1e-9},
+        order_ids=[order_id for order_id in order_ids if order_id],
+        fills=all_fills,
+        gross_option_cashflow_btc=option_cashflow,
+        phase=phase,
+        regime=regime,
+        strategy=committed_strategy,
+        strategy_committed_at=committed_at,
+    ).save()
+
+
+def adopt_live_state(cfg: dict) -> int:
+    rebalancer, perp, _, actual = _prepare_live_context(cfg, execute=True)
+    perp_sym = perp.symbol
+    option_orders = rebalancer.get_open_orders()
+    perp_orders = rebalancer.rest.private_get(
+        "private/get_open_orders_by_instrument",
+        {"instrument_name": perp_sym},
+    )
+    if option_orders or perp_orders:
+        logger.warning("拒绝采纳状态：账户仍有未完成订单，请先成交或取消")
+        return 1
+    if actual is None:
+        raise RuntimeError("无法读取交易所实际持仓")
+    date = str(pd.Timestamp.utcnow().date())
+    _persist_live_state(
+        decision_date=date,
+        status="confirmed",
+        desired=actual,
+        actual=actual,
+        order_ids=[],
+        phase="adopted",
+        regime="normal",
+    )
+    logger.info(f"已采纳交易所实际持仓，共 {len(actual)} 个非零仓位")
+    return 0
+
+
+def _prepare_live_context(
+    cfg: dict,
+    *,
+    execute: bool,
+) -> tuple[OptionsRebalancer, PerpExecutor, dict | None, dict[str, float] | None]:
+    rebalancer = OptionsRebalancer(cfg)
+    perp_sym = get_perp_symbol(cfg)
+    perp = PerpExecutor(rebalancer.rest, perp_sym, cfg)
+    if execute:
+        # 时钟偏差过大会让私有接口签名被拒，提前失败（由 run_strategy 捕获为前置检查失败）。
+        rebalancer.rest.assert_clock_synced()
+    try:
+        api_spec = perp.fetch_spec_from_api()
+        cfg["perp"] = dict(cfg.get("perp", {}))
+        cfg["perp"]["contract_size_usd"] = api_spec.contract_size_usd
+        cfg["perp"]["settle_ccy"] = api_spec.settle_ccy
+        perp.spec = api_spec
+    except RuntimeError as exc:
+        if execute:
+            raise RuntimeError(f"无法校验永续合约规格: {exc}") from exc
+        logger.warning(f"无法校验永续合约规格，沿用本地配置: {exc}")
+
+    try:
+        summary = rebalancer.get_account_summary()
+        actual = _actual_positions(rebalancer, perp)
+        equity = float(summary.get("equity", 0.0))
+        if equity <= 0:
+            raise RuntimeError("Deribit 账户权益必须大于 0")
+        cfg["account"]["equity_btc"] = equity
+        return rebalancer, perp, summary, actual
+    except RuntimeError as exc:
+        if execute:
+            raise RuntimeError(f"无法读取真实账户状态: {exc}") from exc
+        logger.warning(f"无法读取真实账户状态，仅生成无持仓基准计划: {exc}")
+        return rebalancer, perp, None, None

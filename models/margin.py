@@ -7,6 +7,7 @@ Deribit 保证金估算（Portfolio Margin 近似）
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from models.option_math import expiry_date, option_payoff_btc
@@ -278,6 +279,109 @@ def scenario_shock_loss_btc(
     return worst
 
 
+# ---------------------------------------------------------------------------
+# Delivery risk floor（D 24 拆分）：配对贪心 / 已覆盖计价 / 未覆盖计价三段分离，
+# 各自独立可测；delivery_risk_floor_btc 仅做编排。
+# ---------------------------------------------------------------------------
+
+# 腿聚合键：同 (strike, expiry) 的多笔腿（含 tail 与 extra_longs 重叠）合并额度。
+_LegKey = tuple[float, str]
+
+
+def _collect_long_puts(
+    tail: OptionQuote | None,
+    tail_contracts: float,
+    extra_longs: list[tuple[OptionQuote, float]] | None,
+) -> list[tuple[OptionQuote, float]]:
+    """收集可参与覆盖的 long put（tail + wing/extra_longs），过滤非 put / 非正张数。"""
+    long_puts: list[tuple[OptionQuote, float]] = []
+    if tail is not None and tail.option_type == "P" and tail_contracts > 0:
+        long_puts.append((tail, tail_contracts))
+    for long_q, long_c in extra_longs or ():
+        if long_q is not None and long_q.option_type == "P" and long_c > 0:
+            long_puts.append((long_q, long_c))
+    return long_puts
+
+
+def _aggregate_put_qty(legs: Iterable[tuple[OptionQuote, float]]) -> dict[_LegKey, float]:
+    """按 (strike, expiry) 聚合 put 张数（忽略非正张数）。"""
+    remaining: dict[_LegKey, float] = {}
+    for quote, qty in legs:
+        if qty > 0:
+            key = (quote.strike, quote.expiry_str)
+            remaining[key] = remaining.get(key, 0.0) + qty
+    return remaining
+
+
+def _short_put_remaining(shorts: list[ShortLegRef]) -> dict[_LegKey, float]:
+    """聚合 short put 张数；call 腿不参与交割下限（其危险方向是上涨，无 S→0 发散）。"""
+    return _aggregate_put_qty(
+        (leg.quote, leg.contracts) for leg in shorts if leg.quote.option_type == "P"
+    )
+
+
+def _pair_candidates(
+    short_remaining: dict[_LegKey, float],
+    long_remaining: dict[_LegKey, float],
+) -> list[tuple[float, _LegKey, _LegKey]]:
+    """枚举合法 (width, short_key, long_key) 配对候选，按 width 降序排序。
+
+    合法性：long 行权价严格更低（width > 0）且 long 不早于 short 到期
+    ——与 scenario 路径 `_tail_covers_short_put` 的到期守卫一致。
+    """
+    candidates: list[tuple[float, _LegKey, _LegKey]] = []
+    for skey in short_remaining:
+        s_strike, s_expiry = skey
+        s_exp = expiry_date(s_expiry)
+        for lkey, lqty in long_remaining.items():
+            l_strike, l_expiry = lkey
+            if lqty <= 0 or l_strike >= s_strike or expiry_date(l_expiry) < s_exp:
+                continue
+            candidates.append((s_strike - l_strike, skey, lkey))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates
+
+
+def _pair_covers(
+    shorts: list[ShortLegRef],
+    long_puts: list[tuple[OptionQuote, float]],
+) -> tuple[list[tuple[float, float]], dict[_LegKey, float]]:
+    """按配对 width 降序贪心分配覆盖额度（P0-1 定稿的最保守优先序）。
+
+    cover 对 short 是无差别的 1:1 张数抵扣，把有限 long 额度用在 width 最大
+    的配对上，得到的下界最紧（最保守）。返回 (配对列表 [(covered, width)],
+    未覆盖 short 余量)；贪心耗尽的腿留在余量 dict 中但值为 0。
+    """
+    short_remaining = _short_put_remaining(shorts)
+    long_remaining = _aggregate_put_qty(long_puts)
+
+    pairs: list[tuple[float, float]] = []
+    for width, skey, lkey in _pair_candidates(short_remaining, long_remaining):
+        s_rem = short_remaining.get(skey, 0.0)
+        l_rem = long_remaining.get(lkey, 0.0)
+        if s_rem <= 0 or l_rem <= 0:
+            continue
+        covered = min(s_rem, l_rem)
+        pairs.append((covered, width))
+        short_remaining[skey] = s_rem - covered
+        long_remaining[lkey] = l_rem - covered
+    return pairs, short_remaining
+
+
+def _floor_from_pairs(pairs: list[tuple[float, float]], s_min: float) -> float:
+    """被覆盖部分的交割风险：净负债 covered×(K_s−S)/S − covered×(K_l−S)/S
+    = covered×(K_s−K_l)/S 关于 S 递减，上确界在场景最深点 S_min 取得。"""
+    return sum(covered * width / s_min for covered, width in pairs)
+
+
+def _floor_uncovered(short_remaining: dict[_LegKey, float], s_min: float) -> float:
+    """未覆盖 short put：sup_{S→0} K/S 无界，按该腿在场景最深点 S_min 的发散
+    负债 qty×K/S_min 计入（不加 equity 截断——截断会让已超仓组合与贴边组合
+    算出同一 floor，force-reduce 的边际差分失效，仓位减不下去；equity 量级
+    由定仓/门控在 headroom 侧控制）。"""
+    return sum(qty * strike / s_min for (strike, _expiry), qty in short_remaining.items() if qty > 0)
+
+
 def delivery_risk_floor_btc(
     shorts: list[ShortLegRef],
     *,
@@ -291,75 +395,15 @@ def delivery_risk_floor_btc(
     任何有限 spot 场景网格都截断这个上确界——必须闭式兜底（Deribit PM 的
     Minimum Delivery Risk 同样独立于场景网格存在）。
 
-    覆盖的优先序遵循「最差情形」（P0-1 定稿）：更高行权价的 long put 在深崩里
-    偿付更多，先把覆盖额度用在上界最大的短腿上，得到的下限才是最紧（最保守）
-    的合法下界。
-
-    - 无覆盖 short put：sup_{S→0} K/S 无界，按该腿在场景最深点 S_min 的发散
-      负债 qty×K/S_min 计入（不加 equity 截断——截断会让已超仓组合与贴边组合
-      算出同一 floor，force-reduce 的边际差分失效，仓位减不下去）。
-    - 被更低行权价 long put（tail/wing）覆盖的部分：净负债
-      covered×(K_s−S)/S − covered×(K_l−S)/S = covered×(K_s−K_l)/S 关于 S 递减，
-      上确界在场景最深点 S_min 取得 = covered×(K_s−K_l)/S_min。
-    覆盖判定与 scenario 路径一致：long 须不早于 short 到期。
+    编排（D 24 拆分）：收集 long put → `_pair_covers` 贪心配对 →
+    `_floor_from_pairs`（covered×width/S_min）+ `_floor_uncovered`
+    （qty×K/S_min）。覆盖判定与 scenario 路径一致：long 须不早于 short 到期。
     """
     if spot <= 0:
         return 0.0
     s_min = spot * (1.0 + min(DEFAULT_SPOT_SHOCKS))
-
-    long_puts: list[tuple[OptionQuote, float]] = []
-    if tail is not None and tail.option_type == "P" and tail_contracts > 0:
-        long_puts.append((tail, tail_contracts))
-    for long_q, long_c in extra_longs or ():
-        if long_q is not None and long_q.option_type == "P" and long_c > 0:
-            long_puts.append((long_q, long_c))
-
-    # 覆盖额度按「配对 width」降序贪心分配：cover 对 short 是无差别的 1:1
-    # 张数抵扣，把有限 long 额度用在 width 最大的配对上，得到的下界最紧（最保守）。
-    floor = 0.0
-    short_remaining: dict[tuple, float] = {}
-    long_remaining: dict[tuple, float] = {}
-    for leg in shorts:
-        if leg.quote.option_type != "P" or leg.contracts <= 0:
-            continue
-        key = (leg.quote.strike, leg.quote.expiry_str)
-        short_remaining[key] = short_remaining.get(key, 0.0) + leg.contracts
-    for long_q, long_c in long_puts:
-        key = (long_q.strike, long_q.expiry_str)
-        long_remaining[key] = long_remaining.get(key, 0.0) + long_c
-
-    pair_candidates: list[tuple[float, tuple, tuple]] = []
-    for skey, _sqty in short_remaining.items():
-        s_strike, s_expiry = skey
-        s_exp = expiry_date(s_expiry)
-        for lkey, lqty in long_remaining.items():
-            l_strike, l_expiry = lkey
-            if lqty <= 0 or l_strike >= s_strike:
-                continue
-            if expiry_date(l_expiry) < s_exp:
-                continue
-            pair_candidates.append((s_strike - l_strike, skey, lkey))
-    pair_candidates.sort(key=lambda item: item[0], reverse=True)
-
-    for width, skey, lkey in pair_candidates:
-        s_rem = short_remaining.get(skey, 0.0)
-        l_rem = long_remaining.get(lkey, 0.0)
-        if s_rem <= 0 or l_rem <= 0:
-            continue
-        covered = min(s_rem, l_rem)
-        floor += covered * width / s_min
-        short_remaining[skey] = s_rem - covered
-        long_remaining[lkey] = l_rem - covered
-
-    for skey, s_rem in short_remaining.items():
-        if s_rem <= 0:
-            continue
-        # 未覆盖 short put：sup_{S→0} K/S 无界。按「该腿自身在 S_min 的负债」计价
-        # （qty×K/S_min），不加 equity 截断——截断会让「已超仓的组合」和「贴边组合」
-        # 算出同一 floor，force-reduce 的边际差分失效，减不下去；裸腿本身就该按
-        # 发散负债计入，equity 量级由定仓/门控在 headroom 侧控制。
-        floor += s_rem * skey[0] / s_min
-    return floor
+    pairs, uncovered = _pair_covers(shorts, _collect_long_puts(tail, tail_contracts, extra_longs))
+    return _floor_from_pairs(pairs, s_min) + _floor_uncovered(uncovered, s_min)
 
 
 def estimate_portfolio_mm(

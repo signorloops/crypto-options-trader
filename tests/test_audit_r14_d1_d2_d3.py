@@ -18,7 +18,7 @@ from execution.strategy_state import (
     strategy_to_dict,
 )
 from models.symbols import OptionQuote
-from run_trade import _persist_live_state
+from run_trade.live_state import _persist_live_state
 from strategy.wheel import ShortLeg, WheelPhase, WheelState
 
 NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
@@ -210,7 +210,7 @@ class MmGateLowerBoundTest(unittest.TestCase):
         截断 / simulated_positions 未识别 / 接口 bug），实盘闸门不得放行。
         旧实现 projected_pct=0<=limit 直接 return True，真实高 MM 组合越过上限被静默执行。
         带 divergence 容差的 portfolio_mm_btc 是死代码（生产零调用）。"""
-        from run_trade import _projected_margin_allowed
+        from run_trade.margin_gate import _projected_margin_allowed
 
         class FakePerp:
             spec = None
@@ -220,7 +220,7 @@ class MmGateLowerBoundTest(unittest.TestCase):
                 self.rest = object()
                 self.currency = "BTC"
 
-        with patch("run_trade.simulate_portfolio_mm", return_value=0.0):
+        with patch("run_trade.margin_gate.simulate_portfolio_mm", return_value=0.0):
             allowed = _projected_margin_allowed(
                 {"execution": {}}, execute=True,
                 rebalancer=FakeRebalancer(), perp=FakePerp(),

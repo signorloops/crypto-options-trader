@@ -40,6 +40,36 @@ class BacktestResult:
         return self.ledger.to_frame()
 
 
+@dataclass(frozen=True)
+class _DayContext:
+    """单日回测上下文：行时间戳、决策时刻、当日 marks 与 spot。"""
+
+    date: pd.Timestamp
+    date_str: str
+    marks: pd.Series
+    spot: float
+    decision_ts: pd.Timestamp
+
+
+@dataclass
+class _RunState:
+    """逐日循环的跨日状态（上一行的 marks/spot/日期/NAV）。"""
+
+    prev_nav: float = 0.0
+    prev_marks: pd.Series | None = None
+    prev_spot: float | None = None
+    prev_date: pd.Timestamp | None = None
+
+
+@dataclass(frozen=True)
+class _MTMResult:
+    """单日 MTM + funding 汇总（供快照行使用）。"""
+
+    opt_pnl: float = 0.0
+    perp_pnl: float = 0.0
+    perp_funding: float = 0.0
+
+
 class BacktestEngine:
     def __init__(
         self,
@@ -64,6 +94,11 @@ class BacktestEngine:
         # 交割价缺失时是否允许用结算行 spot 作显式 proxy（默认禁止：payoff 不得静默记 0）。
         self.allow_delivery_price_proxy = bool(backtest_cfg.get("allow_delivery_price_proxy", False))
 
+    # ------------------------------------------------------------------
+    # 主循环：薄编排。每日顺序 _settle_expired → _record_mtm →
+    # _rebalance → _snapshot，四个阶段各自独立可测。
+    # ------------------------------------------------------------------
+
     def run(
         self,
         target_positions: pd.DataFrame,
@@ -76,12 +111,7 @@ class BacktestEngine:
     ) -> BacktestResult:
         # 期权合约的创建日期映射（symbol → YYYY-MM-DD），用于区分「周五到期的
         # daily」与周权（P2 修复接线：is_daily_option_expiry_by_creation）。
-        self._creation_dates = {}
-        for snap in snapshots or []:
-            for q in getattr(snap, "quotes", []):
-                cd = getattr(q, "creation_date", None)
-                if cd:
-                    self._creation_dates[q.raw_symbol] = cd
+        self._creation_dates = self._collect_creation_dates(snapshots)
         raw_spot = spot
         positions = target_positions.copy().sort_index().fillna(0.0)
         spot = spot.reindex(positions.index).ffill()
@@ -92,119 +122,222 @@ class BacktestEngine:
             .ffill()
             .fillna(0.0)
         )
-        funding_series: pd.Series | None = None
-        if funding_rates_8h is not None and len(funding_rates_8h) > 0:
-            funding_series = funding_rates_8h.copy()
-            funding_series.index = pd.DatetimeIndex(funding_series.index).tz_localize(None).normalize()
-            funding_series = funding_series[~funding_series.index.duplicated(keep="last")].sort_index()
+        funding_series = self._normalize_funding_series(funding_rates_8h)
 
         ledger = Ledger(initial_equity_btc=self.initial_equity_btc)
         book = PositionBook()
         # 已结算 event id（symbol|expiry）：防止 target 跨到期日仍非零时
         # 结算→重开→再结算累积 phantom payoff（审计 R2）
         settled_ids: set[str] = set()
+        state = _RunState(prev_nav=self.initial_equity_btc)
         rows: list[dict[str, float]] = []
-        prev_marks: pd.Series | None = None
-        prev_spot: float | None = None
-        prev_date: pd.Timestamp | None = None
-        prev_nav = self.initial_equity_btc
 
         for date, target in positions.iterrows():
-            date_str = str(pd.Timestamp(date).date())
-            curr_marks = marks.loc[date] if opt_cols else pd.Series(dtype=float)
-            curr_spot = float(spot.loc[date]) if pd.notna(spot.loc[date]) else 0.0
-
-            # 独立 settlement 扫描先行：任何仍持有但已过交割时刻的期权先入账
-            # settlement ledger（settled_ids 幂等），再做 MTM/调仓。
-            row_ts = pd.Timestamp(date)
-            decision_ts = (
-                row_ts if row_ts != row_ts.normalize()
-                else row_ts + pd.Timedelta(hours=self.decision_hour_utc)
-            )
-            self._settle_expired_options(
-                ledger,
-                book,
-                date_str,
-                decision_ts,
-                delivery_prices,
-                raw_spot,
-                curr_spot,
-                settled_ids,
-            )
-
-            opt_pnl = self._record_option_mtm(ledger, book, date_str, prev_marks, curr_marks)
-            perp_pnl = self._record_perp_mtm(ledger, book, date_str, prev_spot, curr_spot)
-            current_date = pd.Timestamp(date)
-            elapsed_days = (
-                max((current_date - prev_date).total_seconds() / 86400.0, 0.0)
-                if prev_date is not None else 0.0
-            )
-            rate_8h = None
-            if funding_series is not None:
-                day = current_date.normalize()
-                if day in funding_series.index and pd.notna(funding_series.loc[day]):
-                    rate_8h = float(funding_series.loc[day])
-            perp_funding = self._record_perp_funding(
-                ledger,
-                book,
-                date_str,
-                curr_spot,
-                elapsed_days=elapsed_days,
-                rate_8h=rate_8h,
-            )
-
-            nav_before_rebalance = self._nav(ledger, book, curr_marks)
-            self._rebalance_options(
-                ledger,
-                book,
-                date_str,
-                target,
-                curr_marks,
-                opt_cols,
-                decision_ts=decision_ts,
-                settled_ids=settled_ids,
-            )
-            self._rebalance_perp(ledger, book, date_str, target, curr_spot)
-            gross = self._gross_exposure(book, curr_marks, curr_spot)
-            nav = self._nav(ledger, book, curr_marks)
-
-            daily_pnl = nav - prev_nav
-            equity_prev = prev_nav if abs(prev_nav) > 1e-12 else float("nan")
-            strategy_return = 0.0 if pd.isna(equity_prev) else daily_pnl / equity_prev
-            cumulative_pnl = nav - self.initial_equity_btc
-            cumulative_return = (
-                cumulative_pnl / self.initial_equity_btc
-                if self.initial_equity_btc > 0 else 0.0
-            )
-
-            rows.append({
-                "opt_pnl": opt_pnl,
-                "perp_pnl_btc": perp_pnl,
-                "perp_funding_btc": perp_funding,
-                "daily_pnl": daily_pnl,
-                "gross_exposure_btc": gross,
-                "strategy_return": strategy_return,
-                "cumulative_pnl": cumulative_pnl,
-                "equity_btc": nav,
-                "cumulative_return": cumulative_return,
-            })
-            ledger.snapshot(
-                date_str,
-                nav_btc=nav,
-                metadata={
-                    "cash_btc": ledger.cash_btc,
-                    "option_value_btc": book.option_value_btc(curr_marks.to_dict(), exclude={self.perp_col}),
-                    "nav_before_rebalance": nav_before_rebalance,
-                },
-            )
-
-            prev_marks = curr_marks
-            prev_spot = curr_spot
-            prev_date = current_date
-            prev_nav = nav
+            day = self._day_context(date, marks, spot, has_options=bool(opt_cols))
+            self._settle_expired(ledger, book, day, delivery_prices, raw_spot, settled_ids)
+            mtm = self._record_mtm(ledger, book, day, state, funding_series)
+            nav_before_rebalance = self._rebalance(ledger, book, day, target, opt_cols, settled_ids)
+            self._snapshot(ledger, book, day, mtm, state, rows, nav_before_rebalance=nav_before_rebalance)
 
         pnl = pd.DataFrame(rows, index=positions.index)
         return BacktestResult(pnl=pnl, ledger=ledger, positions=positions)
+
+    # ------------------------------------------------------------------
+    # 四个管线阶段
+    # ------------------------------------------------------------------
+
+    def _settle_expired(
+        self,
+        ledger: Ledger,
+        book: PositionBook,
+        day: _DayContext,
+        delivery_prices: dict[str, float] | pd.Series | None,
+        raw_spot: pd.Series | None,
+        settled_ids: set[str],
+    ) -> None:
+        """阶段 1 · 结算扫描：任何仍持有但已过交割时刻的期权先入账 settlement。
+
+        到期是显式账本事件，不能靠「目标仓位不再出现该 symbol」隐式处理；
+        必须先于 MTM/调仓执行，当日后续阶段看到的是已扣除 payoff 的账。
+        """
+        self._settle_expired_options(
+            ledger,
+            book,
+            day.date_str,
+            day.decision_ts,
+            delivery_prices,
+            raw_spot,
+            day.spot,
+            settled_ids,
+        )
+
+    def _record_mtm(
+        self,
+        ledger: Ledger,
+        book: PositionBook,
+        day: _DayContext,
+        state: _RunState,
+        funding_series: pd.Series | None,
+    ) -> _MTMResult:
+        """阶段 2 · MTM：期权 MTM、perp MTM 与 perp funding（按当日 funding 序列）。"""
+        opt_pnl = self._record_option_mtm(ledger, book, day.date_str, state.prev_marks, day.marks)
+        perp_pnl = self._record_perp_mtm(ledger, book, day.date_str, state.prev_spot, day.spot)
+        perp_funding = self._record_perp_funding(
+            ledger,
+            book,
+            day.date_str,
+            day.spot,
+            elapsed_days=self._elapsed_days(day.date, state.prev_date),
+            rate_8h=self._funding_rate_for(funding_series, day.date),
+        )
+        return _MTMResult(opt_pnl=opt_pnl, perp_pnl=perp_pnl, perp_funding=perp_funding)
+
+    def _rebalance(
+        self,
+        ledger: Ledger,
+        book: PositionBook,
+        day: _DayContext,
+        target: pd.Series,
+        opt_cols: list[str],
+        settled_ids: set[str],
+    ) -> float:
+        """阶段 3 · 调仓：期权与 perp 调到当日目标。
+
+        返回调仓前 NAV（供快照 metadata 记录 nav_before_rebalance）。
+        """
+        nav_before_rebalance = self._nav(ledger, book, day.marks)
+        self._rebalance_options(
+            ledger,
+            book,
+            day.date_str,
+            target,
+            day.marks,
+            opt_cols,
+            decision_ts=day.decision_ts,
+            settled_ids=settled_ids,
+        )
+        self._rebalance_perp(ledger, book, day.date_str, target, day.spot)
+        return nav_before_rebalance
+
+    def _snapshot(
+        self,
+        ledger: Ledger,
+        book: PositionBook,
+        day: _DayContext,
+        mtm: _MTMResult,
+        state: _RunState,
+        rows: list[dict[str, float]],
+        *,
+        nav_before_rebalance: float,
+    ) -> float:
+        """阶段 4 · 快照：NAV 快照 + 日收益行入 rows，并滚动 state 到下一日。
+
+        返回当日 NAV。
+        """
+        gross = self._gross_exposure(book, day.marks, day.spot)
+        nav = self._nav(ledger, book, day.marks)
+        rows.append({
+            "opt_pnl": mtm.opt_pnl,
+            "perp_pnl_btc": mtm.perp_pnl,
+            "perp_funding_btc": mtm.perp_funding,
+            "daily_pnl": nav - state.prev_nav,
+            "gross_exposure_btc": gross,
+            "strategy_return": self._strategy_return(nav, state.prev_nav),
+            "cumulative_pnl": nav - self.initial_equity_btc,
+            "equity_btc": nav,
+            "cumulative_return": self._cumulative_return(nav),
+        })
+        ledger.snapshot(
+            day.date_str,
+            nav_btc=nav,
+            metadata={
+                "cash_btc": ledger.cash_btc,
+                "option_value_btc": book.option_value_btc(day.marks.to_dict(), exclude={self.perp_col}),
+                "nav_before_rebalance": nav_before_rebalance,
+            },
+        )
+        self._advance_state(state, day, nav)
+        return nav
+
+    # ------------------------------------------------------------------
+    # 管线辅助
+    # ------------------------------------------------------------------
+
+    def _day_context(
+        self,
+        date: Any,
+        marks: pd.DataFrame,
+        spot: pd.Series,
+        *,
+        has_options: bool,
+    ) -> _DayContext:
+        row_ts = pd.Timestamp(date)
+        decision_ts = (
+            row_ts if row_ts != row_ts.normalize()
+            else row_ts + pd.Timedelta(hours=self.decision_hour_utc)
+        )
+        return _DayContext(
+            date=row_ts,
+            date_str=str(row_ts.date()),
+            marks=marks.loc[date] if has_options else pd.Series(dtype=float),
+            spot=float(spot.loc[date]) if pd.notna(spot.loc[date]) else 0.0,
+            decision_ts=decision_ts,
+        )
+
+    @staticmethod
+    def _collect_creation_dates(snapshots: list | None) -> dict[str, str]:
+        creation_dates: dict[str, str] = {}
+        for snap in snapshots or []:
+            for q in getattr(snap, "quotes", []):
+                cd = getattr(q, "creation_date", None)
+                if cd:
+                    creation_dates[q.raw_symbol] = cd
+        return creation_dates
+
+    @staticmethod
+    def _normalize_funding_series(funding_rates_8h: pd.Series | None) -> pd.Series | None:
+        if funding_rates_8h is None or len(funding_rates_8h) == 0:
+            return None
+        series = funding_rates_8h.copy()
+        series.index = pd.DatetimeIndex(series.index).tz_localize(None).normalize()
+        return series[~series.index.duplicated(keep="last")].sort_index()
+
+    @staticmethod
+    def _elapsed_days(current: pd.Timestamp, prev_date: pd.Timestamp | None) -> float:
+        if prev_date is None:
+            return 0.0
+        return max((current - prev_date).total_seconds() / 86400.0, 0.0)
+
+    @staticmethod
+    def _funding_rate_for(funding_series: pd.Series | None, current: pd.Timestamp) -> float | None:
+        if funding_series is None:
+            return None
+        day = current.normalize()
+        if day in funding_series.index and pd.notna(funding_series.loc[day]):
+            return float(funding_series.loc[day])
+        return None
+
+    @staticmethod
+    def _advance_state(state: _RunState, day: _DayContext, nav: float) -> None:
+        state.prev_marks = day.marks
+        state.prev_spot = day.spot
+        state.prev_date = day.date
+        state.prev_nav = nav
+
+    def _strategy_return(self, nav: float, prev_nav: float) -> float:
+        equity_prev = prev_nav if abs(prev_nav) > 1e-12 else float("nan")
+        if pd.isna(equity_prev):
+            return 0.0
+        return (nav - prev_nav) / equity_prev
+
+    def _cumulative_return(self, nav: float) -> float:
+        if self.initial_equity_btc <= 0:
+            return 0.0
+        return (nav - self.initial_equity_btc) / self.initial_equity_btc
+
+    # ------------------------------------------------------------------
+    # 结算
+    # ------------------------------------------------------------------
 
     def _resolve_delivery_price(
         self,
@@ -220,21 +353,40 @@ class BacktestEngine:
         payoff 绝不静默记 0。
         """
         expiry_day = pd.Timestamp(expiry_date(expiry_str))
-        if delivery_prices is not None:
-            if isinstance(delivery_prices, pd.Series):
-                idx = pd.DatetimeIndex(delivery_prices.index).normalize()
-                hit = delivery_prices[idx == expiry_day]
-                if len(hit) and pd.notna(hit.iloc[-1]):
-                    return float(hit.iloc[-1]), False
-            else:
-                value = delivery_prices.get(symbol)
-                if value is not None:
-                    return float(value), False
-        if raw_spot is not None and len(raw_spot):
-            idx = pd.DatetimeIndex(raw_spot.index).normalize()
-            hit = raw_spot[idx == expiry_day]
-            if len(hit) and pd.notna(hit.iloc[-1]):
-                return float(hit.iloc[-1]), False
+        price = self._delivery_price_from_source(delivery_prices, expiry_day, symbol)
+        if price is None and raw_spot is not None:
+            price = self._last_value_on_day(raw_spot, expiry_day)
+        if price is not None:
+            return price, False
+        return self._proxy_delivery_price_or_raise(symbol, expiry_str, fallback_spot)
+
+    def _delivery_price_from_source(
+        self,
+        delivery_prices: dict[str, float] | pd.Series | None,
+        expiry_day: pd.Timestamp,
+        symbol: str,
+    ) -> float | None:
+        if delivery_prices is None:
+            return None
+        if isinstance(delivery_prices, pd.Series):
+            return self._last_value_on_day(delivery_prices, expiry_day)
+        value = delivery_prices.get(symbol)
+        return None if value is None else float(value)
+
+    @staticmethod
+    def _last_value_on_day(series: pd.Series, day: pd.Timestamp) -> float | None:
+        idx = pd.DatetimeIndex(series.index).normalize()
+        hit = series[idx == day]
+        if len(hit) and pd.notna(hit.iloc[-1]):
+            return float(hit.iloc[-1])
+        return None
+
+    def _proxy_delivery_price_or_raise(
+        self,
+        symbol: str,
+        expiry_str: str,
+        fallback_spot: float,
+    ) -> tuple[float, bool]:
         if self.allow_delivery_price_proxy and fallback_spot > 0:
             return float(fallback_spot), True
         raise DeliveryPriceMissingError(
@@ -309,6 +461,10 @@ class BacktestEngine:
                     "settlement_event_id": event_id,
                 },
             ))
+
+    # ------------------------------------------------------------------
+    # MTM / funding
+    # ------------------------------------------------------------------
 
     def _record_option_mtm(
         self,
@@ -412,6 +568,10 @@ class BacktestEngine:
         ))
         return pnl
 
+    # ------------------------------------------------------------------
+    # 调仓
+    # ------------------------------------------------------------------
+
     def _rebalance_options(
         self,
         ledger: Ledger,
@@ -510,6 +670,10 @@ class BacktestEngine:
             reason="rebalance_perp_target",
             metadata={"fee_btc": fee, "spot": spot},
         ))
+
+    # ------------------------------------------------------------------
+    # 计价
+    # ------------------------------------------------------------------
 
     def _nav(self, ledger: Ledger, book: PositionBook, marks: pd.Series) -> float:
         return float(ledger.cash_btc or 0.0) + book.option_value_btc(marks.to_dict(), exclude={self.perp_col})

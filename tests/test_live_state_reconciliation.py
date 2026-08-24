@@ -26,12 +26,12 @@ from models.instruments import PERP_COL
 from models.margin import MarginConfig
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
-from run_trade import (
+from run_trade.executor import (
     _execute_live_target,
-    _persist_live_state,
     _resolve_from_committed_strategy,
     _resolve_strategy_target,
 )
+from run_trade.live_state import _persist_live_state
 from strategy.lots import SyntheticExposureLot
 from strategy.tail_engine.manager import _execute_strategy_target
 from strategy.wheel import ShortLeg, WheelConfig, WheelPhase, WheelState, run_wheel_day
@@ -205,9 +205,9 @@ class LiveStateReconciliationTest(unittest.TestCase):
         cache = {"snapshots": [snap], "underlying_close": uc}
 
         with (
-            patch("run_trade.load_cache", return_value=cache),
-            patch("run_trade.run_step2", return_value=factor),
-            patch("run_trade.run_step3") as mock_step3,
+            patch("run_trade.executor.load_cache", return_value=cache),
+            patch("run_trade.executor.run_step2", return_value=factor),
+            patch("run_trade.executor.run_step3") as mock_step3,
         ):
             target, phase, regime, proposed = _resolve_from_committed_strategy(
                 {"wheel": {"decision_hour_utc": 9}, "risk": {"strict": False}, "tail": {"enabled": False}},
@@ -332,7 +332,7 @@ class LiveStateReconciliationTest(unittest.TestCase):
         with (
             patch.object(LiveExecutionState, "load", return_value=previous),
             patch.object(LiveExecutionState, "save", lambda state: captured.append(copy.deepcopy(state))),
-            patch("run_trade._actual_positions", return_value={}),
+            patch("run_trade.executor._actual_positions", return_value={}),
         ):
             result = _execute_live_target(
                 {"execution": {"rebalance_threshold": 0.1}},
@@ -373,9 +373,9 @@ class LiveStateReconciliationTest(unittest.TestCase):
         )
         with (
             patch.object(LiveExecutionState, "load", return_value=None),
-            patch("run_trade.run_step2"),
+            patch("run_trade.executor.run_step2"),
             patch(
-                "run_trade.run_step3",
+                "run_trade.executor.run_step3",
                 return_value=(positions, journal, final_st, {}),
             ) as mock_step3,
         ):

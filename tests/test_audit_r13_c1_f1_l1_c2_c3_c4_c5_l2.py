@@ -23,7 +23,7 @@ from models.instruments import PERP_COL
 from models.margin import MarginConfig, estimate_span_lite_mm
 from models.perp import InversePerpSpec
 from models.symbols import OptionQuote
-from run_trade import _resolve_strategy_target
+from run_trade.executor import _resolve_strategy_target
 from strategy.lots import (
     SyntheticExposureLot,
     allocate_call_cover,
@@ -163,7 +163,7 @@ class ReuseDailyTargetTest(unittest.TestCase):
         live = self._live("confirmed")
         with (
             patch.object(LiveExecutionState, "load", return_value=live),
-            patch("run_trade._resolve_from_committed_strategy") as mock_resolve,
+            patch("run_trade.executor._resolve_from_committed_strategy") as mock_resolve,
         ):
             target, _phase, _regime, proposed = _resolve_strategy_target(
                 {"execution": {"one_decision_per_day": True}},
@@ -183,7 +183,7 @@ class ReuseDailyTargetTest(unittest.TestCase):
         with (
             patch.object(LiveExecutionState, "load", return_value=live),
             patch(
-                "run_trade._resolve_from_committed_strategy",
+                "run_trade.executor._resolve_from_committed_strategy",
                 return_value=({"BTC-260731-90000-P": -1.0}, "short_put", "normal", fresh),
             ) as mock_resolve,
         ):

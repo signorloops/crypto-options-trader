@@ -74,7 +74,7 @@ class ReduceOnlyMarginGateTest(unittest.TestCase):
         # P1-12：净减仓调仓即使目标 MM 超上限也应放行
         from deribit.executor import OptionsRebalancer
         from deribit.perp import PerpExecutor
-        from run_trade import _projected_margin_allowed
+        from run_trade.margin_gate import _projected_margin_allowed
 
         class FakeRestPM:
             def private_get(self, method, params):
@@ -106,7 +106,7 @@ class ReduceOnlyMarginGateTest(unittest.TestCase):
     def test_risk_increasing_rebalance_blocked_when_over_limit(self) -> None:
         from deribit.executor import OptionsRebalancer
         from deribit.perp import PerpExecutor
-        from run_trade import _projected_margin_allowed
+        from run_trade.margin_gate import _projected_margin_allowed
 
         class FakeRestPM:
             def private_get(self, method, params):

@@ -1,0 +1,385 @@
+"""_execute_orders 拆分后的订单流水线单测（D28 重构）。
+
+分别覆盖三个子函数：
+- _execute_single_order：下单 + 确认成交（正常成交 / Phase B 部分成交 / 参数序列化）
+- _handle_order_exception：TransientError / OrderNotConfirmed / RuntimeError 三路径
+- _record_fill：confirmed_orders / confirmed_order_ids 记录
+以及 _execute_orders 薄编排的 Phase B 屏障（阻止后续 C/D 腿）。
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from deribit.executor import OptionsRebalancer, OrderOutcome, OrderPlan, RebalanceResult
+from deribit.rest import TransientError
+from execution.orders import OrderNotConfirmed
+
+HEDGE = "BTC-25SEP26-60000-P"
+SHORT = "BTC-24JUL26-90000-P"
+
+
+def _rebalancer(rest) -> OptionsRebalancer:
+    rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
+    rebalancer.rest = rest
+    rebalancer.currency = "BTC"
+    rebalancer.dry_run = False
+    rebalancer.order_type = "limit"
+    rebalancer.limit_offset_pct = 0.02
+    rebalancer.min_order_value = 0.0
+    rebalancer.rebalance_threshold = 0.1
+    rebalancer.fill_timeout_seconds = 0.0
+    rebalancer.fill_poll_interval_seconds = 0.0
+    rebalancer.order_label_prefix = "test"
+    return rebalancer
+
+
+def _order(**overrides) -> OrderPlan:
+    params = {
+        "instrument": HEDGE,
+        "action": "buy",
+        "amount": 1.0,
+        "order_type": "limit",
+        "limit_price": 0.051,
+        "reason": "开新仓",
+        "reduce_only": False,
+        "label": "test-abc",
+        "phase": "B",
+    }
+    params.update(overrides)
+    return OrderPlan(**params)
+
+
+def _plan(orders: list[OrderPlan] | None = None) -> RebalanceResult:
+    return RebalanceResult(
+        currency="BTC",
+        equity_btc=1.0,
+        target_positions={},
+        current_positions={},
+        orders=orders or [],
+    )
+
+
+class _BaseRest:
+    """默认按最小可用账户响应；private 下单抛 RuntimeError 兜底。"""
+
+    def private_get(self, method, params):
+        if method == "private/get_open_orders_by_instrument":
+            return []
+        raise RuntimeError(method)
+
+    def public_get(self, method, params):
+        return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
+
+
+class _FilledRest(_BaseRest):
+    """private/buy|sell 直接返回 filled；记录调用参数。"""
+
+    def __init__(self, filled_amount: float = 1.0) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.filled_amount = filled_amount
+
+    def private_get(self, method, params):
+        self.calls.append((method, params))
+        if method in ("private/buy", "private/sell"):
+            return {"order": {
+                "order_id": "o-1",
+                "order_state": "filled",
+                "filled_amount": self.filled_amount,
+                "average_price": 0.052,
+            }}
+        return super().private_get(method, params)
+
+
+class ExecuteSingleOrderTest(unittest.TestCase):
+    def test_full_fill_returns_filled(self) -> None:
+        rest = _FilledRest(filled_amount=1.0)
+        outcome, fill = _rebalancer(rest)._execute_single_order(_order())
+
+        self.assertIs(outcome, OrderOutcome.FILLED)
+        self.assertEqual(fill["order_id"], "o-1")
+
+    def test_partial_phase_b_returns_partial_hedge(self) -> None:
+        """mandatory hedge 部分成交 → 视为未确认（首版策略：阻止全部 dependent shorts）。"""
+        rest = _FilledRest(filled_amount=0.4)
+        outcome, fill = _rebalancer(rest)._execute_single_order(_order(amount=1.0))
+
+        self.assertIs(outcome, OrderOutcome.PARTIAL_HEDGE)
+        self.assertEqual(fill["filled_amount"], 0.4)
+
+    def test_partial_non_b_leg_returns_filled(self) -> None:
+        """屏障只看 mandatory hedge：Phase C/D 腿部分成交仍按 FILLED 计（真实成交已落地）。"""
+        rest = _FilledRest(filled_amount=0.4)
+        outcome, _ = _rebalancer(rest)._execute_single_order(
+            _order(phase="D", action="sell", reduce_only=False),
+        )
+
+        self.assertIs(outcome, OrderOutcome.FILLED)
+
+    def test_params_are_serialized(self) -> None:
+        """数量 8 位、限价 6 位序列化，消除浮点残渣导致的网格校验拒单（P0-2）。"""
+        rest = _FilledRest()
+        _rebalancer(rest)._execute_single_order(
+            _order(amount=1.0000000000001, limit_price=0.0512345678),
+        )
+
+        method, params = rest.calls[0]
+        self.assertEqual(method, "private/buy")
+        self.assertEqual(params["amount"], round(1.0000000000001, 8))
+        self.assertEqual(params["price"], round(0.0512345678, 6))
+        self.assertEqual(params["label"], "test-abc")
+        self.assertFalse(params["reduce_only"])
+
+
+class HandleOrderExceptionTest(unittest.TestCase):
+    def test_transient_error_reconciles_and_skips(self) -> None:
+        """提交侧瞬时错误 → 按 label 对账取消可能落地的挂单，再跳过该腿。"""
+        cancelled: list[str] = []
+
+        class TransientRest(_BaseRest):
+            def private_get(self, method, params):
+                if method == "private/buy":
+                    raise TransientError("read timeout")
+                if method == "private/get_open_orders_by_instrument":
+                    return [{"label": "test-abc", "order_id": "stray-1"}]
+                if method == "private/cancel":
+                    cancelled.append(str(params["order_id"]))
+                    return {"order_id": params["order_id"]}
+                return super().private_get(method, params)
+
+        plan = _plan()
+        outcome = _rebalancer(TransientRest())._handle_order_exception(
+            plan, _order(), TransientError("read timeout"),
+        )
+
+        self.assertIs(outcome, OrderOutcome.SKIPPED)
+        self.assertEqual(cancelled, ["stray-1"])
+        self.assertTrue(any("瞬时错误" in msg for msg in plan.messages))
+        self.assertTrue(any("已取消可能落地的挂单" in msg for msg in plan.messages))
+
+    def test_transient_error_phase_b_appends_barrier_message(self) -> None:
+        class TransientRest(_BaseRest):
+            def private_get(self, method, params):
+                if method == "private/buy":
+                    raise TransientError("rate limited")
+                return super().private_get(method, params)
+
+        plan = _plan()
+        _rebalancer(TransientRest())._handle_order_exception(
+            plan, _order(phase="B"), TransientError("rate limited"),
+        )
+
+        self.assertTrue(any("mandatory hedge 失败" in msg for msg in plan.messages))
+
+    def test_not_confirmed_zero_fill_skips_without_record(self) -> None:
+        plan = _plan()
+        outcome = _rebalancer(_BaseRest())._handle_order_exception(
+            plan, _order(), OrderNotConfirmed("订单 o1 在 0s 内未成交"),
+        )
+
+        self.assertIs(outcome, OrderOutcome.SKIPPED)
+        self.assertEqual(plan.confirmed_orders, [])
+        self.assertEqual(plan.confirmed_order_ids, [])
+        self.assertTrue(any("未成交/已取消" in msg for msg in plan.messages))
+
+    def test_not_confirmed_partial_fill_is_recorded(self) -> None:
+        """超时取消前已部分成交：真实成交已落地，必须记录否则权利金/entry_mark 丢失（审计 D4）。"""
+        partial = {
+            "order_id": "o1",
+            "order_state": "cancelled",
+            "filled_amount": 0.6,
+            "average_price": 0.052,
+        }
+        plan = _plan()
+        outcome = _rebalancer(_BaseRest())._handle_order_exception(
+            plan, _order(amount=1.0), OrderNotConfirmed("超时", partial_fill=partial),
+        )
+
+        self.assertIs(outcome, OrderOutcome.SKIPPED)
+        self.assertEqual(plan.confirmed_order_ids, ["o1"])
+        self.assertEqual(len(plan.confirmed_orders), 1)
+        record = plan.confirmed_orders[0]
+        self.assertEqual(record["order_id"], "o1")
+        self.assertEqual(record["order_state"], "cancelled")
+        self.assertEqual(record["filled_amount"], 0.6)
+        self.assertTrue(record["partial_cancelled"])
+        self.assertTrue(any("部分成交后取消" in msg for msg in plan.messages))
+
+    def test_runtime_error_reduce_only_fails_without_abort(self) -> None:
+        """减仓腿硬失败 → FAILED（不中止，账户不能停在更高风险状态，审计 P1-6）。"""
+        outcome = _rebalancer(_BaseRest())._handle_order_exception(
+            _plan(), _order(action="buy", reduce_only=True, phase="A"), RuntimeError("boom"),
+        )
+
+        self.assertIs(outcome, OrderOutcome.FAILED)
+
+    def test_runtime_error_open_leg_aborts(self) -> None:
+        """开新仓腿硬失败 → ABORTED（后续新仓可能建立在错误前提上，审计 P1-6）。"""
+        plan = _plan()
+        outcome = _rebalancer(_BaseRest())._handle_order_exception(
+            plan, _order(reduce_only=False), RuntimeError("boom"),
+        )
+
+        self.assertIs(outcome, OrderOutcome.ABORTED)
+        self.assertTrue(any("下单失败" in msg for msg in plan.messages))
+
+
+class RecordFillTest(unittest.TestCase):
+    def test_records_ids_and_order(self) -> None:
+        plan = _plan()
+        fill = {"order_id": "f-1", "order_state": "filled",
+                "filled_amount": 1.0, "average_price": 0.052}
+
+        _rebalancer(_BaseRest())._record_fill(plan, order=_order(), fill=fill)
+
+        self.assertEqual(plan.confirmed_order_ids, ["f-1"])
+        self.assertEqual(len(plan.confirmed_orders), 1)
+        record = plan.confirmed_orders[0]
+        self.assertEqual(record["instrument"], HEDGE)
+        self.assertEqual(record["action"], "buy")
+        self.assertEqual(record["requested_amount"], 1.0)
+        self.assertEqual(record["order_id"], "f-1")
+        self.assertEqual(record["order_state"], "filled")
+        self.assertEqual(record["filled_amount"], 1.0)
+        self.assertEqual(record["average_price"], 0.052)
+        self.assertFalse(record["reduce_only"])
+
+    def test_state_override_and_markers(self) -> None:
+        plan = _plan()
+        fill = {"order_id": "f-2", "order_state": "filled",
+                "filled_amount": 0.4, "average_price": 0.052}
+
+        _rebalancer(_BaseRest())._record_fill(
+            plan, order=_order(), fill=fill,
+            order_state="cancelled", partial_hedge=True,
+        )
+
+        record = plan.confirmed_orders[0]
+        self.assertEqual(record["order_state"], "cancelled")
+        self.assertTrue(record["partial_hedge"])
+
+    def test_missing_filled_amount_fails_closed_to_zero(self) -> None:
+        """filled_amount 缺失 → 记 0，不得默认成请求全量（否则 Phase B 屏障失效）。"""
+        plan = _plan()
+        _rebalancer(_BaseRest())._record_fill(
+            plan, order=_order(amount=1.0), fill={"order_id": "f-3"},
+        )
+
+        self.assertEqual(plan.confirmed_orders[0]["filled_amount"], 0.0)
+
+
+class ExecuteOrdersPhaseBBarrierTest(unittest.TestCase):
+    def test_hedge_transient_error_blocks_subsequent_legs(self) -> None:
+        """Phase B 瞬时错误 → 后续 C/D 腿被阻止（不下单）且计为 failures。"""
+        attempted: list[str] = []
+
+        class BarrierRest(_BaseRest):
+            def private_get(self, method, params):
+                if method == "private/buy":
+                    raise TransientError("rate limited")
+                if method == "private/sell":
+                    attempted.append(params["instrument_name"])
+                    return {"order": {"order_id": "s-1", "order_state": "filled"}}
+                return super().private_get(method, params)
+
+        plan = _plan([
+            _order(phase="B"),
+            _order(instrument=SHORT, action="sell", reduce_only=True, phase="C"),
+            _order(instrument=SHORT, action="sell", reduce_only=False, phase="D"),
+        ])
+        successes, failures = _rebalancer(BarrierRest())._execute_orders(plan)
+
+        self.assertEqual(attempted, [])
+        self.assertEqual((successes, failures), (0, 3))
+        self.assertEqual(plan.blocked_dependents, [SHORT])
+        self.assertTrue(any("阻止 C 腿" in msg for msg in plan.messages))
+        self.assertTrue(any("阻止 D 腿" in msg for msg in plan.messages))
+
+    def test_partial_hedge_blocks_dependents_and_records_partial(self) -> None:
+        """Phase B 部分成交 → 记录 partial_hedge 条目并阻止后续短腿。"""
+        attempted: list[str] = []
+
+        class PartialRest(_BaseRest):
+            def private_get(self, method, params):
+                self.calls = getattr(self, "calls", [])
+                if method == "private/buy":
+                    return {"order": {
+                        "order_id": "h-1", "order_state": "filled",
+                        "filled_amount": 0.4, "average_price": 0.05,
+                    }}
+                if method == "private/sell":
+                    attempted.append(params["instrument_name"])
+                    return {"order": {"order_id": "s-1", "order_state": "filled"}}
+                return super().private_get(method, params)
+
+        plan = _plan([
+            _order(amount=1.0, phase="B"),
+            _order(instrument=SHORT, action="sell", reduce_only=True, phase="C"),
+        ])
+        successes, failures = _rebalancer(PartialRest())._execute_orders(plan)
+
+        self.assertEqual(attempted, [])
+        self.assertEqual((successes, failures), (0, 2))
+        self.assertEqual(plan.confirmed_order_ids, ["h-1"])
+        self.assertEqual(len(plan.confirmed_orders), 1)
+        self.assertTrue(plan.confirmed_orders[0]["partial_hedge"])
+        self.assertEqual(plan.confirmed_orders[0]["filled_amount"], 0.4)
+        self.assertEqual(plan.blocked_dependents, [SHORT])
+
+    def test_filled_legs_count_successes_and_run_in_order(self) -> None:
+        class TwoLegRest(_BaseRest):
+            def __init__(self) -> None:
+                self.submitted: list[str] = []
+
+            def private_get(self, method, params):
+                if method in ("private/buy", "private/sell"):
+                    self.submitted.append(f"{method}:{params['instrument_name']}")
+                    return {"order": {
+                        "order_id": f"{len(self.submitted)}",
+                        "order_state": "filled",
+                        "filled_amount": params["amount"],
+                        "average_price": 0.05,
+                    }}
+                return super().private_get(method, params)
+
+        rest = TwoLegRest()
+        plan = _plan([
+            _order(phase="B"),
+            _order(instrument=SHORT, action="sell", reduce_only=True, phase="C"),
+        ])
+        successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual((successes, failures), (2, 0))
+        self.assertEqual(rest.submitted, [
+            f"private/buy:{HEDGE}", f"private/sell:{SHORT}",
+        ])
+        self.assertEqual(plan.confirmed_order_ids, ["1", "2"])
+        self.assertTrue(any("已成交" in msg for msg in plan.messages))
+
+    def test_open_leg_hard_failure_aborts_remaining(self) -> None:
+        """非 B 开新仓腿硬失败 → 中止：后续腿不下单也不计 failures（原 break 语义）。"""
+        attempted: list[str] = []
+
+        class AbortRest(_BaseRest):
+            def private_get(self, method, params):
+                if method in ("private/buy", "private/sell"):
+                    attempted.append(params["instrument_name"])
+                    if len(attempted) == 1:
+                        raise RuntimeError("insufficient funds")
+                    return {"order": {"order_id": "x", "order_state": "filled"}}
+                return super().private_get(method, params)
+
+        tail = "BTC-25SEP26-70000-C"
+        plan = _plan([
+            _order(instrument=tail, action="buy", reduce_only=False, phase="B"),
+            _order(instrument=SHORT, action="sell", reduce_only=True, phase="C"),
+        ])
+        successes, failures = _rebalancer(AbortRest())._execute_orders(plan)
+
+        self.assertEqual(attempted, [tail])
+        self.assertEqual((successes, failures), (0, 1))
+        self.assertEqual(plan.blocked_dependents, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

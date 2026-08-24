@@ -29,7 +29,6 @@ dev = [
 py-modules = [
   "common",
   "run_all",
-  "run_trade",
   "run_walk_forward",
   "step1_data",
   "step2_factor",
@@ -37,7 +36,7 @@ py-modules = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["accounting*", "backtest*", "config*", "data*", "deribit*", "execution*", "models*", "risk*", "strategy*"]
+include = ["accounting*", "backtest*", "config*", "data*", "deribit*", "execution*", "models*", "risk*", "run_trade*", "strategy*"]
 
 [tool.setuptools.package-data]
 config = ["*.yaml"]
