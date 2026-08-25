@@ -255,6 +255,24 @@ class OptionsRebalancer:
             return amount
         return max(math.floor(amount / step + 1e-9) * step, 0.0)
 
+    def _quantize_amount(
+        self, amount: float, amount_step: float, *, symbol: str, label: str,
+    ) -> tuple[float, str | None]:
+        """数量按合约步长向下取整（_round_amount_down），并携带量化说明消息。
+
+        quantized 与 amount 的差异在 1e-12 内（浮点残渣被容差吸收、值未变）
+        视为未量化、不产消息；amount_step<=0 视为无网格，原样返回。
+        """
+        if amount_step <= 0:
+            return amount, None
+        quantized = self._round_amount_down(amount, amount_step)
+        if quantized >= amount - 1e-12:
+            return quantized, None
+        return quantized, (
+            f"{symbol} {label}: 数量 {amount:.6f} 按步长 {amount_step:g} "
+            f"量化为 {quantized:.6f}"
+        )
+
     @staticmethod
     def _select_tick(info: dict, price: float) -> float:
         """按价格选 tick 分档（高价档 tick 更粗）。选档基准必须是最终限价而非 mid：
@@ -273,6 +291,34 @@ class OptionsRebalancer:
         units = price / tick
         rounded = math.ceil(units - 1e-12) if action == "buy" else math.floor(units + 1e-12)
         return max(rounded * tick, tick)
+
+    def _build_limit_price(
+        self, *, action: str, mid: float, bid: float | None, ask: float | None, info: dict,
+    ) -> float:
+        """可成交限价：参考价 ×(1±offset) 后 tick 对齐 + 自洽重选档。
+
+        参考价取 ask（buy）/bid（sell），缺簿回退 mid——用 mid 会让宽价差 OTM
+        期权静默挂在簿内、15s 超时取消、整轮调仓 break。选档基准必须是最终
+        限价而非 mid（审计 D2）：offset 可把限价推过 tick 档边界，用 mid 的细
+        tick 取整跨档价会得到非 grid 价被 Deribit 拒单。
+        """
+        if action == "buy":
+            ref = ask if ask and ask > 0 else mid
+            raw_price = ref * (1 + self.limit_offset_pct)
+        else:
+            ref = bid if bid and bid > 0 else mid
+            raw_price = ref * (1 - self.limit_offset_pct)
+        tick = self._select_tick(info, raw_price)
+        limit_price = self._round_price(raw_price, tick, action)
+        # 自洽：取整后的限价可能落入新档；用 limit_price 重选档再取整至稳定
+        # （档随价格单调，≤2 次收敛）。
+        for _ in range(2):
+            tick_next = self._select_tick(info, limit_price)
+            if abs(tick_next - tick) < 1e-15:
+                break
+            tick = tick_next
+            limit_price = self._round_price(raw_price, tick, action)
+        return limit_price
 
     def _order_label(self, instrument: str, action: str, amount: float, target: float) -> str:
         payload = f"{self.currency}|{instrument}|{action}|{amount:.8f}|{target:.8f}"
@@ -308,47 +354,22 @@ class OptionsRebalancer:
     ) -> tuple[OrderPlan | None, str | None]:
         if abs(order_delta) < threshold:
             return None, None
-        amount = abs(order_delta)
-        if amount_step > 0:
-            quantized = self._round_amount_down(amount, amount_step)
-            plan_message = f"{symbol} {label}: 数量 {amount:.6f} 按步长 {amount_step:g} " f"量化为 {quantized:.6f}" if quantized < amount - 1e-12 else None
-            amount = quantized
-        else:
-            plan_message = None
-        if amount <= 0 or amount + 1e-12 < min_amount:
-            return None, (
-                f"跳过 {symbol} {label}: 数量 {abs(order_delta):.6f} 量化后 "
-                f"{amount:.6f} < 最小 {min_amount:g}"
-            )
-        notional = amount * mid
-        if notional < self.min_order_value:
-            return None, (
-                f"跳过 {symbol} {label}: 名义金额 {notional:.6f} < 配置门槛 min_order_value "
-                f"{self.min_order_value:g}（便宜的保护/尾部腿可能被跳过、导致无套保；"
-                "如需成交请在 execution.min_order_value 调低）"
-            )
+        amount, plan_message = self._quantize_amount(
+            abs(order_delta), amount_step, symbol=symbol, label=label,
+        )
+        skip = self._order_skip_reason(
+            amount, min_amount=min_amount, mid=mid, symbol=symbol, label=label,
+            order_delta=order_delta,
+        )
+        if skip:
+            return None, skip
 
         action = "buy" if order_delta > 0 else "sell"
-        limit_price = None
-        if self.order_type == "limit":
-            offset = self.limit_offset_pct
-            # 可成交限价：买挂到卖一(ask)之上、卖挂到买一(bid)之下（对齐 perp._limit_price
-            # 用 ask/bid-or-mark）。用 mid 会让宽价差 OTM 期权——Wheel 的核心产品——
-            # 静默挂在簿内、15s 超时取消、整轮调仓 break。
-            ref = (ask if ask and ask > 0 else mid) if action == "buy" else bid if bid and bid > 0 else mid
-            raw_price = ref * (1 + offset) if action == "buy" else ref * (1 - offset)
-            # 选档基准必须是最终限价而非 mid：offset 可把限价推过 tick 档边界，
-            # 用 mid 的细 tick 取整跨档价会得到非 grid 价被 Deribit 拒单（审计 D2）。
-            tick = self._select_tick(info, raw_price)
-            limit_price = self._round_price(raw_price, tick, action)
-            # 自洽：取整后的限价可能落入新档；用 limit_price 重选档再取整至稳定
-            # （档随价格单调，≤2 次收敛）。
-            for _ in range(2):
-                tick_next = self._select_tick(info, limit_price)
-                if abs(tick_next - tick) < 1e-15:
-                    break
-                tick = tick_next
-                limit_price = self._round_price(raw_price, tick, action)
+        limit_price = (
+            self._build_limit_price(action=action, mid=mid, bid=bid, ask=ask, info=info)
+            if self.order_type == "limit"
+            else None
+        )
         return OrderPlan(
             instrument=symbol,
             action=action,
@@ -360,6 +381,36 @@ class OptionsRebalancer:
             label=self._order_label(symbol, action, amount, target),
             phase=self._phase_for(action, is_close),
         ), plan_message
+
+    def _order_skip_reason(
+        self,
+        amount: float,
+        *,
+        min_amount: float,
+        mid: float,
+        symbol: str,
+        label: str,
+        order_delta: float,
+    ) -> str | None:
+        """量化后不可下单的跳过原因；可执行返回 None。
+
+        两道闸：最小下单量（amount ≤ 0 或 < min_amount，1e-12 容差吸收步长
+        网格浮点残渣）与名义金额门槛 min_order_value（便宜的保护/尾部腿可能被
+        跳过导致无套保——属配置权衡，消息中提示调整入口）。
+        """
+        if amount <= 0 or amount + 1e-12 < min_amount:
+            return (
+                f"跳过 {symbol} {label}: 数量 {abs(order_delta):.6f} 量化后 "
+                f"{amount:.6f} < 最小 {min_amount:g}"
+            )
+        notional = amount * mid
+        if notional < self.min_order_value:
+            return (
+                f"跳过 {symbol} {label}: 名义金额 {notional:.6f} < 配置门槛 min_order_value "
+                f"{self.min_order_value:g}（便宜的保护/尾部腿可能被跳过、导致无套保；"
+                "如需成交请在 execution.min_order_value 调低）"
+            )
+        return None
 
     def _account_snapshot(
         self,

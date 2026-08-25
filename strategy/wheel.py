@@ -34,7 +34,7 @@ from models.perp import (
 )
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
-from strategy.calendar import pick_sell_leg, pick_sell_leg_at_dte
+from strategy.calendar import _premium, pick_sell_leg, pick_sell_leg_at_dte
 from strategy.carcass import carcass_min_premium, detect_carcass
 from strategy.drawdown_puts import drawdown_pct, drawdown_put_targets
 from strategy.iv_sizing import iv_contract_multiplier
@@ -359,6 +359,7 @@ class _SellContext:
     margin: MarginConfig
     date_string: str
     actions: list[StrategyAction]
+    iv_rank: float = 0.0
 
 
 def _candidate_size(
@@ -381,11 +382,140 @@ def _candidate_size(
     )
 
 
+def _iv_rank_gate(iv_rank: float, iv_rank_min: float) -> bool:
+    """IV 档位门控：NaN/缺失信号 fail-closed（nan >= min 为 False 会放行，须显式阻断）。"""
+    return bool(iv_rank >= iv_rank_min)
+
+
+def _filter_by_iv(context: _SellContext) -> bool:
+    """IV 档位门控（C16 拆分）：iv_rank 低于档位下限时本日不开任何新短腿。"""
+    return _iv_rank_gate(context.iv_rank, context.config.iv_rank_min)
+
+
+def _filter_by_trend(
+    candidates: list[tuple[str, str]],
+    trend: str,
+    *,
+    regime: str = "volatile",
+) -> list[tuple[str, str]]:
+    """趋势逆风腿过滤（C16 拆分）：上涨不追空 Call、下跌不追空 Put。
+
+    与 _sell_candidates 既有语义一致：仅在 volatile regime 生效（normal
+    regime 早返回路径本就不做趋势过滤）；"range" 全放行。纯函数、不改顺序。
+    """
+    if regime != "volatile" or trend not in ("up", "down"):
+        return candidates
+    blocked = "C" if trend == "up" else "P"
+    return [(option_type, tenor) for option_type, tenor in candidates if option_type != blocked]
+
+
+def _filter_by_premium(
+    quote: OptionQuote | None,
+    min_premium: float,
+    *,
+    mode: str = "premium",
+) -> bool:
+    """权利金门槛过滤（C16 拆分）：卖价（bid 优先，回退 mark）不足门槛则拒绝。
+
+    与 calendar._pick_from_pool 的非 delta 模式同口径：纯函数、不改状态；
+    delta 模式不在选腿时卡权利金（保持原行为，mode 一致性）。
+    """
+    if quote is None:
+        return False
+    if mode == "delta":
+        return True
+    return _premium(quote) >= min_premium
+
+
+def _covered_call_below_basis(
+    st: WheelState,
+    option_type: str,
+    quote: OptionQuote,
+) -> bool:
+    """备兑约束：持有多头 Perp 时卖 Call，行权价不得低于接货成本 basis_strike，
+    否则把上行封顶在成本之下（锁定亏损区间）。日权/周期权同样适用。"""
+    return (
+        option_type == "C"
+        and st.perp_contracts > 0
+        and quote.strike < st.basis_strike
+    )
+
+
+def _call_contracts_within_cover(context: _SellContext, contracts: float) -> float:
+    """数量守恒：未 wing 的 short Call 合计不得超过 synthetic/perp cover。
+
+    IV multiplier 只能在可分配 cover 内缩小，不能把 covered 放大成裸空。
+    审计 E4/F1：perp=0 时旧门控 `if perp>0` 整段跳过 → 裸卖 Call；且该 Call
+    因无 lot 永不进 matched，后续 Put takeover 建 lot 后 capacity 仍看不见它。
+    """
+    st = context.state
+    if st.perp_contracts <= 0:
+        return 0.0
+    capacity = call_cover_capacity_btc(
+        st.lots, st.shorts, st.perp_contracts, context.spot, context.perp_spec,
+    )
+    contracts = min(contracts, capacity)
+    return 0.0 if contracts < context.margin.min_contracts else contracts
+
+
+def _skip_log_for_leg(
+    context: _SellContext,
+    option_type: str,
+    tenor: str,
+) -> str:
+    """contracts <= 0 时的跳过日志：Call 归因 cover 耗尽，Put 归因 MM 上限。"""
+    st = context.state
+    _, utilization, limit = portfolio_margin_btc(
+        st,
+        context.spot,
+        context.tail,
+        context.tail_contracts,
+        context.config,
+        context.regime,
+    )
+    if option_type == "C":
+        return f"跳过卖 {option_type} {tenor}：无剩余 synthetic cover"
+    return f"跳过卖 {option_type} {tenor}：MM 上限 ({utilization:.0%}/{limit:.0%})"
+
+
+def _open_candidate_leg(
+    context: _SellContext,
+    quote: OptionQuote,
+    tenor: str,
+    option_type: str,
+    contracts: float,
+) -> str:
+    cfg = context.config
+    return _open_short(
+        context.state,
+        quote,
+        tenor,
+        option_type,
+        contracts,
+        context.date_string,
+        context.actions,
+        spot=context.spot,
+        perp_spec=context.perp_spec,
+        take_profit_pct=(
+            cfg.volatile_daily_take_profit_pct if tenor == "daily" else None
+        ),
+        exit_policy_id="daily_take_profit" if tenor == "daily" else "default",
+    )
+
+
 def _sell_regular_candidates(context: _SellContext) -> list[str]:
+    """常规卖出编排（C16 拆分后）：趋势过滤 → 选腿 → 权利金门槛 → 定仓/开仓。
+
+    IV 档位门控在 _open_new_short_legs（_filter_by_iv）先行短路。
+    """
     logs: list[str] = []
     st = context.state
     cfg = context.config
-    candidates = _sell_candidates(st.phase, context.regime, context.trend)
+    candidates = _filter_by_trend(
+        _sell_candidates(st.phase, context.regime, context.trend),
+        context.trend,
+        regime=context.regime,
+    )
     for option_type, tenor in candidates:
         if not prefer_tenor(tenor, context.tenor_bias) or _has_leg(st, option_type, tenor):
             continue
@@ -403,64 +533,18 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
             minimum_hours_to_expiry=cfg.min_hours_to_expiry,
             max_spread_pct=cfg.max_entry_spread_pct,
         )
-        if quote is None:
+        if not _filter_by_premium(quote, context.min_premium, mode=context.sell_mode):
             continue
-        # 备兑约束：持有多头 Perp 时卖 Call，行权价不得低于接货成本 basis_strike，
-        # 否则把上行封顶在成本之下（锁定亏损区间）。日权/周期权同样适用。
-        covered_call_below_basis = (
-            option_type == "C"
-            and st.perp_contracts > 0
-            and quote.strike < st.basis_strike
-        )
-        if covered_call_below_basis:
+        if _covered_call_below_basis(st, option_type, quote):
             continue
 
         contracts = _candidate_size(context, quote)
-        # 数量守恒：未 wing 的 short Call 合计不得超过 synthetic/perp cover。
-        # IV multiplier 只能在可分配 cover 内缩小，不能把 covered 放大成裸空。
-        # 审计 E4/F1：perp=0 时旧门控 `if perp>0` 整段跳过 → 裸卖 Call；且该 Call
-        # 因无 lot 永不进 matched，后续 Put takeover 建 lot 后 capacity 仍看不见它。
         if option_type == "C":
-            if st.perp_contracts <= 0:
-                contracts = 0.0
-            else:
-                capacity = call_cover_capacity_btc(
-                    st.lots, st.shorts, st.perp_contracts, context.spot, context.perp_spec,
-                )
-                contracts = min(contracts, capacity)
-                if contracts < context.margin.min_contracts:
-                    contracts = 0.0
+            contracts = _call_contracts_within_cover(context, contracts)
         if contracts <= 0:
-            _, utilization, limit = portfolio_margin_btc(
-                st,
-                context.spot,
-                context.tail,
-                context.tail_contracts,
-                cfg,
-                context.regime,
-            )
-            if option_type == "C":
-                logs.append(f"跳过卖 {option_type} {tenor}：无剩余 synthetic cover")
-            else:
-                logs.append(f"跳过卖 {option_type} {tenor}：MM 上限 ({utilization:.0%}/{limit:.0%})")
+            logs.append(_skip_log_for_leg(context, option_type, tenor))
             continue
-        logs.append(
-            _open_short(
-                st,
-                quote,
-                tenor,
-                option_type,
-                contracts,
-                context.date_string,
-                context.actions,
-                spot=context.spot,
-                perp_spec=context.perp_spec,
-                take_profit_pct=(
-                    cfg.volatile_daily_take_profit_pct if tenor == "daily" else None
-                ),
-                exit_policy_id="daily_take_profit" if tenor == "daily" else "default",
-            )
-        )
+        logs.append(_open_candidate_leg(context, quote, tenor, option_type, contracts))
     return logs
 
 
@@ -510,11 +594,10 @@ def _sell_drawdown_candidates(
 
 def _open_new_short_legs(
     context: _SellContext,
-    iv_rank: float,
     price_history: pd.Series | None,
 ) -> list[str]:
-    # NaN 安全：nan < min 为 False 会错误放行卖单；改用 not (>= min)，让缺失信号也阻断开仓。
-    if not (iv_rank >= context.config.iv_rank_min):
+    # C16 拆分：IV 档位门控 / 常规腿 / 下跌分批各归其位（NaN fail-closed 在 _filter_by_iv）。
+    if not _filter_by_iv(context):
         return []
     return (
         _sell_regular_candidates(context)
@@ -594,8 +677,9 @@ def run_wheel_day(
         margin=mc,
         date_string=ds,
         actions=actions,
+        iv_rank=iv_rank,
     )
-    logs.extend(_open_new_short_legs(sell_context, iv_rank, price_history))
+    logs.extend(_open_new_short_legs(sell_context, price_history))
 
     sync_phase(st)
     if return_actions:

@@ -23,6 +23,8 @@ dev = [
   "pytest>=8.0",
   "radon>=6.0",
   "ruff>=0.6",
+  # hypothesis 属性测试（tests/test_property_invariants.py）
+  "hypothesis>=6.100",
 ]
 
 [tool.setuptools]
@@ -55,3 +57,9 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 # RUF001/2/3（ambiguous-unicode）在中文注释/文档字符串密集的代码库里全是误报；
 # 其余规则保留。UP/B/SIM 能抓真实缺陷（datetime.UTC、raise-from、collapsible-if）。
 ignore = ["RUF001", "RUF002", "RUF003"]
+
+[dependency-groups]
+dev = [
+    "coverage>=7.15.4",
+    "pytest-cov>=5.0",
+]
