@@ -29,6 +29,10 @@ class TailConfig:
     # fallback，导致「yaml 改这两键无效、且同一模块两种取配置方式」。
     roll_max_spread_pct: float = 0.12
     rollover_expensive_mult: float = 2.5
+    # 强制套保的最大透支额（BTC）：溢价池不足时，force_debit 可透支买保护，
+    # 但不得超过此上限——「借钱买保护」必须有边界（设计审查 finding #2）。
+    # 0.0 = 禁止透支（严格预算）；>0 允许有限透支。
+    max_negative_premium_btc: float = 0.0
 
 
 @dataclass

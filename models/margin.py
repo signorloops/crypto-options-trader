@@ -59,6 +59,14 @@ class MarginConfig:
         """紧急减仓容许上限：不低于 new_risk_limit，默认可到 emergency_reduce_limit。"""
         return max(self.max_mm_pct_for(regime), self.emergency_reduce_limit)
 
+    def effective_mm_cap_for(self, regime: str = "normal") -> float:
+        """开仓 + 强平的一致上限：max(new_risk_limit, emergency_reduce_limit)。
+
+        设计审查 finding #3：new_risk 通过但 emergency 不通过时，系统会「允许开仓
+        但立即强平」——逻辑上不一致。size_short_leg 应用此上限而非单独 new_risk。
+        """
+        return max(self.max_mm_pct_for(regime), self.emergency_reduce_limit)
+
 def margin_config_from_dict(cfg: dict) -> MarginConfig:
     m = cfg.get("margin", {})
     a = cfg.get("account", {})
@@ -528,7 +536,10 @@ def size_short_leg(
     # 凸性校准：shock/floor 含 max 截断，斜率沿加仓路径递增（cover 耗尽后
     #  uncovered 段更陡）。平均斜率仍可能高估可开数量——二分收缩到「开仓后
     #  总 MM ≤ 上限」的最大可行张数，保证门控承诺不被近似打破。
-    cap = (mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc) * mc.max_mm_pct_for(regime)
+    #  上限用 effective_mm_cap_for（max(new_risk, emergency)）而非单独 new_risk：
+    #  避免「new_risk 通过但 emergency 不通过」的「允许开仓但立即强平」逻辑漏洞
+    #  （设计审查 finding #3）。
+    cap = (mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc) * mc.effective_mm_cap_for(regime)
     if size > 0 and cap > 0:
         lo, hi = 0.0, size
         # 终态精度对齐 min_contracts 的百分之一：0.1 张门槛附近，过粗的 1/32

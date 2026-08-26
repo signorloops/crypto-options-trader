@@ -276,7 +276,24 @@ def _buy_required_tail(
     if context.state.premium.balance_btc >= cost:
         context.state.premium.debit(cost, reason, context.date_string)
     else:
-        context.state.premium.force_debit(cost, reason, context.date_string)
+        # 强制套保的透支有上限（max_negative_premium_btc）：「借钱买保护」
+        # 必须有边界，否则溢价池不足时可能无限透支（设计审查 finding #2）。
+        # 超过上限时按实际可成交金额缩减 wing_qty（部分套保），而非拒绝成交。
+        actual_cost = context.state.premium.force_debit_capped(
+            cost, reason, context.date_string,
+            max_overdraft=context.config.max_negative_premium_btc,
+        )
+        if actual_cost <= 0:
+            transition.logs.append(f"尾部预算不足且透支已达上限，拒绝成交：需要 {cost:.4f} BTC")
+            return
+        if actual_cost < cost:
+            # 按实际扣款比例缩减张数，保持 cost/qty 比例一致
+            wing_qty = wing_qty * (actual_cost / cost)
+            transition.logs.append(
+                f"尾部预算不足，按透支上限 {context.config.max_negative_premium_btc:.4f} BTC "
+                f"缩减为 {wing_qty:.2f} 张（原 {cost:.4f} BTC → 实际 {actual_cost:.4f} BTC）"
+            )
+            cost = actual_cost
     transition.actions.append(StrategyAction(
         date=context.date_string,
         action_type=StrategyActionType.BUY_TAIL,

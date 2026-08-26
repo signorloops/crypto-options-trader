@@ -40,6 +40,7 @@ def _tail_config(cfg: dict) -> TailConfig:
         max_entry_spread_pct=t.get("max_entry_spread_pct", 0.20),
         roll_max_spread_pct=t.get("roll_max_spread_pct", 0.12),
         rollover_expensive_mult=t.get("rollover_expensive_mult", 2.5),
+        max_negative_premium_btc=t.get("max_negative_premium_btc", 0.0),
     )
 
 

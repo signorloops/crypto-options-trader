@@ -49,6 +49,32 @@ class PremiumPool:
             "reason": reason, "forced": True,
         })
 
+    def force_debit_capped(
+        self, amount: float, reason: str, date: str, *, max_overdraft: float = 0.0,
+    ) -> float:
+        """force_debit 的封顶版本：透支额不超过 max_overdraft（BTC）。
+
+        返回实际成交的扣款额（可能小于 amount）。溢价池不足时优先用完全部余额，
+        差额计入 overdraft 但不超过 max_overdraft；超出部分返回 0（拒绝成交）。
+        用于 force_hedge_on_short_put 的套保拨款——「借钱买保护」必须有上限。
+        """
+        if amount <= 0:
+            return 0.0
+        if self.debit(amount, reason, date):
+            return amount
+        available = max(self.balance_btc, 0.0) + max_overdraft
+        if available <= 0:
+            return 0.0
+        actual = min(amount, available)
+        self.balance_btc -= actual
+        self.total_spent_btc += actual
+        self.overdraft_btc += max(actual - max(self.balance_btc + actual, 0.0), 0.0)
+        self.ledger.append({
+            "date": date, "type": "debit", "amount": actual,
+            "reason": reason, "forced": True, "capped": actual < amount,
+        })
+        return actual
+
     def reverse_credit(self, amount: float, reason: str, date: str) -> None:
         """撤销一笔 credit（审计 E3）：扣回 balance/total_earned，不抬高 spent/overdraft。"""
         if amount <= 0:
