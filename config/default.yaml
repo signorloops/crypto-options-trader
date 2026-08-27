@@ -21,6 +21,7 @@ factor:
   volatile_iv_rank: 0.65        # IV rank 高于此 → 急剧波动
   volatile_iv_jump: 0.12       # IV 单日跳升 12%+
   volatile_daily_move: 0.03     # 标的单日涨跌 3%+
+  write_detail_csv: false      # true 时 step2 落盘 output/factor/factor_detail.csv（人工审计产物，无程序化读者）
 
 account:
   equity_btc: 1.0               # 账户权益（回测基准；实盘读 API）
@@ -78,7 +79,8 @@ tail:
   max_entry_spread_pct: 0.20     # 买 wing 最大盘口价差；缺盘口则跳过
 
 execution:
-  dry_run: true
+  # dry_run 不在此配置：干跑/实盘由 CLI 无条件钉死（--plan/--execute，P1-9 防误降级），
+  # 键仅为外部旧 yaml 兼容保留注册（见 config/schema.py execution.dry_run 注释）。
   order_type: limit
   limit_offset_pct: 0.02
   perp_order_type: market

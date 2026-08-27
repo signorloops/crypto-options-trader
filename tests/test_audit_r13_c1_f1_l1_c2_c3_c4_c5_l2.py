@@ -11,6 +11,8 @@ from datetime import UTC, date, datetime
 from unittest.mock import patch
 
 import pandas as pd
+from conftest import SHARED_NOW as NOW
+from conftest import put_quote as _put_quote
 
 from execution.live_state import LiveExecutionState
 from execution.strategy_state import (
@@ -32,14 +34,6 @@ from strategy.lots import (
 from strategy.wheel import ShortLeg, WheelPhase, WheelState
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
-NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
-
-
-def _put_quote(symbol: str = "BTC-260731-90000-P", *, mark: float = 0.02) -> OptionQuote:
-    return OptionQuote(
-        symbol, "BTC", "20260731", 90_000, "P",
-        mark_price=mark, mark_iv=0.50, delta=-0.25, index_price=100_000, timestamp=NOW,
-    )
 
 
 def _open_lot(matched: float = 0.0, remaining: float = 1.0) -> SyntheticExposureLot:

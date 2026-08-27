@@ -10,23 +10,13 @@ from __future__ import annotations
 import unittest
 
 import pandas as pd
+from conftest import ZERO_COST_CFG
 
 from accounting.ledger import EventType, Ledger
 from accounting.portfolio import PositionBook
 from backtest.engine import BacktestEngine
 from models.instruments import PERP_COL
 from models.perp import InversePerpSpec
-
-ZERO_COST_CFG = {
-    "account": {"equity_btc": 1.0},
-    "perp": {"contract_size_usd": 10.0, "settle_ccy": "BTC"},
-    "deribit": {"perp_symbol": "BTC-PERPETUAL"},
-    "backtest": {
-        "option_fee_btc_per_contract": 0.0,
-        "option_slippage_pct": 0.0,
-        "perp_funding_rate_daily": 0.0,
-    },
-}
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
 SETTLE_SYMBOL = "BTC-260103-90000-P"  # 2026-01-03（周六）08:00 UTC 到期

@@ -17,7 +17,6 @@ OUTPUT_DIR = Path(os.environ.get("CRYPTO_OPTIONS_OUTPUT_DIR", PROJECT_DIR / "out
 
 CACHE_PATH = OUTPUT_DIR / "cache" / "option_chain.pkl"
 UNDERLYING_PATH = OUTPUT_DIR / "cache" / "underlying_close.csv"
-FACTOR_PATH = OUTPUT_DIR / "factor" / "signal.csv"
 WEIGHTS_PATH = OUTPUT_DIR / "substrat" / "positions.csv"
 WHEEL_JOURNAL_PATH = OUTPUT_DIR / "substrat" / "wheel_journal.json"
 STRATEGY_LEDGER_PATH = OUTPUT_DIR / "substrat" / "strategy_ledger.csv"
@@ -105,7 +104,6 @@ def ensure_output_dirs() -> None:
     for path in [
         CACHE_PATH,
         UNDERLYING_PATH,
-        FACTOR_PATH,
         WEIGHTS_PATH,
         WHEEL_JOURNAL_PATH,
         STRATEGY_LEDGER_PATH,

@@ -5,8 +5,10 @@
 - `_round_price`：方向感知取整（buy 向上 / sell 向下 / 网格值不动 / 下限保护）。
 - `_build_limit_price`：限价偏移方向（ask/bid-or-mid 基准）+ 自洽重选档收敛。
 
-回归语义与 tests/test_audit_r14_d1_d2_d3.py（D2）和
-tests/test_live_execution_amount_step.py（P0-2）一致，此处按子函数粒度拆开。
+P0-2 的端到端锚点（plan_rebalance 全链路 + get_instrument 缺字段回退）由
+BuildOrderOrchestrationTest 承接；原 tests/test_live_execution_amount_step.py
+与本文件互为端到端/子函数镜像，已按审计结论收敛到此处。
+回归语义另见 tests/test_audit_r14_d1_d2_d3.py（D2）。
 """
 
 from __future__ import annotations
@@ -14,18 +16,15 @@ from __future__ import annotations
 import unittest
 from typing import ClassVar
 
+from conftest import make_rebalancer
+from conftest import on_grid as _on_grid
+
 from deribit.executor import OptionsRebalancer
 
 
 def _rebalancer(offset_pct: float = 0.02) -> OptionsRebalancer:
     """不走 __init__（无网络依赖），只喂 _build_limit_price 需要的属性。"""
-    rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-    rebalancer.limit_offset_pct = offset_pct
-    return rebalancer
-
-
-def _on_grid(price: float, tick: float) -> bool:
-    return abs(price / tick - round(price / tick)) < 1e-6
+    return make_rebalancer(None, limit_offset_pct=offset_pct)
 
 
 class QuantizeAmountTest(unittest.TestCase):
@@ -277,12 +276,7 @@ class BuildOrderOrchestrationTest(unittest.TestCase):
         bid: float | None = 0.00490,
         ask: float | None = 0.00495,
     ):
-        r = OptionsRebalancer.__new__(OptionsRebalancer)
-        r.currency = "BTC"
-        r.order_type = order_type
-        r.limit_offset_pct = 0.02
-        r.min_order_value = min_order_value
-        r.order_label_prefix = "cot"
+        r = make_rebalancer(None, order_type=order_type, min_order_value=min_order_value)
         return r._build_order(
             symbol="BTC-260918-120000-C",
             current=0.0,
@@ -335,6 +329,38 @@ class BuildOrderOrchestrationTest(unittest.TestCase):
         self.assertEqual(order.action, "sell")
         self.assertGreaterEqual(order.limit_price, 0.005)
         self.assertTrue(_on_grid(order.limit_price, 0.0005))
+
+
+class AmountStepEndToEndTest(unittest.TestCase):
+    """P0-2 端到端锚点：plan_rebalance 全链路的数量量化（含消息登记）。
+
+    原 tests/test_live_execution_amount_step.py 与本文件的子函数用例互为镜像，
+    量化边界（浮点残差 / amount_step 覆盖 / 低于最小量跳过）已由 QuantizeAmountTest
+    按子函数粒度锁定，此处只保留端到端视角独有的接线断言。
+    """
+
+    def _rebalancer(self, instrument_info: dict):
+        from conftest import FakeDeribitRest
+
+        return make_rebalancer(
+            FakeDeribitRest(instrument=instrument_info), dry_run=True, rebalance_threshold=0.0,
+        )
+
+    def test_quantization_flows_through_full_plan(self) -> None:
+        # 保证金定仓浮点张数 0.37：Deribit 步长 0.1，必须下 0.3 而非被拒
+        result = self._rebalancer({"min_trade_amount": 0.1, "tick_size": 0.0005}).plan_rebalance(
+            {"BTC-260101-100000-P": -0.37},
+        )
+        self.assertEqual(len(result.orders), 1)
+        self.assertAlmostEqual(result.orders[0].amount, 0.3)
+        self.assertAlmostEqual(result.orders[0].amount % 0.1, 0.0, places=9)
+        self.assertTrue(any("量化" in m for m in result.messages))
+
+    def test_missing_instrument_info_defaults_to_01_step(self) -> None:
+        # get_instrument 缺字段/dry_run 失败回退：默认 0.1 步长仍量化
+        result = self._rebalancer({}).plan_rebalance({"BTC-260101-100000-P": -0.25})
+        self.assertEqual(len(result.orders), 1)
+        self.assertAlmostEqual(result.orders[0].amount, 0.2)
 
 
 if __name__ == "__main__":

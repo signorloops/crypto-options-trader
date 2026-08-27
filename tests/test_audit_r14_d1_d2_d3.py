@@ -7,31 +7,18 @@
 from __future__ import annotations
 
 import unittest
-from datetime import UTC, datetime
 from unittest.mock import patch
 
-from deribit.executor import OptionsRebalancer
+from conftest import FakeDeribitRest, make_rebalancer
+from conftest import on_grid as _on_grid
+from conftest import put_quote as _put_quote
+
 from execution.strategy_state import (
     reconcile_strategy_to_actual,
     strategy_from_dict,
     strategy_to_dict,
 )
-from models.symbols import OptionQuote
 from strategy.wheel import ShortLeg, WheelPhase, WheelState
-
-NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
-
-
-def _put_quote(symbol: str = "BTC-260731-90000-P", *, mark: float = 0.02) -> OptionQuote:
-    return OptionQuote(
-        symbol, "BTC", "20260731", 90_000, "P",
-        mark_price=mark, mark_iv=0.50, delta=-0.25, index_price=100_000, timestamp=NOW,
-    )
-
-
-def _on_grid(price: float, tick: float) -> bool:
-    return abs(price / tick - round(price / tick)) < 1e-6
-
 
 # D1（fills 不截断）回归已由 tests/test_live_execution.py 的
 # test_live_fills_not_truncated_and_cashflow_cumulative 覆盖（本文件旧版的严格超集，
@@ -42,7 +29,10 @@ class TickTierCrossGridTest(unittest.TestCase):
     def test_buy_limit_reselects_tick_tier_on_cross(self) -> None:
         """D2（cluster 2）：buy 限价跨 tick 分档时，须用最终价（而非 mid）重选档取整，
         否则生成非 grid 限价被 Deribit 10043(price_wrong_tick) 拒单 → break 中止整轮。
-        真实 BTC inverse option 分档：base 0.0001，>=0.005 用 0.0005。"""
+        真实 BTC inverse option 分档：base 0.0001，>=0.005 用 0.0005。
+
+        本用例是全库唯一证明 tick_size_steps 从 public/get_instrument 载荷经
+        _instrument_rules 流入 plan_rebalance 定价的端到端接线用例（缩无可缩）。"""
 
         class FakeRest:
             def private_get(self, method, params):
@@ -62,15 +52,8 @@ class TickTierCrossGridTest(unittest.TestCase):
                 # mid 0.004925 < 0.005 → 旧实现选细 tick 0.0001；buy ask 0.00495*(1.02)=0.005049 跨入粗档
                 return {"best_bid_price": 0.00490, "best_ask_price": 0.00495, "mark_price": 0.00490}
 
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = FakeRest()
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = True
-        rebalancer.order_type = "limit"
-        rebalancer.limit_offset_pct = 0.02
-        rebalancer.min_order_value = 0.0
-        rebalancer.rebalance_threshold = 0.0
-        rebalancer.order_label_prefix = "test"
+        rebalancer = make_rebalancer(FakeRest(), dry_run=True, rebalance_threshold=0.0,
+                                     order_label_prefix="test")
 
         plan = rebalancer.plan_rebalance({"BTC-260918-120000-C": 1.0})  # buy 1
 
@@ -122,15 +105,14 @@ class PartialFillOnCancelTest(unittest.TestCase):
         （交易所持仓已变）却从 confirmed_orders 丢失 → 权利金与 entry_mark 永久偏离。
         限价单 OTM 期权（Wheel 核心产品）部分成交+超时是常见路径。"""
 
-        class FakeRest:
+        class FakeRest(FakeDeribitRest):
             def __init__(self) -> None:
+                super().__init__(instrument={"min_trade_amount": 0.1, "tick_size": 0.0001})
                 self.cancelled = False
 
             def private_get(self, method, params):
                 if method == "private/sell":
                     return {"order": {"order_id": "o1", "order_state": "open"}}
-                if method in ("private/get_open_orders", "private/get_open_orders_by_currency"):
-                    return []
                 if method == "private/get_order_state":
                     # 取消前：open + 部分成交 0.6（永不 filled → 超时）；取消后：cancelled + 0.6
                     state = "cancelled" if self.cancelled else "open"
@@ -142,27 +124,11 @@ class PartialFillOnCancelTest(unittest.TestCase):
                             "filled_amount": 0.6, "average_price": 0.052}
                 if method == "private/get_positions":
                     return [{"instrument_name": "BTC-260731-90000-P", "size": -0.6}]
-                if method == "private/get_account_summary":
-                    return {"equity": 1.0}
-                raise RuntimeError(method)
-
-            def public_get(self, method, params):
-                if method == "public/get_instrument":
-                    return {"min_trade_amount": 0.1, "tick_size": 0.0001}
-                return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
+                return super().private_get(method, params)
 
         rest = FakeRest()
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = rest
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = False
-        rebalancer.order_type = "limit"
-        rebalancer.limit_offset_pct = 0.02
-        rebalancer.min_order_value = 0.0
-        rebalancer.rebalance_threshold = 0.1
-        rebalancer.order_label_prefix = "test"
-        rebalancer.fill_timeout_seconds = 0.05
-        rebalancer.fill_poll_interval_seconds = 0.01
+        rebalancer = make_rebalancer(rest, order_label_prefix="test",
+                                     fill_timeout_seconds=0.05, fill_poll_interval_seconds=0.01)
 
         plan = rebalancer.execute_rebalance(
             {"BTC-260731-90000-P": -1.0}, valuation_date="2026-07-10",

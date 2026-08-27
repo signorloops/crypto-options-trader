@@ -8,11 +8,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
+from conftest import FakeDeribitRest, make_rebalancer
 
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary
-from deribit.executor import OptionsRebalancer
 from execution.paper import PaperBroker
 from models.margin import MarginConfig
 from models.perp import InversePerpSpec, contracts_for_btc_exposure
@@ -242,17 +242,8 @@ class AuditResidualA5Test(unittest.TestCase):
         """A5: Phase B 成交回报缺 filled_amount → 屏障失败，阻断 short。"""
         attempted: list[str] = []
 
-        class FakeRest:
+        class FakeRest(FakeDeribitRest):
             def private_get(self, method, params):
-                if method == "private/get_account_summary":
-                    return {"equity": 1.0}
-                if method == "private/get_positions":
-                    return []
-                if method in (
-                    "private/get_open_orders_by_currency",
-                    "private/get_open_orders_by_instrument",
-                ):
-                    return []
                 if method in ("private/buy", "private/sell"):
                     attempted.append(method)
                     if method == "private/buy":
@@ -271,28 +262,9 @@ class AuditResidualA5Test(unittest.TestCase):
                             "average_price": 0.05,
                         },
                     }
-                raise RuntimeError(method)
+                return super().private_get(method, params)
 
-            def public_get(self, method, params):
-                if method == "public/get_instrument":
-                    return {"min_trade_amount": 0.1, "tick_size": 0.0005}
-                return {
-                    "best_bid_price": 0.049,
-                    "best_ask_price": 0.051,
-                    "mark_price": 0.05,
-                }
-
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = FakeRest()
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = False
-        rebalancer.order_type = "limit"
-        rebalancer.limit_offset_pct = 0.02
-        rebalancer.min_order_value = 0.0
-        rebalancer.rebalance_threshold = 0.1
-        rebalancer.fill_timeout_seconds = 0.0
-        rebalancer.fill_poll_interval_seconds = 0.0
-        rebalancer.order_label_prefix = "test"
+        rebalancer = make_rebalancer(FakeRest(), order_label_prefix="test")
 
         with patch(
             "deribit.executor.wait_for_order_fill",

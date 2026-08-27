@@ -13,7 +13,12 @@ from typing import Any
 
 import pandas as pd
 
-from backtest.metrics import PerformanceReport, attach_usd_nav, build_performance_report
+from backtest.metrics import (
+    PerformanceReport,
+    attach_usd_nav,
+    attach_usd_nav_from_columns,
+    build_performance_report,
+)
 from backtest.research.backtest import build_mark_matrix, run_wheel_backtest
 from backtest.research.factors import build_factor_frame
 from data.historical import HistoricalMarketBundle
@@ -199,14 +204,11 @@ def _link_oos_equity(
         return pd.DataFrame()
     linked = pd.concat(out_parts).sort_index()
     # 重算 USD 口径：各折 equity_usd/cumulative_return_usd 仍是折内重置值，
-    # 与链接后的 equity_btc 互相矛盾；以首行 equity_usd 为基准重算（spot 列
-    # 来自各折 attach_usd_nav，已随行保留）。
-    if "spot" in linked.columns and "equity_btc" in linked.columns and len(linked):
-        linked["equity_usd"] = linked["equity_btc"] * linked["spot"]
-        first_usd = float(linked["equity_usd"].iloc[0])
-        if first_usd > 0:
-            linked["cumulative_return_usd"] = linked["equity_usd"] / first_usd - 1.0
-            linked["strategy_return_usd"] = linked["equity_usd"].pct_change().fillna(0.0)
+    # 与链接后的 equity_btc 互相矛盾；spot 列来自各折 attach_usd_nav，已随行
+    # 保留，派生列统一交 attach_usd_nav_from_columns 以首行为基准重算。
+    # 无 spot 列的折（如单测手折）保持原样——派生公式要求 spot 已在列。
+    if "spot" in linked.columns:
+        return attach_usd_nav_from_columns(linked)
     return linked
 
 

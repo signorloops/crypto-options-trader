@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pandas as pd
+from conftest import put_quote as _put_quote
 
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
@@ -35,21 +36,6 @@ from run_trade.live_state import _persist_live_state
 from strategy.lots import SyntheticExposureLot
 from strategy.tail_engine.manager import _execute_strategy_target
 from strategy.wheel import ShortLeg, WheelConfig, WheelPhase, WheelState, run_wheel_day
-
-
-def _put_quote(symbol: str = "BTC-260731-90000-P", *, mark: float = 0.02) -> OptionQuote:
-    return OptionQuote(
-        symbol,
-        "BTC",
-        "20260731",
-        90_000,
-        "P",
-        mark_price=mark,
-        mark_iv=0.50,
-        delta=-0.25,
-        index_price=100_000,
-        timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
-    )
 
 
 def _open_lot() -> SyntheticExposureLot:

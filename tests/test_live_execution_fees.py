@@ -4,26 +4,21 @@ from __future__ import annotations
 
 import unittest
 
+from conftest import FakeDeribitRest, make_rebalancer
+
 from deribit.executor import OptionsRebalancer
-from models.fees import FeeSchedule
 
 
-class _FillRest:
+class _FillRest(FakeDeribitRest):
     """下单即刻全量成交；get_user_trades_by_order 返回真实 fee。"""
 
     def __init__(self, trades_fee=None, trades_raise=False):
+        super().__init__()
         self._fee = trades_fee
         self._raise = trades_raise
         self.fee_queries = []
 
     def private_get(self, method, params):
-        if method == "private/get_account_summary":
-            return {"equity": 1, "balance": 1, "available_funds": 1,
-                    "maintenance_margin": 0, "initial_margin": 0}
-        if method == "private/get_positions":
-            return []
-        if method == "private/get_open_orders_by_currency":
-            return []
         if method == "private/sell":
             return {"order": {"order_id": "ord-1", "order_state": "filled",
                               "filled_amount": params["amount"], "average_price": 0.05}}
@@ -36,28 +31,13 @@ class _FillRest:
             if self._raise:
                 raise RuntimeError("boom")
             return [{"fee": self._fee, "order_id": params.get("order_id")}]
-        raise RuntimeError(method)
-
-    def public_get(self, method, params):
-        if method == "public/get_instrument":
-            return {"min_trade_amount": 0.1, "tick_size": 0.0005}
-        return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
+        return super().private_get(method, params)
 
 
 def _rebalancer(rest) -> OptionsRebalancer:
-    r = OptionsRebalancer.__new__(OptionsRebalancer)
-    r.rest = rest
-    r.currency = "BTC"
-    r.dry_run = False
-    r.order_type = "limit"
-    r.limit_offset_pct = 0.02
-    r.min_order_value = 0.0
-    r.rebalance_threshold = 0.0
-    r.order_label_prefix = "cot"
-    r.fill_timeout_seconds = 0.01
-    r.fill_poll_interval_seconds = 0.001
-    r._fee_schedule = FeeSchedule.from_config(None)
-    return r
+    return make_rebalancer(
+        rest, rebalance_threshold=0.0, fill_timeout_seconds=0.01, fill_poll_interval_seconds=0.001,
+    )
 
 
 class FillFeeRecordingTest(unittest.TestCase):

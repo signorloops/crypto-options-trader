@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from models.symbols import OptionQuote
-from models.symbols import quote_spread_pct as _raw_spread
+from models.symbols import OptionQuote, spread_or
 
 
 def quote_spread_pct(q: OptionQuote) -> float:
     # 缺簿视为最宽（1.0）：should_roll_tail 不会在无盘口时误判可滚动。
-    spread = _raw_spread(q)
-    return 1.0 if spread is None else spread
+    return spread_or(q, 1.0)
 
 
 def should_roll_tail(

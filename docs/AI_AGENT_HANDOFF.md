@@ -4,7 +4,7 @@
 > 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 >
 > **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/live_state.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
@@ -145,7 +145,7 @@ git diff --check                  # 无输出，退出码 0
 
 - A6 / A10–A13 仍开（已知低）。
 - §0.10 遗留：funding/delivery 事件进 live ledger；完整 OrderIntent/Fill/Settlement 归约；orphan 交易所仓位自动重建 lot（L2 缓解了 reconcile 释放 cover，但未做 actual→lot 的反向重建）。
-- 5 个审计维度因账户 429 未跑（速率重置后可 `Workflow({scriptPath: ".claude_audit_workflow.js"})` 重跑；脚本本轮已更新：基线 117→125→135、CONTEXT 加入 B1/B2/P0-5 新代码、新增第 9 维度 `committed-strategy-state`）。
+- 5 个审计维度因账户 429 未跑（速率重置后可 `Workflow({scriptPath: "docs/audits/claude_audit_workflow.js"})` 重跑；脚本本轮已更新：基线 117→125→135、CONTEXT 加入 B1/B2/P0-5 新代码、新增第 9 维度 `committed-strategy-state`。脚本已归档至 `docs/audits/`，缓存 runId `wf_0d274435-ad9` 已过期，重跑会从头执行）。
 - `_settle_expired_wings` 仍按「日」幂等（C2 修了 snapshot 复活路径，但未加跨日持久化 settled-set；当前 reconcile 安全网 + 本修复已封堵已知复活路径）。
 
 **建议下一步**：速率重置后补完 5 个未跑维度 → A6 / A10–A13 → 可选 orphan lot 反向重建 / 完整 event-sourcing。
@@ -158,7 +158,7 @@ git diff --check                  # 无输出，退出码 0
 
 | 编号 | 严重度 | 位置 | 一句话 | 修复 |
 |------|--------|------|--------|------|
-| D1 | 🟠 Med | `run_trade.py:211` | `_persist_live_state` 把 fills 截到 `[-1000:]`，但 `gross_option_cashflow_btc` 无界累加；C4 让 reconcile 从 all_fills 重建 premium → 二者永久偏离、committed premium 系统性低估、尾部预算被压低（**C4 修复引入的回归**） | 移除截断（premium.ledger 本就无界，截 fills 只造口径不一致）；更新 `test_live_execution` 旧断言 |
+| D1 | 🟠 Med | `run_trade/live_state.py` 的 `_persist_live_state`（原 `run_trade.py:211`，run_trade 拆包后迁移） | `_persist_live_state` 把 fills 截到 `[-1000:]`，但 `gross_option_cashflow_btc` 无界累加；C4 让 reconcile 从 all_fills 重建 premium → 二者永久偏离、committed premium 系统性低估、尾部预算被压低（**C4 修复引入的回归**） | 移除截断（premium.ledger 本就无界，截 fills 只造口径不一致）；更新 `test_live_execution` 旧断言 |
 | D2 | 🟠 Med | `deribit/executor.py:253,211` | `_instrument_rules(symbol, mid)` 按 mid 选 tick，但 `_round_price` 作用在 offset 后的限价；buy 跨 tick 档（真实 BTC 期权 >=0.005 用 0.0005）时生成非 grid 价被 Deribit 10043 拒单 → break 中止整轮 | 拆 `_instrument_rules` 返回原始 info + `_select_tick(info,price)`；按最终限价重选档并自洽取整（≤2 次收敛） |
 | D3 | 🟢 Low | `execution/strategy_state.py:288` | reconcile 的 entry_mark 只从 `new_fills` 取 VWAP；C3 让 partial→retry 保留当日腿，但该腿成交在 partial 期间已落 all_fills（本轮 new_fills 空）→ entry_mark 残留 paper snap mark（**C3/C4 兄弟回归**） | vwaps 改用 `effective_fills`（与 premium 同源） |
 | D4 | 🔴 High | `execution/orders.py` + `deribit/executor.py:556` | `wait_for_order_fill` 超时取消后 raise `OrderNotConfirmed` 不返回部分成交；handler 只 continue → 取消前已部分成交（限价 OTM 期权常见路径）从 confirmed_orders 丢失 → 权利金与 entry_mark 永久偏离 | `OrderNotConfirmed` 携带 `partial_fill`；`_capture_partial_fill` 取消后取终态；handler 记录部分成交 |
@@ -187,7 +187,7 @@ git diff --check                  # 无输出，退出码 0
 
 - A6 / A10–A13 仍开（已知低）。
 - R1 / R2 已在 §0.13 修复。
-- 2 个审计维度（premium-tail、strategy-rules）finder 因 429 无产出；下轮速率重置后 `Workflow({scriptPath: ".claude_audit_round14.js"})` 重跑。
+- 2 个审计维度（premium-tail、strategy-rules）finder 因 429 无产出；下轮速率重置后 `Workflow({scriptPath: "docs/audits/claude_audit_round14.js"})` 重跑（脚本已归档至 `docs/audits/`，历史缓存 runId 已过期，重跑会从头执行）。
 - 综合阶段 missed_areas（7 条，下轮深挖）：C1 删除多头 MM 后 shock/unit_mm 是否失真、F1 `min(raw,cap)` 边界、L1 多 lot/matched 跨 lot 边界、C2 `_wings_excluding_settled` 到期日当天 vs 次日边界、reconcile 每次重建 premium 销毁 ledger 历史 reason/date、release_call_cover 与 close_lots_when_perp_flat 顺序、perp 执行器是否存在同类 grid 选档缺陷。
 
 **建议下一步**：补完 2 个未跑维度 → A6/A10–A13 → 可选深化 live event-sourcing。
@@ -317,8 +317,8 @@ git diff --check                  # 无输出，退出码 0
 
 1. **R18-2**（Med-High，先做，机械低风险）：改 1 个函数 + 新增 `tests/test_audit_round18.py`。详见下「R18-2 修复规格」。
 2. **R18-1**（Med）：抽 1 个 helper + 改 `propose_live_day` 2 行 + 新增测试。详见下「R18-1 修复规格」。
-3. **A7 文档对齐**（零代码，5 分钟）：把 §19.3 表格 A7 行的「`reduce_mm_pct_for`/`emergency_reduce_limit` 定义但从不调用」与 §0.4 backlog 「A6 / A10–A13（低优先）」中的 A7 表述改为**已修**——证据：`strategy/wheel.py:363-364`（`limit_kind=="reduce"` 调 `mc.reduce_mm_pct_for`）、`strategy/tail_engine/manager.py`（`_force_reduce_margin` 用 reduce 档、`_apply_margin_controls` gate 用 new_risk / force-reduce 用 reduce_limit；原 `step3_substrat.py:196,232,616-633`，行号已迁移）。
-4. （可选）速率重置 **2026-07-19 18:58:33** 后：脚本 verify 阶段 `parallel()` bug **本轮已修**，可 `Workflow({scriptPath: ".../round18-adversarial-audit-wf_90ea70a0-432.js", resumeFromRunId: "wf_90ea70a0-432"})` 重放缓存补完对抗验证。
+3. **A7 文档对齐**（零代码，5 分钟）：把 §19.3 表格 A7 行的「`reduce_mm_pct_for`/`emergency_reduce_limit` 定义但从不调用」与 §0.4 backlog 「A6 / A10–A13（低优先）」中的 A7 表述改为**已修**——证据：`strategy/wheel.py` 的 `portfolio_margin_btc`（`limit_kind=="reduce"` 分支调 `mc.reduce_mm_pct_for`；本轮 grep 时位于 :182）、`strategy/tail_engine/manager.py`（`_force_reduce_margin` 用 reduce 档、`_apply_margin_controls` gate 用 new_risk / force-reduce 用 reduce_limit；原 `step3_substrat.py` 的 `196,232,616-633` 行，行号已迁移，以函数名定位）。
+4. （可选）速率重置 **2026-07-19 18:58:33** 后：脚本 verify 阶段 `parallel()` bug **本轮已修**，原计划 `Workflow({scriptPath: ".../round18-adversarial-audit-wf_90ea70a0-432.js", resumeFromRunId: "wf_90ea70a0-432"})` 重放缓存补完对抗验证。**脚本未保留、不可重放（历史记录）**——该脚本从未入仓（`docs/audits/` 无此文件），缓存目录也已删除；如需补完 round18 对抗验证，须基于归档脚本（`docs/audits/claude_audit_round16.js` 为最新一份）重写等价脚本。
 
 **纪律澄清**：本项目 characterization 测试一律**断言正确行为**——现状因 bug 失败（红），修复后通过（绿）。原文档多处「现状能过、修完即红」口号语义有歧义，**一律以本句为准**。
 
@@ -515,7 +515,7 @@ class WingsSurgicalRollbackTest(unittest.TestCase):
 
 **已知项状态修正（非新发现，仅供文档对齐）**：
 
-- **A7 实际已修复**：`portfolio_margin_btc(limit_kind="reduce")` 确调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py:363-364`），`_force_reduce_margin` 用 reduce 档、`_apply_margin_controls` force-reduce 用 `reduce_limit`、gate 用 `new_risk_limit`（`strategy/tail_engine/manager.py`；原 `step3_substrat.py:196,232,616-633`，行号已迁移）。§19.3「A7 仍开（reduce_mm_pct_for 零调用）」与 §0.4 backlog 已**过时**，应改为已修。
+- **A7 实际已修复**：`portfolio_margin_btc(limit_kind="reduce")` 确调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py` 的 `portfolio_margin_btc`；本轮 grep 时位于 :182），`_force_reduce_margin` 用 reduce 档、`_apply_margin_controls` force-reduce 用 `reduce_limit`、gate 用 `new_risk_limit`（`strategy/tail_engine/manager.py`；原 `step3_substrat.py` 的 `196,232,616-633` 行，行号已迁移，以函数名定位）。§19.3「A7 仍开（reduce_mm_pct_for 零调用）」与 §0.4 backlog 已**过时**，应改为已修。
 - ~~**E1 force-reduce 时序半边仍开**（确认）~~ → **已修**（`2369580` 接线 `reduce_wings`，见 §0.18）：~~`_apply_margin_controls` 用「含对冲 MM」（primary/extra_longs wing 都计入）判定 force-reduce，真实「无对冲 MM」超 emergency 时仍可能漏触发~~（`strategy/tail_engine/manager.py` 的 `_apply_margin_controls`；原 `step3_substrat.py:616-626`，行号已迁移）。
 - **A6 分数张期权仍开**（**executor 半边已由 `47919ba` 修复**：`_order_plan` 按逐合约 `amount_step`/`quantity_increment` 向下量化，见 §0.18.2；剩 sizing 层 `min_contracts` 与整张约束统一）：`deribit/executor.py:197` `amount=abs(order_delta)` 未取整（**P0 后该行已量化**），IV 档位（0.25/0.5×）产生的分数张目标在实盘会被 Deribit 拒/错配；dry_run 不暴露。
 - **F3 / D4 / D5 / R1 / R2 / C-系列**：抽样复核均按 §0.11–§0.15 描述落地，无回归。
@@ -523,7 +523,7 @@ class WingsSurgicalRollbackTest(unittest.TestCase):
 **审计覆盖 / 未覆盖**：
 
 - 已覆盖（finder 成功或 solo 补审）：backtest-engine-deep、lot-conservation、strategy-rules-consistency、numerics-data-io、engineering-persistence、strategy-state-reconcile（solo，出 R18-1）、math-theory（solo，结论「数学正确，无新缺陷」——inverse BS 定价 `price_btc=(S·N(d1)−K·N(d2))/S` 正确、delta 一致用于 stress、`years_to_expiry` 整数 DTE 为已知轻微近似）、premium-tail-budget（solo，出 R18-2）、margin-risk-model（solo，E1 半边 + A7 已修）、live-execution-safety（solo，E1 半边/A6 仍开，D4/D5/F3 已修）。
-- 未覆盖（finder 429 + 主 Agent 未深挖的子项）：上述各维度的 verify 阶段未跑（`parallel` 用法 bug + 429）；速率重置后可用 `Workflow({scriptPath: ".../round18-adversarial-audit-wf_90ea70a0-432.js", resumeFromRunId: "wf_90ea70a0-432"})` 重放缓存补完——**但须先修脚本的 verify 阶段**（见下）。
+- 未覆盖（finder 429 + 主 Agent 未深挖的子项）：上述各维度的 verify 阶段未跑（`parallel` 用法 bug + 429）；速率重置后原计划用 `Workflow({scriptPath: ".../round18-adversarial-audit-wf_90ea70a0-432.js", resumeFromRunId: "wf_90ea70a0-432"})` 重放缓存补完，**并须先修脚本的 verify 阶段**（见下）——**脚本未保留、不可重放（历史记录）**，该路径仅存在于当时会话，仓库与 `docs/audits/` 均无此文件。
 
 **工作流脚本已知 bug（下次重跑前必须修）**：verify 阶段内层误用 `parallel([lens...], (l) => agent(...))`；`parallel` 只接受 thunk 数组，应改为 `parallel(lenses.map((l) => () => agent(l.prompt, {...})))`。finder 阶段（pipeline stage1）不受影响、缓存有效。
 
@@ -658,9 +658,28 @@ uv lock && uv sync --extra dev    # 移除 pyarrow/radon/mando/colorama
 uv build --wheel                  # 含 cot 入口；无 step3/旧 run_trade.py 泄漏
 ```
 
+#### 0.19.4 第二十二轮（2026-08-28）：剩余确认项收口（6 worker 并行，commit 1781f95）
+
+第一轮修复后剩余的中低优先项由 6 个文件域隔离 worker 并行完成（5 源/文档 + 1 测试收尾；测试数量 341→337，净 −4：删 amount_step 三层镜像 5 例中的 4 例+特有回退并入新锚、删 PMSemanticsTest 子集 1 例、新增 plan_rebalance 端到端锚 2 例）：
+
+- **deribit 执行层**：新建 `deribit/pricing.py`（select_tick/round_to_tick/build_limit_price）+ `deribit/orders_common.py`（make_order_label 锁死 16hex+64 截断契约 + slices 共享切分树）；executor/perp 双份取整与 label 收口，perp 限价模式 instrument 信息改实例缓存（每腿一次 API 调用降为一次）。label 逐字节、限价逐值、D2 跨档重选档全部 pin 验证通过。
+- **IO 耐久性**：新建 `io_durability.py`（atomic_replace + load_with_bak），execution/live_state 与 data/cache 协议骨架唯一化；`LiveExecutionState.version` 真正用于 v1→v2 键迁移；walk_forward 的 USD 三列内联公式收口到 `metrics.attach_usd_nav_from_columns`。
+- **strategy/models**：`_expiry_dte`→`dte_at`、fees`_as_date`→`coerce_date`（coerce_date 补齐 ISO 字符串分支）；报价刷新孪生体收口到 `wheel_ops._refresh_option_quote`；`tail_engine/__init__` 改 lazy `__getattr__`（import 包不再拉起 backtest.research.factors 重链）。
+- **配置**：`execution.dry_run` 退出 default.yaml；margin 三 legacy 别名读时弃用告警（模块级去重）；`signal.csv` 死链删；`factor_detail.csv` 改 `factor.write_detail_csv` 开关（默认关）。
+- **测试基建**：新建 `tests/conftest.py`（`make_rebalancer` 工厂 + `FakeDeribitRest` 六槽位共享桩 + `put_quote`/`on_grid`/`ZERO_COST_CFG`），收敛 20 处裸构造与高频 FakeRest；`test_live_execution_amount_step.py` 整删（镜像用例由 decomposed 层承接）；`TickTierCrossGridTest` 缩为最小接线版（红线：保留 get_instrument→_instrument_rules→plan_rebalance 的端到端 tick_size_steps 接线断言）。
+- **文档**：README×2 的 Tail 选择表与 P0-P3 模块表收敛为一句概述+指向 PROJECT_GUIDE §10.2/§12 的链接（GUIDE 为唯一事实源，§10.2 补缺失的「双边 short → Put+Call 双翼」行）；HANDOFF 失效 scriptPath/行号锚点修复（脚本归档路径、round18 标注不可重放、裸行号改函数名+模块）。
+
+```text
+.venv/bin/python -m pytest        # 337 passed
+.venv/bin/ruff check .            # All checks passed!
+run_all.py / run_walk_forward.py  # 冒烟 exit=0
+```
+
+**仍未解决 / 已知**：A6 后半（sizing 层 `min_contracts` 与整张约束统一）；A10–A13（低）；完整 live event-sourcing。
+
 ### 0.8 第十轮（2026-07-18）：对抗式深度审计第二轮 — 发现 B1/B2，确认 A1–A9 修复成立
 
-> **本轮只做审查、不改代码。** 8 维度对抗式审计工作流（`/.claude_audit_workflow.js`，每条 finding 3 视角 adversarial verifier + 综合阶段）。因账户 5 小时速率上限（**2026-07-18 19:28:56 重置**），只有 `margin-model` 维度跑完全流程；其余 7 维度的 finder/verifier 多数在 429 处失败，由主 Agent 用已加载上下文 **solo 补审 + 可达性 trace**。B1/B2 已在 §0.9 修复。
+> **本轮只做审查、不改代码。** 8 维度对抗式审计工作流（`.claude_audit_workflow.js`——当时在仓库根，现归档为 `docs/audits/claude_audit_workflow.js`；每条 finding 3 视角 adversarial verifier + 综合阶段）。因账户 5 小时速率上限（**2026-07-18 19:28:56 重置**），只有 `margin-model` 维度跑完全流程；其余 7 维度的 finder/verifier 多数在 429 处失败，由主 Agent 用已加载上下文 **solo 补审 + 可达性 trace**。B1/B2 已在 §0.9 修复。
 
 **审查范围**：lot 守恒、premium/tail 预算与回滚会计、保证金模型、到期/交割时序、执行依赖屏障、回测会计、策略规则一致性、实盘状态对账——重点质疑 A1–A9 修复代码本身是否引入回归。
 
@@ -695,7 +714,7 @@ uv build --wheel                  # 含 cot 入口；无 step3/旧 run_trade.py 
 - L3（low）：`_execute_live_target` 异常分支 `_actual_positions` 再失败时回退到陈旧 `actual`，partial 状态可能漏记已成交订单。
 - A6 / A10–A13 仍开（已知低）。
 
-**审计 backlog（速率重置后补完）**：7 个维度未完成对抗验证，可用 `Workflow({scriptPath: ".claude_audit_workflow.js", resumeFromRunId: "wf_0d274435-ad9"})` 重放缓存、只重跑失败部分。重点待覆盖：premium-tail 回滚会计（`_rollback_rejected_opens` 对称性更深查）、execution 屏障（`break on RuntimeError` 留下未对账订单）、strategy-rules（`_trim_wind_legs` + `_sell_drawdown_candidates` 同日 close/reopen，P1-4 是否仍存）、回测会计更深、settlement 双账本资金流。
+**审计 backlog（速率重置后补完）**：7 个维度未完成对抗验证，可用 `Workflow({scriptPath: "docs/audits/claude_audit_workflow.js", resumeFromRunId: "wf_0d274435-ad9"})` 尝试重放缓存、只重跑失败部分（脚本已归档至 `docs/audits/`；`wf_0d274435-ad9` 的缓存目录已不存在——须在原会话内续跑才有效，否则会从头执行全部 agent）。重点待覆盖：premium-tail 回滚会计（`_rollback_rejected_opens` 对称性更深查）、execution 屏障（`break on RuntimeError` 留下未对账订单）、strategy-rules（`_trim_wind_legs` + `_sell_drawdown_candidates` 同日 close/reopen，P1-4 是否仍存）、回测会计更深、settlement 双账本资金流。
 
 **建议实施顺序**（B1/B2/P0-5 MVP 已完成；E1 force-reduce 时序半边已在 `2369580` 修复，见 §0.18）：补完剩余 7 维度对抗审计 → A6 / A10–A13。
 
@@ -1835,7 +1854,7 @@ _manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策
 
 #### A7：`reduce_mm_pct_for` / `emergency_reduce_limit` — **已修**（§0.17 文档对齐）
 
-> 原第八轮描述「定义但从不调用」已过时。代码现状：`portfolio_margin_btc(limit_kind="reduce")` 调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py:363-364`）；`_force_reduce_margin` 与 `_apply_margin_controls` 的强平判定用 reduce 档、开仓门控仍用 `new_risk`（`strategy/tail_engine/manager.py`；原 `step3_substrat.py:193-196,231-233,616-633`，行号已迁移）。`emergency_reduce_limit` 旋钮生效。保留本节仅作历史记录。
+> 原第八轮描述「定义但从不调用」已过时。代码现状：`portfolio_margin_btc(limit_kind="reduce")` 调用 `mc.reduce_mm_pct_for(regime)`（`strategy/wheel.py` 的 `portfolio_margin_btc`；本轮 grep 时位于 :182）；`_force_reduce_margin` 与 `_apply_margin_controls` 的强平判定用 reduce 档、开仓门控仍用 `new_risk`（`strategy/tail_engine/manager.py`；原 `step3_substrat.py` 的 `193-196,231-233,616-633` 行，行号已迁移，以函数名定位）。`emergency_reduce_limit` 旋钮生效。保留本节仅作历史记录。
 
 ~~**涉及位置**：`models/margin.py:50-52`（`reduce_mm_pct_for` 定义）、`:30`/`config/schema.py:63`（`emergency_reduce_limit` 默认 1.0）；`strategy/tail_engine/manager.py` 的 `_force_reduce_margin`（原 `step3_substrat.py:192`，行号已迁移；当时用 `portfolio_margin_btc` → `max_mm_pct_for`，即开仓限额）。grep 确认 `reduce_mm_pct_for` 在非测试代码**零调用**。后果：strict 模式下 MM 一越过开仓限额（calm 10% / volatile 5%）就强平，**无视更宽的 `emergency_reduce_limit` 容忍带** → 波动期过早止损变现 + 透支 premium 池；用户调 `emergency_reduce_limit` 完全不生效。**修改要求**：force-reduce 判定改用 `reduce_mm_pct_for`（或在 `_force_reduce_margin` 与开仓门控间明确两段阈值）。~~
 

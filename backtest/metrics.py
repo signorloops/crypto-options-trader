@@ -87,10 +87,26 @@ def _sharpe(returns: pd.Series, *, periods_per_year: float = 365.0) -> float:
 def attach_usd_nav(pnl: pd.DataFrame, spot: pd.Series) -> pd.DataFrame:
     """在 BTC NAV 上附加 USD NAV（equity_btc × spot）。"""
     out = pnl.copy()
-    aligned = spot.reindex(out.index).ffill()
-    out["spot"] = aligned
-    out["equity_usd"] = out["equity_btc"] * aligned
-    if len(out) > 0 and out["equity_usd"].iloc[0] > 0:
+    out["spot"] = spot.reindex(out.index).ffill()
+    return attach_usd_nav_from_columns(out)
+
+
+def attach_usd_nav_from_columns(pnl: pd.DataFrame) -> pd.DataFrame:
+    """从已有 ``spot`` 列重算 USD 口径派生列（equity_usd / cumulative_return_usd /
+    strategy_return_usd），不做 reindex。
+
+    单一回测用 attach_usd_nav（需把外部 spot 序列对齐落列）；跨折链接后的
+    frame 已自带逐行 ``spot``（walk_forward._link_oos_equity），只欠派生列
+    重算——两处手写公式曾逐行重复，仅守卫风格不同（审计 duplication #9）。
+    """
+    out = pnl.copy()
+    if len(out) == 0:
+        out["equity_usd"] = pd.Series(dtype=float)
+        out["cumulative_return_usd"] = pd.Series(dtype=float)
+        out["strategy_return_usd"] = pd.Series(dtype=float)
+        return out
+    out["equity_usd"] = out["equity_btc"] * out["spot"]
+    if out["equity_usd"].iloc[0] > 0:
         out["cumulative_return_usd"] = out["equity_usd"] / out["equity_usd"].iloc[0] - 1.0
         out["strategy_return_usd"] = out["equity_usd"].pct_change().fillna(0.0)
     else:

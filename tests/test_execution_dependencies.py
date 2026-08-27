@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import unittest
 
+from conftest import FakeDeribitRest, make_rebalancer
+
 from deribit.executor import OptionsRebalancer
 from deribit.rest import TransientError
 
@@ -15,36 +17,12 @@ SHORT = "BTC-24JUL26-90000-P"
 
 
 def _rebalancer(rest, *, dry_run: bool = False, min_order_value: float = 0.0) -> OptionsRebalancer:
-    rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-    rebalancer.rest = rest
-    rebalancer.currency = "BTC"
-    rebalancer.dry_run = dry_run
-    rebalancer.order_type = "limit"
-    rebalancer.limit_offset_pct = 0.02
-    rebalancer.min_order_value = min_order_value
-    rebalancer.rebalance_threshold = 0.1
-    rebalancer.fill_timeout_seconds = 0.0
-    rebalancer.fill_poll_interval_seconds = 0.0
-    rebalancer.order_label_prefix = "test"
-    return rebalancer
+    return make_rebalancer(rest, dry_run=dry_run, min_order_value=min_order_value,
+                           order_label_prefix="test")
 
 
-class _BaseRest:
-    def private_get(self, method, params):
-        if method == "private/get_account_summary":
-            return {"equity": 1.0}
-        if method == "private/get_positions":
-            return []
-        if method == "private/get_open_orders_by_currency":
-            return []
-        if method == "private/get_open_orders_by_instrument":
-            return []
-        raise RuntimeError(method)
-
-    def public_get(self, method, params):
-        if method == "public/get_instrument":
-            return {"min_trade_amount": 0.1, "tick_size": 0.0005}
-        return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
+# 最小可用账户 + 期权合约信息（共享桩，见 conftest）
+_BaseRest = FakeDeribitRest
 
 
 class ExecutionDependencyTest(unittest.TestCase):
@@ -77,12 +55,10 @@ class ExecutionDependencyTest(unittest.TestCase):
     def test_min_value_skipped_hedge_blocks_dependent_short(self) -> None:
         class FakeRest(_BaseRest):
             def public_get(self, method, params):
-                if method == "public/get_instrument":
-                    return {"min_trade_amount": 0.1, "tick_size": 0.0005}
                 if params.get("instrument_name") == TAIL:
                     # 便宜保护腿：1 张名义 0.000025 BTC < min_order_value 0.001
                     return {"best_bid_price": 0.00002, "best_ask_price": 0.00003, "mark_price": 0.000025}
-                return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
+                return super().public_get(method, params)
 
         plan = _rebalancer(FakeRest(), dry_run=True, min_order_value=0.001).plan_rebalance(
             {TAIL: 1.0, SHORT: -1.0},

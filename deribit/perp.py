@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
-import math
-
+from deribit.orders_common import make_order_label, slices
+from deribit.pricing import DEFAULT_PERP_TICK, round_to_tick
 from deribit.rest import DeribitRest
 from execution.orders import reconcile_after_transient, wait_for_order_fill
 from models.perp import (
@@ -17,6 +16,11 @@ from models.perp import (
 
 
 class PerpExecutor:
+    # 限价模式取整所需的 instrument 信息在计划期取一次缓存到实例：
+    # 消除旧实现「每下一单都 public/get_instrument 取 tick_size」的 API 开销。
+    # 类级默认 None：绕过 __init__ 构造的实例（测试）也能安全惰性拉取。
+    _instrument_info: dict | None = None
+
     def __init__(self, rest: DeribitRest, symbol: str = PERP_INSTRUMENT, cfg: dict | None = None):
         self.rest = rest
         self.symbol = symbol
@@ -64,30 +68,15 @@ class PerpExecutor:
         )
         target_contracts = float(round(target_contracts))
         cur = float(round(cur))
-        delta = target_contracts - cur
-        if abs(delta) < 1.0:
+        # 共享切分树（orders_common.slices）：反转先平旧仓再开新仓 / 减仓 / 开仓，
+        # 与期权侧 OptionsRebalancer._order_slices 同一份逻辑。
+        slices_out = slices(cur, target_contracts, min_delta=1.0)
+        if not slices_out:
             return None
-        steps: list[dict] = []
-        if cur != 0 and target_contracts != 0 and cur * target_contracts < 0:
-            steps.append({
-                "action": "buy" if cur < 0 else "sell",
-                "amount": abs(cur),
-                "reduce_only": True,
-                "reason": "平旧仓",
-            })
-            steps.append({
-                "action": "buy" if target_contracts > 0 else "sell",
-                "amount": abs(target_contracts),
-                "reduce_only": False,
-                "reason": "开新仓",
-            })
-        else:
-            steps.append({
-                "action": "buy" if delta > 0 else "sell",
-                "amount": abs(delta),
-                "reduce_only": abs(target_contracts) < abs(cur),
-                "reason": "减仓" if abs(target_contracts) < abs(cur) else "开仓/加仓",
-            })
+        steps: list[dict] = [
+            {"action": action, "amount": amount, "reduce_only": reduce_only, "reason": tag}
+            for action, amount, reduce_only, tag in slices_out
+        ]
         target_btc = btc_exposure_from_contracts(target_contracts, spot, self.spec) if spot > 0 else 0.0
         return {
             "instrument": self.symbol,
@@ -250,29 +239,33 @@ class PerpExecutor:
         return params
 
     def _order_label(self, step: dict, plan: dict, index: int) -> str:
-        payload = (
-            f"{self.symbol}|{step['action']}|{step['amount']:.8f}|"
-            f"{plan['target_contracts']:.8f}|{index}"
+        # 对账关联键（orders_common.make_order_label 契约）：拼接顺序/格式勿改
+        return make_order_label(
+            self.order_label_prefix,
+            [self.symbol, step["action"], f"{step['amount']:.8f}",
+             f"{plan['target_contracts']:.8f}", str(index)],
         )
-        digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
-        return f"{self.order_label_prefix}-{digest}"[:64]
 
     def _round_price_to_tick(self, price: float, action: str) -> float:
-        info = self.rest.public_get(
-            "public/get_instrument",
-            {"instrument_name": self.symbol},
-        )
-        tick = float((info or {}).get("tick_size", 0.5))
-        if tick <= 0:
-            return round(price, 8)
-        units = price / tick
         # 方向感知：买单向上取整（积极跨价确保成交），卖单向下取整，
-        # 与 OptionsRebalancer._round_price 一致，避免买单被向下取整后低于
-        # 预期偏移而被动挂单、超时不成交。
-        rounded = math.ceil(units - 1e-12) if action == "buy" else math.floor(units + 1e-12)
-        return round(max(rounded * tick, tick), 8)
+        # 与期权侧同一实现（deribit/pricing.round_to_tick），避免买单被向下取整
+        # 后低于预期偏移而被动挂单、超时不成交。
+        return round(
+            round_to_tick(
+                price,
+                float((self._fetch_instrument_info() or {}).get("tick_size", DEFAULT_PERP_TICK)),
+                action,
+            ),
+            8,
+        )
 
     def _limit_price(self, action: str, offset: float) -> float | None:
+        """限价参考价：ask（buy）/bid（sell），缺簿回退 mark/index。
+
+        tick 对齐与方向取整在 _order_params 里走共享 round_to_tick（永续不分档：
+        get_instrument 无 tick_size_steps，select_tick 恒返回基础 tick，与期权
+        自洽重选档路径同源、行为单趟等价）。
+        """
         ticker = self.rest.public_get("public/ticker", {"instrument_name": self.symbol})
         bid = ticker.get("best_bid_price")
         ask = ticker.get("best_ask_price")
@@ -282,6 +275,21 @@ class PerpExecutor:
             return float(base) * (1.0 + offset) if base else None
         base = bid or mark
         return float(base) * (1.0 - offset) if base else None
+
+    def _fetch_instrument_info(self) -> dict:
+        """public/get_instrument 载荷，实例级缓存一次（限价模式不再每单一查）。
+
+        缓存仅服务取整用的 tick_size；合约规格一致性校验仍走 fetch_spec_from_api
+        （每次 execute_plan 实时拉取，防止交易所改规格后本地失配下单）。
+        查询失败原样上抛（fail-closed，与重构前逐单查询的失败语义一致），
+        只有成功结果才进缓存。
+        """
+        if self._instrument_info is None:
+            self._instrument_info = self.rest.public_get(
+                "public/get_instrument",
+                {"instrument_name": self.symbol},
+            ) or {}
+        return self._instrument_info
 
     def fetch_spec_from_api(self) -> InversePerpSpec:
         info = self.rest.public_get("public/get_instrument", {"instrument_name": self.symbol})

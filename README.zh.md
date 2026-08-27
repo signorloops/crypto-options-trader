@@ -25,14 +25,7 @@
 
 ## 尾部 Call vs Put 怎么选？
 
-| 持仓 | 买 | 原因 |
-|------|-----|------|
-| 卖 Put（Wheel） | **Put** | 对冲下行；**长 Put 降低卖 Put 保证金** |
-| 多 Perp | **Put** | 对冲崩盘 |
-| Perp + 卖 Call | **Put** | 上行被 Call 封顶，仍防下行 |
-| 纯裸卖 Call、无 Perp | Call | 防无限上行（本系统少见） |
-
-**你的场景**：卖 Put 时用**远期 Put 套保压保证金** → 默认且优先买 **Put**。
+默认且优先买 **Put**：远期长 Put 既对冲下行，**又能折扣卖 Put 保证金**（`tail_mm_offset`）；双边都卖时 Put/Call 双翼齐买，只有纯裸卖 Call、无 Perp 时才单买 Call（本系统少见）。逐持仓的完整选型表见 [docs/PROJECT_GUIDE.md § 10.2](docs/PROJECT_GUIDE.md#102-尾部选型strategytailpy)。
 
 ## Wheel 四阶段
 
@@ -72,15 +65,7 @@
 
 ## 笔记落地功能（options-trading-2024）
 
-| 优先级 | 模块 | 作用 |
-|--------|------|------|
-| P0 | `deribit/portfolio_margin.py` | 实盘 `simulate_portfolio`；离线 ITM Put≈-F 备兑 MM |
-| P1 | `strategy/iv_sizing.py` | IV 30/50/80/250% 档位调节张数 |
-| P1 | `strategy/trend.py` | 波动单边时平逆风 Put/Call |
-| P2 | `strategy/vol_attribute.py` | 短 RV 高→偏日权，低→偏周期权 |
-| P2 | `strategy/carcass.py` | 高 IV + 薄盘口 → 捡尸体模式 |
-| P3 | `strategy/rollover.py` | 尾部滚动：盘口/定价/资金三判断 |
-| P3 | `strategy/drawdown_puts.py` | 下跌分批卖 Put：7→3→2→1 天 |
+七个子策略模块按 P0–P3 优先级接入——实盘 PM simulate（P0）、IV 档位定仓与逆风减腿（P1）、tenor 偏好与捡尸体（P2）、尾部滚动与下跌分批（P3）。权威的模块/触发条件表见 [docs/PROJECT_GUIDE.md § 12](docs/PROJECT_GUIDE.md#12-子策略模块笔记落地)。
 
 ## 尾部规则
 

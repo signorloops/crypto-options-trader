@@ -5,6 +5,8 @@ import hmac
 import unittest
 from unittest.mock import patch
 
+from conftest import FakeDeribitRest, make_rebalancer
+
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import (
@@ -24,34 +26,18 @@ class DeribitExecutionTest(unittest.TestCase):
             def private_get(self, method, params):
                 raise RuntimeError("boom")
 
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.dry_run = False
-        rebalancer.rest = FailingRest()
-        rebalancer.currency = "BTC"
+        rebalancer = make_rebalancer(FailingRest())
 
         with self.assertRaisesRegex(RuntimeError, "boom"):
             rebalancer.execute_rebalance({"BTC-260101-100000-P": -1.0})
 
     def test_options_rebalancer_splits_reversal_close_before_open(self) -> None:
-        class FakeRest:
-            def private_get(self, method, params):
-                if method == "private/get_account_summary":
-                    return {"equity": 1, "balance": 1, "available_funds": 1, "maintenance_margin": 0, "initial_margin": 0}
-                if method == "private/get_positions":
-                    return [{"instrument_name": "BTC-260101-100000-P", "size": -2.0}]
-                raise RuntimeError(method)
-
-            def public_get(self, method, params):
-                return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
-
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = FakeRest()
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = True
-        rebalancer.order_type = "limit"
-        rebalancer.limit_offset_pct = 0.02
-        rebalancer.min_order_value = 0.0
-        rebalancer.rebalance_threshold = 0.0
+        # 目标 -2 → +1 反转：先平旧仓 2 张（reduce_only）再开新仓 1 张
+        rebalancer = make_rebalancer(
+            FakeDeribitRest(positions=[{"instrument_name": "BTC-260101-100000-P", "size": -2.0}]),
+            dry_run=True,
+            rebalance_threshold=0.0,
+        )
 
         result = rebalancer.plan_rebalance({"BTC-260101-100000-P": 1.0})
 
@@ -172,36 +158,18 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertIs(rest.params["add_positions"], False)
 
     def test_options_rebalancer_does_not_treat_open_order_as_filled(self) -> None:
-        class FakeRest:
+        class FillThenOpenRest(FakeDeribitRest):
+            def __init__(self):
+                self.sold = False
+
             def private_get(self, method, params):
-                if method == "private/get_account_summary":
-                    return {"equity": 1.0}
-                if method == "private/get_positions":
-                    return []
-                if method == "private/get_open_orders_by_currency":
-                    return []
                 if method == "private/sell":
                     return {"order": {"order_id": "open-1", "order_state": "open"}}
                 if method == "private/cancel":
                     return {"order_id": "open-1"}
-                raise RuntimeError(method)
+                return super().private_get(method, params)
 
-            def public_get(self, method, params):
-                if method == "public/get_instrument":
-                    return {"min_trade_amount": 0.1, "tick_size": 0.0005}
-                return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
-
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = FakeRest()
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = False
-        rebalancer.order_type = "limit"
-        rebalancer.limit_offset_pct = 0.02
-        rebalancer.min_order_value = 0.0
-        rebalancer.rebalance_threshold = 0.1
-        rebalancer.fill_timeout_seconds = 0.0
-        rebalancer.fill_poll_interval_seconds = 0.0
-        rebalancer.order_label_prefix = "test"
+        rebalancer = make_rebalancer(FillThenOpenRest())
 
         result = rebalancer.execute_rebalance({"BTC-260731-90000-P": -1.0})
 
@@ -209,21 +177,10 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertTrue(any("未成交" in message for message in result.messages))
 
     def test_options_rebalancer_blocks_pending_order_even_when_target_matches(self) -> None:
-        class FakeRest:
-            def private_get(self, method, params):
-                if method == "private/get_account_summary":
-                    return {"equity": 1.0}
-                if method == "private/get_positions":
-                    return []
-                if method == "private/get_open_orders_by_currency":
-                    return [{"order_id": "pending-1", "instrument_name": "BTC-260731-90000-P"}]
-                raise RuntimeError(method)
-
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = FakeRest()
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = False
-        rebalancer.rebalance_threshold = 0.1
+        rebalancer = make_rebalancer(
+            FakeDeribitRest(open_orders_by_currency=[{"order_id": "pending-1",
+                                                       "instrument_name": "BTC-260731-90000-P"}]),
+        )
 
         result = rebalancer.execute_rebalance({})
 
@@ -231,20 +188,12 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertTrue(any("pending-1" in message for message in result.messages))
 
     def test_options_rebalancer_records_fill_and_reconciles_final_position(self) -> None:
-        class FakeRest:
+        class FillRest(FakeDeribitRest):
             def __init__(self):
+                super().__init__()
                 self.sold = False
 
             def private_get(self, method, params):
-                if method == "private/get_account_summary":
-                    return {"equity": 1.0}
-                if method == "private/get_positions":
-                    return (
-                        [{"instrument_name": "BTC-260731-90000-P", "size": -1.0}]
-                        if self.sold else []
-                    )
-                if method == "private/get_open_orders_by_currency":
-                    return []
                 if method == "private/sell":
                     self.sold = True
                     return {"order": {
@@ -253,24 +202,12 @@ class DeribitExecutionTest(unittest.TestCase):
                         "filled_amount": 1.0,
                         "average_price": 0.049,
                     }}
-                raise RuntimeError(method)
+                # 成交后 get_positions 返回 -1 张（对账以交易所确认为准）
+                if method == "private/get_positions" and self.sold:
+                    return [{"instrument_name": "BTC-260731-90000-P", "size": -1.0}]
+                return super().private_get(method, params)
 
-            def public_get(self, method, params):
-                if method == "public/get_instrument":
-                    return {"min_trade_amount": 0.1, "tick_size": 0.0005}
-                return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
-
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = FakeRest()
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = False
-        rebalancer.order_type = "limit"
-        rebalancer.limit_offset_pct = 0.02
-        rebalancer.min_order_value = 0.0
-        rebalancer.rebalance_threshold = 0.1
-        rebalancer.fill_timeout_seconds = 0.0
-        rebalancer.fill_poll_interval_seconds = 0.0
-        rebalancer.order_label_prefix = "test"
+        rebalancer = make_rebalancer(FillRest())
 
         result = rebalancer.execute_rebalance({"BTC-260731-90000-P": -1.0})
 
@@ -280,31 +217,13 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertEqual(result.confirmed_orders[0]["average_price"], 0.049)
 
     def test_options_rebalancer_orders_risk_reduction_and_hedges_first(self) -> None:
-        class FakeRest:
-            def private_get(self, method, params):
-                if method == "private/get_account_summary":
-                    return {"equity": 1.0}
-                if method == "private/get_positions":
-                    return [
-                        {"instrument_name": "OLD-LONG", "size": 1.0},
-                        {"instrument_name": "OLD-SHORT", "size": -1.0},
-                    ]
-                raise RuntimeError(method)
-
-            def public_get(self, method, params):
-                if method == "public/get_instrument":
-                    return {"min_trade_amount": 0.1, "tick_size": 0.0005}
-                return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
-
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = FakeRest()
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = True
-        rebalancer.order_type = "limit"
-        rebalancer.limit_offset_pct = 0.02
-        rebalancer.min_order_value = 0.0
-        rebalancer.rebalance_threshold = 0.1
-        rebalancer.order_label_prefix = "test"
+        rebalancer = make_rebalancer(
+            FakeDeribitRest(positions=[
+                {"instrument_name": "OLD-LONG", "size": 1.0},
+                {"instrument_name": "OLD-SHORT", "size": -1.0},
+            ]),
+            dry_run=True,
+        )
 
         result = rebalancer.plan_rebalance({"NEW-LONG": 1.0, "NEW-SHORT": -1.0})
 
@@ -390,28 +309,12 @@ class DeribitExecutionTest(unittest.TestCase):
     def test_options_rebalancer_limit_price_is_marketable_on_wide_spread(self) -> None:
         # 宽价差 OTM 期权（Wheel 核心产品）：限价必须可成交——卖 ≤ best_bid、买 ≥ best_ask。
         # 旧实现用 mid±offset 会让限价静默挂在簿内、15s 超时取消、整轮调仓 break。
-        class FakeRest:
-            def private_get(self, method, params):
-                if method == "private/get_account_summary":
-                    return {"equity": 1.0}
-                if method == "private/get_positions":
-                    return []
-                raise RuntimeError(method)
-
-            def public_get(self, method, params):
-                if method == "public/get_instrument":
-                    return {"min_trade_amount": 0.1, "tick_size": 0.0005}
-                return {"best_bid_price": 0.0040, "best_ask_price": 0.0060, "mark_price": 0.0050}
-
-        rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-        rebalancer.rest = FakeRest()
-        rebalancer.currency = "BTC"
-        rebalancer.dry_run = True
-        rebalancer.order_type = "limit"
-        rebalancer.limit_offset_pct = 0.02
-        rebalancer.min_order_value = 0.0
-        rebalancer.rebalance_threshold = 0.0
-        rebalancer.order_label_prefix = "test"
+        rebalancer = make_rebalancer(
+            FakeDeribitRest(book={"best_bid_price": 0.0040, "best_ask_price": 0.0060,
+                                  "mark_price": 0.0050}),
+            dry_run=True,
+            rebalance_threshold=0.0,
+        )
 
         sell_plan = rebalancer.plan_rebalance({"BTC-260717-80000-P": -1.0})
         buy_plan = rebalancer.plan_rebalance({"BTC-260717-120000-C": 1.0})

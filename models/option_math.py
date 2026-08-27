@@ -73,15 +73,21 @@ def parse_option_symbol(symbol: str) -> ParsedOptionSymbol | None:
 
 
 def coerce_date(value: Any) -> date:
+    """任意日期载体 → date。项目内唯一的日期归一化出口（models/fees 的
+    _as_date 已并入：ISO 字符串分支由 fromisoformat 承担，Py≥3.11 同时
+    接受 YYYY-MM-DD 与紧凑 YYYYMMDD；.date() 调用失败时回落字符串解析）。"""
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
         return value
     if hasattr(value, "to_pydatetime"):
         return value.to_pydatetime().date()
-    if hasattr(value, "date"):
-        return value.date()
-    return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    if hasattr(value, "date") and callable(value.date):
+        try:
+            return value.date()
+        except TypeError:
+            pass
+    return date.fromisoformat(str(value)[:10])
 
 
 def expiry_date(expiry_str: str) -> date:

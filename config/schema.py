@@ -40,6 +40,9 @@ SCHEMA: dict[str, dict[str, str]] = {
         "volatile_iv_rank": "bounded",
         "volatile_iv_jump": "nonnegative",
         "volatile_daily_move": "nonnegative",
+        # 人工审计产物开关：true 时 step2 落盘 output/factor/factor_detail.csv
+        #（无程序化读者，默认关闭避免每次全量重跑都写盘）。
+        "write_detail_csv": "bool",
     },
     "account": {
         "equity_btc": "positive",
@@ -102,6 +105,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         "max_negative_premium_btc": "nonnegative",
     },
     "execution": {
+        # legacy：值由 CLI 无条件钉死（--plan→True / --execute→False，审计 P1-9 防
+        # 误降级），default.yaml 不再配此键；仅兜底/外部旧 yaml 兼容保留注册。
         "dry_run": "bool",
         "order_type": "choice:limit,market",
         "limit_offset_pct": "pct_lt1",

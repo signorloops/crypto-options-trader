@@ -13,12 +13,16 @@ wheel.py 模块级 import wheel_lifecycle（生命周期结算/日权止盈）�
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from models.option_math import black_scholes_delta, theoretical_mark_btc, years_to_expiry
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.lots import OPTION_CONTRACT_SIZE_BTC, release_call_cover
 
 if TYPE_CHECKING:
+    import pandas as pd
+
     from strategy.wheel import ShortLeg, WheelState
 
 def _quote_from_snap(snap: OptionChainSnapshot, symbol: str) -> OptionQuote | None:
@@ -26,6 +30,35 @@ def _quote_from_snap(snap: OptionChainSnapshot, symbol: str) -> OptionQuote | No
         if q.raw_symbol == symbol:
             return q
     return None
+
+def _refresh_option_quote(
+    quote: OptionQuote,
+    snap: OptionChainSnapshot,
+    spot: float,
+    date: pd.Timestamp,
+) -> OptionQuote:
+    """行情缺失时的单腿重估：快照优先，回落理论 mark + BS delta。
+
+    wheel._refresh_short_quotes（整仓循环）与 tail_engine 的 wing 刷新共用的
+    单一实现；delta 用 quote.option_type（ShortLeg 构造时与 leg.option_type 恒一致）。
+    """
+    current = _quote_from_snap(snap, quote.raw_symbol)
+    if current is not None:
+        return current
+    iv = quote.mark_iv or 0.50
+    return replace(
+        quote,
+        mark_price=theoretical_mark_btc(quote.raw_symbol, spot, date, iv),
+        delta=black_scholes_delta(
+            spot,
+            quote.strike,
+            years_to_expiry(quote.expiry_str, date),
+            iv,
+            quote.option_type,
+        ),
+        index_price=spot,
+        timestamp=snap.timestamp,
+    )
 
 def _remove_leg(st: WheelState, leg: ShortLeg) -> None:
     # OTM/主动平仓的 short Call 只释放 lot allocation；ITM 关仓另见 settlement。

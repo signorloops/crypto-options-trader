@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
-from datetime import datetime
 
 import pandas as pd
 
@@ -12,16 +10,15 @@ from accounting.ledger import Ledger
 from accounting.premium import premium_events_from_pool_entries
 from models.instruments import PERP_COL
 from models.option_math import (
-    black_scholes_delta,
+    dte_at,
     is_after_expiry,
     option_payoff_btc,
     theoretical_mark_btc,
-    years_to_expiry,
 )
 from models.symbols import OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.tail import TailConfig
-from strategy.wheel_ops import _quote_from_snap
+from strategy.wheel_ops import _quote_from_snap, _refresh_option_quote  # noqa: F401 — re-export（orchestrator 经 helpers 引用）
 
 logger = logging.getLogger(__name__)
 
@@ -44,34 +41,9 @@ def _tail_config(cfg: dict) -> TailConfig:
     )
 
 
-def _expiry_dte(expiry_str: str, date: pd.Timestamp) -> int:
-    exp = datetime.strptime(expiry_str, "%Y%m%d").date()
-    return max((exp - date.date()).days, 0)
-
-
-def _refresh_option_quote(
-    quote: OptionQuote,
-    snap,
-    spot: float,
-    date: pd.Timestamp,
-) -> OptionQuote:
-    current = _quote_from_snap(snap, quote.raw_symbol)
-    if current is not None:
-        return current
-    iv = quote.mark_iv or 0.50
-    return replace(
-        quote,
-        mark_price=theoretical_mark_btc(quote.raw_symbol, spot, date, iv),
-        delta=black_scholes_delta(
-            spot,
-            quote.strike,
-            years_to_expiry(quote.expiry_str, date),
-            iv,
-            quote.option_type,
-        ),
-        index_price=spot,
-        timestamp=snap.timestamp,
-    )
+# dte 语义统一走 models.option_math.dte_at（含 normalize_expiry，兼容全部到期编码）；
+# 旧本地副本 _expiry_dte 已删除（审计 dead-strategy #6）。
+_expiry_dte = dte_at
 
 
 def _tail_value_btc(tail: OptionQuote, snap, spot: float, date: pd.Timestamp, contracts: float) -> float:

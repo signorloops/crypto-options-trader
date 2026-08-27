@@ -520,14 +520,15 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 ### 10.2 尾部选型（`strategy/tail.py`）
 
-默认买 **Put**：
+默认买 **Put**（`choose_tail_side`）：
 
 | 持仓 | 尾部 |
 |------|------|
+| 双边 short Put+Call | Put+Call（两侧尾部均需匹配） |
 | 卖 Put | Put（压 MM + 防下行） |
 | 多 Perp | Put |
 | Perp + Covered Call | Put（上行被 Call 封顶，仍防崩盘） |
-| 纯裸卖 Call | Call（本系统极少） |
+| 纯裸卖 Call（无 Perp） | Call（本系统极少） |
 
 选合约：`pick_tail_leg` → DTE ≈ `far_dte`（60），Delta ≈ `put_delta`（0.12）。
 

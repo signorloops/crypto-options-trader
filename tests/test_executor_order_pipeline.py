@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import unittest
 
+from conftest import FakeDeribitRest, make_rebalancer
+
 from deribit.executor import OptionsRebalancer, OrderOutcome, OrderPlan, RebalanceResult
 from deribit.rest import TransientError
 from execution.orders import OrderNotConfirmed
@@ -20,18 +22,8 @@ SHORT = "BTC-24JUL26-90000-P"
 
 
 def _rebalancer(rest) -> OptionsRebalancer:
-    rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-    rebalancer.rest = rest
-    rebalancer.currency = "BTC"
-    rebalancer.dry_run = False
-    rebalancer.order_type = "limit"
-    rebalancer.limit_offset_pct = 0.02
-    rebalancer.min_order_value = 0.0
-    rebalancer.rebalance_threshold = 0.1
-    rebalancer.fill_timeout_seconds = 0.0
-    rebalancer.fill_poll_interval_seconds = 0.0
-    rebalancer.order_label_prefix = "test"
-    return rebalancer
+    # label 前缀 "test"：下方用例 pin 的 label "test-abc" 依赖它
+    return make_rebalancer(rest, order_label_prefix="test")
 
 
 def _order(**overrides) -> OrderPlan:
@@ -60,16 +52,8 @@ def _plan(orders: list[OrderPlan] | None = None) -> RebalanceResult:
     )
 
 
-class _BaseRest:
-    """默认按最小可用账户响应；private 下单抛 RuntimeError 兜底。"""
-
-    def private_get(self, method, params):
-        if method == "private/get_open_orders_by_instrument":
-            return []
-        raise RuntimeError(method)
-
-    def public_get(self, method, params):
-        return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
+# 默认按最小可用账户响应；private 下单抛 RuntimeError 兜底（共享桩，见 conftest）
+_BaseRest = FakeDeribitRest
 
 
 class _FilledRest(_BaseRest):

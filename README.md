@@ -26,14 +26,7 @@
 
 ## Tail call vs put — how to choose?
 
-| Position | Buy | Why |
-|----------|-----|-----|
-| Short put (Wheel) | **Put** | Hedges the downside; **a long put reduces short-put margin** |
-| Long perp | **Put** | Hedges a crash |
-| Perp + short call | **Put** | Upside capped by the call, still protect the downside |
-| Naked short call, no perp | Call | Protect unlimited upside (rare in this system) |
-
-**Your scenario**: when shorting puts, use **far-dated put hedges to compress margin** → default and preferred is buying **puts**.
+Default and preferred is buying **puts**: a long far-dated put hedges the downside **and** discounts the short-put margin (`tail_mm_offset`); when shorts span both sides, both wings are bought, and a call-only hedge occurs just for a naked short call with no perp (rare in this system). The full position-by-position selection table lives in [docs/PROJECT_GUIDE.md § 10.2](docs/PROJECT_GUIDE.md#102-尾部选型strategytailpy).
 
 ## Wheel four phases
 
@@ -73,15 +66,7 @@ In high volatility, sell both sides (short strangle) — when Vega lifts, daily 
 
 ## Notebook-derived features (options-trading-2024)
 
-| Priority | Module | Purpose |
-|----------|--------|---------|
-| P0 | `deribit/portfolio_margin.py` | Live `simulate_portfolio`; offline ITM Put≈-F covered MM |
-| P1 | `strategy/iv_sizing.py` | IV 30/50/80/250% bands adjust contract count |
-| P1 | `strategy/trend.py` | Close against-trend puts/calls when volatility is one-sided |
-| P2 | `strategy/vol_attribute.py` | Short RV high → prefer dailies, low → prefer weeklies |
-| P2 | `strategy/carcass.py` | High IV + thin book → carcass mode |
-| P3 | `strategy/rollover.py` | Tail roll: book / pricing / funding three-way check |
-| P3 | `strategy/drawdown_puts.py` | Ladder put sells on drawdown: 7→3→2→1 day |
+Seven sub-strategy modules are integrated by P0–P3 priority — live PM simulate (P0), IV-band sizing and trend trimming (P1), tenor preference and carcass mode (P2), tail roll and drawdown laddering (P3). The authoritative module/trigger table lives in [docs/PROJECT_GUIDE.md § 12](docs/PROJECT_GUIDE.md#12-子策略模块笔记落地).
 
 ## Tail rules
 

@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
+from conftest import ZERO_COST_CFG
 
 from accounting.ledger import EventType
 from backtest.engine import BacktestEngine
@@ -26,17 +27,6 @@ from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.actions import StrategyActionType
 from strategy.calendar import pick_sell_leg
 from strategy.wheel import ShortLeg, WheelConfig, WheelPhase, WheelState, run_wheel_day
-
-ZERO_COST_CFG = {
-    "account": {"equity_btc": 1.0},
-    "perp": {"contract_size_usd": 10.0, "settle_ccy": "BTC"},
-    "deribit": {"perp_symbol": "BTC-PERPETUAL"},
-    "backtest": {
-        "option_fee_btc_per_contract": 0.0,
-        "option_slippage_pct": 0.0,
-        "perp_funding_rate_daily": 0.0,
-    },
-}
 
 EXPIRY_SYMBOL = "BTC-260102-100000-P"  # 2026-01-02 08:00 UTC 到期
 

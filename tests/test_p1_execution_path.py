@@ -5,6 +5,8 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from conftest import FakeDeribitRest, make_rebalancer
+
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from deribit.rest import ApiError, AuthError, DeribitRest
@@ -12,22 +14,16 @@ from models.perp import InversePerpSpec
 
 # ---------- P1-6: ApiError break 不再连累减仓腿 ----------
 
-class _MultiLegRest:
+class _MultiLegRest(FakeDeribitRest):
     def __init__(self):
+        super().__init__(positions=[
+            {"instrument_name": "BTC-260101-90000-P", "size": -0.5},
+            {"instrument_name": "BTC-260101-80000-P", "size": -0.3},
+        ])
         self.placed = []
         self._fail_first_close = False
 
     def private_get(self, method, params):
-        if method == "private/get_account_summary":
-            return {"equity": 1, "balance": 1, "available_funds": 1,
-                    "maintenance_margin": 0, "initial_margin": 0}
-        if method == "private/get_positions":
-            return [
-                {"instrument_name": "BTC-260101-90000-P", "size": -0.5},
-                {"instrument_name": "BTC-260101-80000-P", "size": -0.3},
-            ]
-        if method == "private/get_open_orders_by_currency":
-            return []
         if method in ("private/buy", "private/sell"):
             self.placed.append((method, params["instrument_name"], params["amount"]))
             # 平空单走 private/buy（审计复核：原钩子拦 sell 永不触发，恒真测试）
@@ -38,29 +34,13 @@ class _MultiLegRest:
                               "filled_amount": params["amount"], "average_price": 0.05}}
         if method == "private/get_user_trades_by_order":
             return [{"fee": 0.0, "order_id": params.get("order_id")}]
-        raise RuntimeError(method)
-
-    def public_get(self, method, params):
-        if method == "public/get_instrument":
-            return {"min_trade_amount": 0.1, "tick_size": 0.0005}
-        return {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
+        return super().private_get(method, params)
 
 
 def _rebalancer(rest) -> OptionsRebalancer:
-    r = OptionsRebalancer.__new__(OptionsRebalancer)
-    r.rest = rest
-    r.currency = "BTC"
-    r.dry_run = False
-    r.order_type = "limit"
-    r.limit_offset_pct = 0.02
-    r.min_order_value = 0.0
-    r.rebalance_threshold = 0.0
-    r.order_label_prefix = "cot"
-    r.fill_timeout_seconds = 0.01
-    r.fill_poll_interval_seconds = 0.001
-    from models.fees import FeeSchedule
-    r._fee_schedule = FeeSchedule.from_config(None)
-    return r
+    return make_rebalancer(
+        rest, rebalance_threshold=0.0, fill_timeout_seconds=0.01, fill_poll_interval_seconds=0.001,
+    )
 
 
 class ReduceLegsContinueOnApiErrorTest(unittest.TestCase):

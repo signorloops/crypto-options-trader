@@ -7,12 +7,25 @@ Deribit 保证金估算（Portfolio Margin 近似）
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 from models.option_math import expiry_date, option_payoff_btc
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, perp_pnl_btc
 from models.symbols import OptionQuote
+
+logger = logging.getLogger(__name__)
+
+# legacy 别名去重：每次 margin_config_from_dict 都会触发 fallback 读取，不去重会在
+# 日频/回测循环里刷屏。同一别名整个进程只告警一次。
+_WARNED_LEGACY_KEYS: set[str] = set()
+
+
+def _warn_legacy_key(legacy_path: str, new_path: str) -> None:
+    if legacy_path not in _WARNED_LEGACY_KEYS:
+        _WARNED_LEGACY_KEYS.add(legacy_path)
+        logger.warning("配置键 %s 已弃用，请改用 %s（本进程仅提示一次）", legacy_path, new_path)
 
 # 交接文档 §9 Phase 4 场景集（spot 维）；vol/time/skew 后续可扩展。
 # -0.75/-0.90 两档必须保留：inverse 短 Put 的 BTC 负债按 (K−S)/S 随 1/S 发散，
@@ -68,8 +81,14 @@ def margin_config_from_dict(cfg: dict) -> MarginConfig:
     m = cfg.get("margin", {})
     a = cfg.get("account", {})
     w = cfg.get("wheel", {})
+    # legacy 别名：仅作旧 account.yaml 的默认值来源，读到即打点提示新键名（不删，
+    # 外部配置仍可跑）；仓库内 default.yaml / account.example.yaml 均未提供这些键。
+    if "max_mm_pct" in m:
+        _warn_legacy_key("margin.max_mm_pct", "margin.max_mm_pct_calm")
     calm = m.get("max_mm_pct_calm", m.get("max_mm_pct", 0.10))
     volatile = m.get("max_mm_pct_volatile", 0.30)
+    if "contracts" in w and "contracts_per_leg" not in m:
+        _warn_legacy_key("wheel.contracts", "margin.contracts_per_leg")
     return MarginConfig(
         equity_btc=a.get("equity_btc", 1.0),
         max_mm_pct_calm=calm,
@@ -502,11 +521,9 @@ def size_short_leg(
         unit_span = _short_option_stress_mm(quote, spot, 1.0, mc, shorts=trial)
 
     # 边际风险 = span 线性 + shock/floor 在「当前 → 目标张数」区间上的平均斜率。
-    # 不能在 min_contracts 粒度采样：floor 是分段线性、拐点在 cover 耗尽处——
-    # tail_contracts ≥ sample 但 < target 时，[0, sample] 全落在 covered 段
-    # （斜率 width/S_min），会漏掉拐点后的 uncovered 斜率 K/S_min（对抗复审 P0-1
-    # 复现：wing 0.1 张 + short 95k 目标 1.0 张，按 sample 采样放行 0.2 张，
-    # 实际组合 MM=1.0 超 new_risk 上限 10 倍）。
+    # 探测点必须取 target 而非 min_contracts：floor 分段线性、kink 在 cover 耗尽处，
+    # 细粒度采样会漏掉拐点后的 uncovered 陡段（对抗复审 P0-1，复现数字见
+    # docs/design/deep-crash-margin-floor.md §D-5）。
     target = mc.contracts_per_leg * iv_multiplier
     probe = max(target, max(mc.min_contracts, 1e-9))
     unit_shock = max(
@@ -526,12 +543,10 @@ def size_short_leg(
         return 0.0
     max_by_margin = headroom / unit_mm
     size = min(target, max_by_margin)
-    # 凸性校准：shock/floor 含 max 截断，斜率沿加仓路径递增（cover 耗尽后
-    #  uncovered 段更陡）。平均斜率仍可能高估可开数量——二分收缩到「开仓后
-    #  总 MM ≤ 上限」的最大可行张数，保证门控承诺不被近似打破。
-    #  上限用 effective_mm_cap_for（max(new_risk, emergency)）而非单独 new_risk：
-    #  避免「new_risk 通过但 emergency 不通过」的「允许开仓但立即强平」逻辑漏洞
-    #  （设计审查 finding #3）。
+    # 凸性校准：shock/floor 斜率沿加仓路径递增，平均斜率仍可能高估可开数量——
+    # 二分收缩到「开仓后总 MM ≤ cap」的最大可行张数（上限含 emergency，防
+    # 「允许开仓但立即强平」，设计审查 finding #3）。论证与回归用例见
+    # docs/design/deep-crash-margin-floor.md §D-5。
     cap = (mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc) * mc.effective_mm_cap_for(regime)
     if size > 0 and cap > 0:
         lo, hi = 0.0, size

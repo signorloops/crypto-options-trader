@@ -13,24 +13,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 from typing import Any
 
-
-def _as_date(value: Any) -> date:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    if hasattr(value, "to_pydatetime"):
-        return value.to_pydatetime().date()
-    if hasattr(value, "date") and callable(value.date):
-        try:
-            return value.date()
-        except TypeError:
-            pass
-    text = str(value)[:10]
-    return date.fromisoformat(text)
+from models.option_math import coerce_date
 
 
 @dataclass(frozen=True)
@@ -81,7 +67,7 @@ class FeeSchedule:
         return cls(tiers=(base,))
 
     def tier_for(self, as_of: Any) -> FeeTier:
-        day = _as_date(as_of)
+        day = coerce_date(as_of)
         applicable = [t for t in self.tiers if t.effective_from <= day]
         if not applicable:
             return self.tiers[0]

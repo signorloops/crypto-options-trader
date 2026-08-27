@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from models.symbols import OptionChainSnapshot, OptionQuote
-from models.symbols import quote_spread_pct as _raw_spread
+from models.symbols import OptionChainSnapshot, OptionQuote, spread_or
 from strategy.iv_sizing import iv_percent
 
 
 def quote_spread_pct(q: OptionQuote) -> float:
     # 缺簿视为最紧（0.0）：detect_carcass 不会因无盘口而误判为捡尸体。
-    spread = _raw_spread(q)
-    return 0.0 if spread is None else spread
+    return spread_or(q, 0.0)
 
 
 def detect_carcass(

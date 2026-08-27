@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import shutil
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
 from common import LIVE_STATE_PATH, ensure_output_dirs
+from io_durability import atomic_replace, load_with_bak
 from models.instruments import PERP_COL
 from models.option_math import parse_option_symbol
 
@@ -44,17 +43,27 @@ class LiveExecutionState:
         现金流历史永久丢失）。fills 按 order_id 去重，.bak 回退最多丢最后一次
         save 的增量，positions 对账会暴露任何残差。
         """
-        payload = cls._read_payload(path)
-        if payload is None:
-            payload = cls._read_payload(path.with_suffix(path.suffix + ".bak"))
-            if payload is not None:
-                logger.warning("主状态文件损坏或读取失败，已从 .bak 备份恢复")
+        payload = load_with_bak(path, cls._read_payload)
         if payload is None:
             return None
-        if "actual_option_cashflow_btc" in payload:
-            payload["gross_option_cashflow_btc"] = payload.pop("actual_option_cashflow_btc")
+        cls._migrate_payload(payload)
         supported = {item.name for item in fields(cls)}
         return cls(**{key: value for key, value in payload.items() if key in supported})
+
+    @staticmethod
+    def _migrate_payload(payload: dict) -> None:
+        """原地把旧 schema 迁到当前版本（版本号驱动 + 键名探测兜底）。
+
+        v1 → v2：actual_option_cashflow_btc 更名 gross_option_cashflow_btc。
+        旧版文件没有 version 字段（缺 version 或 <2 都按 v1 处理）；键名探测
+        兜底覆盖手工编造的 "version": 2 但仍带旧键的文件——只看版本号会漏迁。
+        """
+        legacy_key = "actual_option_cashflow_btc" in payload
+        version = payload.get("version")
+        if legacy_key or version is None or (isinstance(version, int) and version < 2):
+            if legacy_key:
+                payload["gross_option_cashflow_btc"] = payload.pop("actual_option_cashflow_btc")
+            payload["version"] = 2
 
     @staticmethod
     def _read_payload(path: Path) -> dict | None:
@@ -70,29 +79,13 @@ class LiveExecutionState:
     def save(self, path: Path = LIVE_STATE_PATH) -> None:
         ensure_output_dirs()
         self.updated_at = datetime.now(UTC).isoformat()
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        # fsync 数据块先于 rename：否则掉电时 rename 元数据可先于数据落盘，
-        # 留下空/截断主文件且 .tmp 已被消耗（审计 P0-4）。
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(asdict(self), indent=2, sort_keys=True))
-            fh.flush()
-            os.fsync(fh.fileno())
-        # 保留上一版完好状态为 .bak：主文件损坏时 load() 可无损回退到上一检查点
-        if path.exists():
-            shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
-        tmp.replace(path)
-        # 目录项 fsync：保证 rename 本身落盘（掉电后目录不回到旧状态）
-        try:
-            dir_fd = os.open(path.parent, os.O_RDONLY)
-        except OSError:
-            dir_fd = None
-        if dir_fd is not None:
-            try:
-                os.fsync(dir_fd)
-            except OSError:
-                pass  # 某些文件系统不支持目录 fsync；文件级 fsync 已兜底
-            finally:
-                os.close(dir_fd)
+        # 原子写协议（tmp + fsync + .bak 轮转 + 目录 fsync）见 io_durability.atomic_replace
+        atomic_replace(
+            path,
+            lambda fh: fh.write(
+                json.dumps(asdict(self), indent=2, sort_keys=True).encode("utf-8"),
+            ),
+        )
 
 
 def positions_match(

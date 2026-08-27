@@ -6,7 +6,6 @@ Deribit 期权组合调仓执行器
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
 from dataclasses import dataclass, field
@@ -15,6 +14,8 @@ from enum import StrEnum
 
 import pandas as pd
 
+from deribit.orders_common import make_order_label, slices
+from deribit.pricing import build_limit_price, round_to_tick, select_tick
 from deribit.rest import DeribitRest, TransientError
 from execution.live_state import position_residuals, positions_match
 from execution.orders import OrderNotConfirmed, reconcile_after_transient, wait_for_order_fill
@@ -273,24 +274,20 @@ class OptionsRebalancer:
             f"量化为 {quantized:.6f}"
         )
 
+    # tick 分档 / 方向感知取整 / 限价生成统一收口在 deribit/pricing.py（永续共用）；
+    # 下列薄委托仅为保留既有调用点（含测试 pin 的方法名与审计 D2 语义注释）。
+
     @staticmethod
     def _select_tick(info: dict, price: float) -> float:
         """按价格选 tick 分档（高价档 tick 更粗）。选档基准必须是最终限价而非 mid：
         buy 的 offset 会把限价推过档边界，若用 mid 选的细 tick 对跨档价取整，会得到
         非粗档 grid 整数倍的限价，被 Deribit 10043(price_wrong_tick) 拒单（审计 D2）。"""
-        tick = float(info.get("tick_size", 0.0005))
-        for step in info.get("tick_size_steps", []) or []:
-            if price >= float(step.get("above_price", float("inf"))):
-                tick = float(step.get("tick_size", tick))
-        return tick
+        return select_tick(info, price)
 
     @staticmethod
     def _round_price(price: float, tick: float, action: str) -> float:
-        if tick <= 0:
-            return price
-        units = price / tick
-        rounded = math.ceil(units - 1e-12) if action == "buy" else math.floor(units + 1e-12)
-        return max(rounded * tick, tick)
+        """方向感知取整（buy 向上 / sell 向下），实现见 deribit/pricing.round_to_tick。"""
+        return round_to_tick(price, tick, action)
 
     def _build_limit_price(
         self, *, action: str, mid: float, bid: float | None, ask: float | None, info: dict,
@@ -302,38 +299,30 @@ class OptionsRebalancer:
         限价而非 mid（审计 D2）：offset 可把限价推过 tick 档边界，用 mid 的细
         tick 取整跨档价会得到非 grid 价被 Deribit 拒单。
         """
-        if action == "buy":
-            ref = ask if ask and ask > 0 else mid
-            raw_price = ref * (1 + self.limit_offset_pct)
-        else:
-            ref = bid if bid and bid > 0 else mid
-            raw_price = ref * (1 - self.limit_offset_pct)
-        tick = self._select_tick(info, raw_price)
-        limit_price = self._round_price(raw_price, tick, action)
-        # 自洽：取整后的限价可能落入新档；用 limit_price 重选档再取整至稳定
-        # （档随价格单调，≤2 次收敛）。
-        for _ in range(2):
-            tick_next = self._select_tick(info, limit_price)
-            if abs(tick_next - tick) < 1e-15:
-                break
-            tick = tick_next
-            limit_price = self._round_price(raw_price, tick, action)
-        return limit_price
+        ref = (
+            ask if ask and ask > 0 else mid
+        ) if action == "buy" else bid if bid and bid > 0 else mid
+        return build_limit_price(
+            action=action, ref=ref, offset_pct=self.limit_offset_pct, info=info,
+        )
 
     def _order_label(self, instrument: str, action: str, amount: float, target: float) -> str:
-        payload = f"{self.currency}|{instrument}|{action}|{amount:.8f}|{target:.8f}"
-        digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
-        prefix = str(getattr(self, "order_label_prefix", "cot"))[:24]
-        return f"{prefix}-{digest}"[:64]
+        return make_order_label(
+            str(getattr(self, "order_label_prefix", "cot")),
+            [self.currency, instrument, action, f"{amount:.8f}", f"{target:.8f}"],
+        )
 
     @staticmethod
     def _order_slices(current: float, target: float) -> list[tuple[float, str, bool]]:
-        delta = target - current
-        if current != 0 and target != 0 and current * target < 0:
-            return [(-current, "平旧仓", True), (target, "开新仓", False)]
-        if abs(target) < abs(current):
-            return [(delta, "减仓", True)]
-        return [(delta, "开仓/加仓", False)]
+        """订单切分的期权视图：共享切分树（orders_common.slices）→ (带符号 delta, 标签, 平仓)。
+
+        共享树给出 (action, 数量)；期权侧历史上以带符号 delta 驱动 _build_order
+        （方向由符号重推，reduce_only 由平仓标记决定），故按 action 还原符号。
+        """
+        return [
+            (amount if action == "buy" else -amount, tag, reduce_only)
+            for action, amount, reduce_only, tag in slices(current, target, min_delta=0.0)
+        ]
 
     def _build_order(
         self,
@@ -468,13 +457,15 @@ class OptionsRebalancer:
 
     @staticmethod
     def _phase_for(action: str, reduce_only: bool) -> str:
-        if reduce_only and action == "buy":
-            return "A"
-        if not reduce_only and action == "buy":
-            return "B"
-        if reduce_only and action == "sell":
-            return "C"
-        return "D"
+        """切分标签 + 方向 → 执行阶段（A 平短 / B mandatory hedge / C 卖 long / D 开新短）。
+
+        reduce_only buy = 平旧空（A）；非 reduce_only buy = mandatory hedge，
+        平旧仓重开与纯开新仓都属开新方向（B）；reduce_only sell = 减仓或卖旧
+        long（C）；非 reduce_only sell = 开新短（D）。
+        """
+        if reduce_only:
+            return "A" if action == "buy" else "C"
+        return "B" if action == "buy" else "D"
 
     @staticmethod
     def _order_priority(order: OrderPlan) -> int:

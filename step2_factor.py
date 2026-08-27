@@ -11,10 +11,14 @@ import logging
 import pandas as pd
 
 from backtest.research.factors import build_factor_frame
-from common import CACHE_PATH, FACTOR_PATH, ensure_output_dirs, load_config, log_setup
+from common import CACHE_PATH, OUTPUT_DIR, load_config, log_setup
 from data.cache import load_cache
 
 logger = logging.getLogger(__name__)
+
+# 人工审计产物（PROJECT_GUIDE §6.3/§16）：默认不落盘（factor.write_detail_csv），
+# 需要单独检查门控合理性时再打开；无程序化读者。
+FACTOR_DETAIL_PATH = OUTPUT_DIR / "factor" / "factor_detail.csv"
 
 
 def run_step2(cfg: dict | None = None) -> pd.DataFrame:
@@ -27,9 +31,10 @@ def run_step2(cfg: dict | None = None) -> pd.DataFrame:
     gate = factor_df["sell_gate"]
     regime = factor_df["regime"]
 
-    ensure_output_dirs()
-    factor_df.to_csv(FACTOR_PATH.parent / "factor_detail.csv")
-    gate.to_frame("sell_gate").to_csv(FACTOR_PATH)
+    if factor_cfg.get("write_detail_csv", False):
+        FACTOR_DETAIL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        factor_df.to_csv(FACTOR_DETAIL_PATH)
+        logger.info(f"因子明细已保存: {FACTOR_DETAIL_PATH}")
 
     n_vol = int((regime == "volatile").sum())
     mean_rank = iv_rank.mean()
@@ -41,7 +46,6 @@ def run_step2(cfg: dict | None = None) -> pd.DataFrame:
     vol_pct = f"{n_vol / total_days:.1%}" if total_days else "N/A"
     logger.info(f"急剧波动日: {n_vol} 天 ({vol_pct}) → 日权+周期权，日权 ≥{wheel_cfg.get('volatile_daily_take_profit_pct',0.8):.0%} 止盈")
     logger.info(f"平时 → 周期权 ~{wheel_cfg.get('weekly_dte',7)}D，权利金 ≥{wheel_cfg.get('min_sell_premium_btc',0.01)} BTC")
-    logger.info(f"因子已保存: {FACTOR_PATH}")
     return factor_df
 
 

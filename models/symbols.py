@@ -140,10 +140,16 @@ def _matches_underlying(a: str, b: str) -> bool:
 
 
 def quote_spread_pct(q: OptionQuote) -> float | None:
-    """(ask - bid) / mid。bid/ask 缺失或非正时返回 None——由调用方决定缺簿如何对待
-    （捡尸体视为最紧 0.0 不触发；滚动视为最宽 1.0 不滚动）。集中于此避免两份哨兵相反的副本。"""
+    """(ask - bid) / mid。bid/ask 缺失或非正时返回 None——缺簿的哨兵方向是领域选择
+    （捡尸体视为最紧 0.0 不触发；滚动视为最宽 1.0 不滚动），用 spread_or 带上各自默认值。"""
     if q.bid_price and q.ask_price and q.bid_price > 0 and q.ask_price > 0:
         mid = (q.bid_price + q.ask_price) / 2
         if mid > 0:
             return (q.ask_price - q.bid_price) / mid
     return None
+
+
+def spread_or(q: OptionQuote, default: float) -> float:
+    """quote_spread_pct 的缺簿兜底：spread 为 None 时返回 ``default``。"""
+    spread = quote_spread_pct(q)
+    return default if spread is None else spread

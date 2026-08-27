@@ -7,7 +7,7 @@ Wheel 收租引擎
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 import pandas as pd
@@ -20,11 +20,6 @@ from models.margin import (
     margin_config_from_dict,
     mm_utilization,
     size_short_leg,
-)
-from models.option_math import (
-    black_scholes_delta,
-    theoretical_mark_btc,
-    years_to_expiry,
 )
 from models.perp import (
     PERP_INSTRUMENT,
@@ -48,7 +43,7 @@ from strategy.premium import PremiumPool
 from strategy.trend import detect_trend
 from strategy.vol_attribute import prefer_tenor, vol_tenor_bias
 from strategy.wheel_lifecycle import _check_daily_take_profit, _settle_expired_legs
-from strategy.wheel_ops import _quote_from_snap, _remove_leg
+from strategy.wheel_ops import _quote_from_snap, _refresh_option_quote, _remove_leg
 
 logger = logging.getLogger(__name__)
 
@@ -114,26 +109,7 @@ def _refresh_short_quotes(
 ) -> None:
     """Revalue open legs with the current snapshot or a theoretical fallback."""
     for leg in st.shorts:
-        current = _quote_from_snap(snap, leg.quote.raw_symbol)
-        if current is not None:
-            leg.quote = current
-            continue
-        iv = leg.quote.mark_iv or 0.50
-        mark = theoretical_mark_btc(leg.quote.raw_symbol, spot, date, iv)
-        delta = black_scholes_delta(
-            spot,
-            leg.quote.strike,
-            years_to_expiry(leg.quote.expiry_str, date),
-            iv,
-            leg.option_type,
-        )
-        leg.quote = replace(
-            leg.quote,
-            mark_price=mark,
-            delta=delta,
-            index_price=spot,
-            timestamp=snap.timestamp,
-        )
+        leg.quote = _refresh_option_quote(leg.quote, snap, spot, date)
 
 
 def _short_refs(st: WheelState) -> list[ShortLegRef]:

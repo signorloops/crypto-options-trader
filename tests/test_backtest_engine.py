@@ -4,6 +4,7 @@ import unittest
 from datetime import UTC, datetime
 
 import pandas as pd
+from conftest import ZERO_COST_CFG
 
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
@@ -13,17 +14,6 @@ from models.instruments import PERP_COL
 from models.perp import InversePerpSpec
 from models.symbols import OptionChainSnapshot
 from step1_data import generate_synthetic_option_chain
-
-ZERO_COST_CFG = {
-    "account": {"equity_btc": 1.0},
-    "perp": {"contract_size_usd": 10.0, "settle_ccy": "BTC"},
-    "deribit": {"perp_symbol": "BTC-PERPETUAL"},
-    "backtest": {
-        "option_fee_btc_per_contract": 0.0,
-        "option_slippage_pct": 0.0,
-        "perp_funding_rate_daily": 0.0,
-    },
-}
 
 
 class BacktestEngineTest(unittest.TestCase):
