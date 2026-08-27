@@ -1850,7 +1850,7 @@ _manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策
 
 #### A6：实盘发送分数张期权数量（perp 取整、option 不取整）— **executor 半边已修**（`47919ba`，见 §0.18.2）
 
-**涉及位置**：~~`deribit/executor.py:188`（`amount = abs(order_delta)`，无取整）~~ → **已量化**：`_order_plan` 按逐合约 `amount_step`/`quantity_increment` 向下取整（`deribit/executor.py:262-284`，`_instrument_rules`/`_round_amount_down`，P0 回归测试 `tests/test_live_execution_amount_step.py`）。对比 `deribit/perp.py:62-63`（perp `round`）。IV 档位（0.25/0.5×）、下跌分批（0.8×）会产生 0.5 张目标（`tests/test_wheel_strategy.py::test_iv_sizing_allows_fractional_contract_target` 断言 0.5）。**剩余半边**：sizing 层把 `min_contracts`（`models/margin.py:40`，默认 0.1）与交易所整张/步长约束统一，避免目标本身带不可成交粒度。
+**涉及位置**：~~`deribit/executor.py:188`（`amount = abs(order_delta)`，无取整）~~ → **已量化**：`_order_plan` 按逐合约 `amount_step`/`quantity_increment` 向下取整（`deribit/executor.py:262-284`，`_instrument_rules`/`_round_amount_down`，P0 回归测试现位于 `tests/test_build_order_decomposed.py` 的 QuantizeAmountTest + AmountStepEndToEndTest）。对比 `deribit/perp.py:62-63`（perp `round`）。IV 档位（0.25/0.5×）、下跌分批（0.8×）会产生 0.5 张目标（`tests/test_wheel_strategy.py::test_iv_sizing_allows_fractional_contract_target` 断言 0.5）。**剩余半边**：sizing 层把 `min_contracts`（`models/margin.py:40`，默认 0.1）与交易所整张/步长约束统一，避免目标本身带不可成交粒度。
 
 #### A7：`reduce_mm_pct_for` / `emergency_reduce_limit` — **已修**（§0.17 文档对齐）
 

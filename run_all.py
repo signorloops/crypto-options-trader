@@ -27,7 +27,7 @@ def main() -> None:
     run_step4()
     logger.info("")
     logger.info("完成！下一步：")
-    logger.info("  python run_trade.py --status   # 查看 Wheel 阶段")
+    logger.info("  python run_trade.py --status   # 查看 Wheel 阶段（wheel 安装后用 cot --status）")
     logger.info("  python run_trade.py --plan     # Deribit 调仓计划")
 
 

@@ -48,7 +48,7 @@
 | 目标 | 实现方式 |
 |------|----------|
 | 离线可研究 | 合成期权链 + 日历日模拟，`python run_all.py` 无需 API；结果标为 **smoke test** |
-| 实盘可部署 | `run_trade.py` 拉真链、算目标持仓、Deribit 调仓（默认 `dry_run: true`） |
+| 实盘可部署 | `run_trade.py` 拉真链、算目标持仓、Deribit 调仓（`--plan` 干跑 / `--execute` 实盘） |
 | 贴合个人交易习惯 | 权利金门槛；平时周权；波动期日权+双边；日权止盈随腿持久 |
 | 保证金可控 | MM = max(span_lite, scenario_shock, delivery_risk_floor)；volatile 更低开仓限额 |
 | 数量守恒 | Put 到期按合约数开 Perp；Call cover 封顶；wing 按聚合短腿匹配，仅持 Perp 时按实际 perp 敞口匹配 |
@@ -761,12 +761,15 @@ tail:
 
 ```yaml
 execution:
-  dry_run: true
   order_type: limit
   limit_offset_pct: 0.02
   perp_order_type: market
   fill_timeout_seconds: 15
   fill_poll_interval_seconds: 0.5
+```
+
+> `execution.dry_run` 已在 default.yaml 移除：干跑/实盘由 CLI 钉死
+> （`--plan` → True、`--execute` → False），配置值不生效。
   one_decision_per_day: true
   perp_limit_offset_pct: 0.002
   min_order_value: 0.001
@@ -797,8 +800,7 @@ backtest:
 |------|------|
 | `output/cache/option_chain.pkl` | Step1 主缓存 |
 | `output/cache/underlying_close.csv` | 标的收盘价 |
-| `output/factor/signal.csv` | sell_gate |
-| `output/factor/factor_detail.csv` | atm_iv, iv_rank, regime |
+| `output/factor/factor_detail.csv` | atm_iv, iv_rank, regime（默认不落盘；需人工检查时设 `factor.write_detail_csv: true`） |
 | `output/substrat/positions.csv` | 每日目标持仓矩阵 |
 | `output/substrat/wheel_journal.json` | 结构化交易日志 |
 | `output/substrat/strategy_ledger.csv` | 策略事件账本：strategy action、premium cashflow、intent、risk decision、paper fill |
@@ -855,8 +857,7 @@ python run_trade.py --status
 python run_trade.py --plan
 python run_trade.py --account   # 查看真实 MM
 # 确认无误后：
-# 在 account.yaml 设 dry_run: false
-python run_trade.py --execute
+python run_trade.py --execute   # --execute 钉死 dry_run=False，无需改任何配置
 ```
 
 ---
