@@ -11,14 +11,12 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 from deribit.executor import OptionsRebalancer
-from execution.live_state import LiveExecutionState
 from execution.strategy_state import (
     reconcile_strategy_to_actual,
     strategy_from_dict,
     strategy_to_dict,
 )
 from models.symbols import OptionQuote
-from run_trade.live_state import _persist_live_state
 from strategy.wheel import ShortLeg, WheelPhase, WheelState
 
 NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)
@@ -35,33 +33,9 @@ def _on_grid(price: float, tick: float) -> bool:
     return abs(price / tick - round(price / tick)) < 1e-6
 
 
-class FillsTruncationTest(unittest.TestCase):
-    def test_persist_does_not_truncate_fills_below_gross_scope(self) -> None:
-        """D1（cluster 1，C4 回归）：fills 不得截断到 [-1000:]。
-        C4 让 reconcile 从 all_fills 重建 premium，而 all_fills 取自 previous.fills；
-        若 previous.fills 被截断、gross_option_cashflow_btc 却无界累加，二者永久偏离
-        → committed premium 系统性低估、尾部对冲预算被压低。"""
-        base = {
-            "instrument": "BTC-260731-90000-P", "action": "sell",
-            "filled_amount": 1.0, "average_price": 0.05, "fee": 0.0,
-        }
-        many = [dict(base, order_id=f"old-{i}") for i in range(1000)]
-        previous = LiveExecutionState(fills=many, gross_option_cashflow_btc=50.0)
-        captured: list[LiveExecutionState] = []
-        new_fill = dict(base, order_id="new-1")
-        with (
-            patch.object(LiveExecutionState, "load", return_value=previous),
-            patch.object(LiveExecutionState, "save", lambda s: captured.append(s)),
-        ):
-            _persist_live_state(
-                decision_date="2026-07-10", status="confirmed", desired={}, actual={},
-                order_ids=["new-1"], fills=[new_fill], phase="cash", regime="normal",
-            )
-        # 不截断：1000 旧 + 1 新 = 1001（旧实现 [-1000:] 会丢最旧一条 → 1000）
-        self.assertEqual(len(captured[0].fills), 1001)
-        ids = {f["order_id"] for f in captured[0].fills}
-        self.assertIn("old-0", ids)
-        self.assertIn("new-1", ids)
+# D1（fills 不截断）回归已由 tests/test_live_execution.py 的
+# test_live_fills_not_truncated_and_cashflow_cumulative 覆盖（本文件旧版的严格超集，
+# 额外锁 gross 累计与同 fill 去重）。
 
 
 class TickTierCrossGridTest(unittest.TestCase):

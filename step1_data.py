@@ -81,6 +81,7 @@ def generate_synthetic_option_chain(
                         volume=rng.integers(10, 500),
                         open_interest=rng.integers(50, 2000),
                         timestamp=datetime.combine(date.date(), datetime.min.time(), tzinfo=UTC),
+                        creation_date=date.date().isoformat(),
                     ))
 
         snapshots.append(OptionChainSnapshot(
@@ -107,7 +108,8 @@ def fetch_deribit_chain(cfg: dict) -> tuple[pd.DataFrame, list[OptionChainSnapsh
         api_key=dcfg.get("api_key", ""),
         api_secret=dcfg.get("api_secret", ""),
     )
-    currency = cfg["data"].get("deribit_currency", dcfg.get("currency", "BTC"))
+    # 币种唯一事实源是 deribit.currency：拉数与实盘下单必须面向同一条合约链。
+    currency = dcfg.get("currency", "BTC")
     snap = fetch_deribit_option_chain(rest, currency=currency)
 
     index_map = {"BTC": "btc_usd", "ETH": "eth_usd", "BTC_USDC": "btc_usdc"}

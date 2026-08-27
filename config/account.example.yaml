@@ -1,10 +1,15 @@
-# 复制为 account.yaml 并填入真实凭证（已 gitignore）
+# 复制为 account.yaml 并填入真实凭证（已 gitignore）。
+# 更安全的注入方式：设 DERIBIT_API_KEY / DERIBIT_API_SECRET 环境变量（优先于本文件）。
 
 deribit:
   api_key: "YOUR_API_KEY"
   api_secret: "YOUR_API_SECRET"
   testnet: true             # 建议先在 testnet 测试
 
-execution:
-  dry_run: true
-  perp_order_type: market
+# 覆盖默认配置的示例（其余键见 config/default.yaml）：
+# execution:
+#   perp_order_type: limit            # 默认 market；限价需配 perp_limit_offset_pct
+#   fill_poll_interval_seconds: 0.5
+#
+# 注意：execution.dry_run 不是实盘开关——干跑/实盘由 CLI 参数决定
+# （python run_trade.py --plan 干跑 / --execute 实盘），改 yaml 无效果。

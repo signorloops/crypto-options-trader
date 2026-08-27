@@ -55,18 +55,10 @@ def _pool_by_dte(
     option_type: str,
     *,
     target_dte: int | None = None,
-    max_dte: int | None = None,
 ) -> list[OptionQuote]:
     pool = [q for q in quotes if q.option_type == option_type]
     if not pool:
         return []
-
-    if max_dte is not None:
-        pool = [q for q in pool if q.dte <= max_dte]
-        if not pool:
-            return []
-        min_dte = min(q.dte for q in pool)
-        return [q for q in pool if q.dte == min_dte]
 
     if target_dte is not None:
         expiries = sorted({q.expiry_str for q in pool})

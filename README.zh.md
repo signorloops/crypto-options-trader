@@ -47,8 +47,12 @@
 |------|------|------|
 | `account.equity_btc` | 1.0 | 账户权益（回测）；实盘读 Deribit API |
 | `margin.contracts_per_leg` | 1.0 | 每腿**目标**张数 |
-| `margin.max_mm_pct_calm` | **10%** | 平时 MM / 权益 上限 |
-| `margin.max_mm_pct_volatile` | **30%** | 急剧波动时 MM / 权益 上限 |
+| `margin.new_risk_limit_calm` | **10%** | 平时新开仓 MM / 权益 上限 |
+| `margin.new_risk_limit_volatile` | **5%** | 急剧波动时新开仓上限（更紧） |
+
+> `max_mm_pct_calm/volatile` 为 legacy 键：运行时门控走 `new_risk_limit_*`
+> （仅在 `new_risk_limit_*` 缺省时充当默认值来源）。
+> MM = max(span_lite, scenario_shock, delivery_risk_floor)——见 `docs/design/deep-crash-margin-floor.md`。
 
 开仓前估算 Portfolio Margin（PM 近似）。若加仓后 MM% 超过当前 regime 的上限，自动缩减张数或跳过该腿。
 
@@ -82,7 +86,7 @@
 
 - 目标：~60 DTE、~12Δ 远期 Put
 - 溢价池 ≥ `min_premium_btc` 时拨款购买
-- **有卖 Put 时强制套保**（`force_hedge_on_short_put`），即使溢价不足也建仓（压保证金）
+- **有卖 Put 时强制套保**（`force_hedge_on_short_put`），透支不超过 `tail.max_negative_premium_btc`（默认 0=严格预算；超额时缩量或拒单）
 - 剩余 DTE < 14 天滚动
 
 ## 配置
@@ -92,8 +96,8 @@ account:
   equity_btc: 1.0
 
 margin:
-  max_mm_pct_calm: 0.10
-  max_mm_pct_volatile: 0.30
+  new_risk_limit_calm: 0.10
+  new_risk_limit_volatile: 0.05
   contracts_per_leg: 1.0
   min_contracts: 0.1
 
@@ -126,9 +130,9 @@ execution:
   perp_order_type: market
 
 backtest:
-  option_fee_btc_per_contract: 0.0003
+  option_trade_fee_btc: 0.0003
   option_slippage_pct: 0.02
-  perp_funding_rate_daily: 0.0
+  perp_funding_rate_8h: 0.0
 ```
 
 ## 运行
@@ -150,7 +154,7 @@ python run_trade.py --execute       # PM 预检、逐腿确认成交、最终仓
 
 `--execute` 采用 fail-closed：账户/持仓/挂单/合约规格/目标组合 PM 任一查询失败都会停止。期权执行顺序为平空头、买保护腿、卖旧长腿、开新空头；限价单必须达到 `filled`，超时会尝试取消，取消失败会明确进入 partial 状态。实际持仓、目标、成交均价、订单号和不受成交审计条数截断影响的累计期权成交现金流保存在 `output/live/execution_state.json`，默认同一 UTC 日期只生成一次策略目标；进程锁阻止同一输出目录下并发执行或并发采纳状态。
 
-安装为 wheel 后，可用 `CRYPTO_OPTIONS_CONFIG_DIR` 指向包含 `default.yaml`/`account.yaml` 的配置目录，用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指向可写输出目录。
+安装为 wheel 后，可用 `CRYPTO_OPTIONS_CONFIG_DIR` 指向包含 `default.yaml`/`account.yaml` 的配置目录，用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指向可写输出目录。wheel 提供 `cot` 控制台入口（`run_trade.py` 本身不进 wheel——与 `run_trade/` 包同名冲突）；`python -m run_trade` 同样可用。
 
 策略阶段输出 `output/substrat/strategy_ledger.csv`，记录 strategy action、premium cashflow、trade intent、risk decision 和 paper fill；Step3 现金汇总以 `premium_cashflow` 为准，`paper_fill` 只做成交审计。strict 风控下若 MM 超限，会强制买回 short option 降风险。回测输出包括 `output/backtest/pnl.csv` 和可审计事件账本 `output/backtest/ledger.csv`；账本记录 option trade、option MTM、perp MTM、perp funding、perp rebalance 与 NAV snapshot。
 

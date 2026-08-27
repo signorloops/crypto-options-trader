@@ -50,7 +50,7 @@
 | 离线可研究 | 合成期权链 + 日历日模拟，`python run_all.py` 无需 API；结果标为 **smoke test** |
 | 实盘可部署 | `run_trade.py` 拉真链、算目标持仓、Deribit 调仓（默认 `dry_run: true`） |
 | 贴合个人交易习惯 | 权利金门槛；平时周权；波动期日权+双边；日权止盈随腿持久 |
-| 保证金可控 | MM = max(span_lite, scenario_shock)；volatile 更低开仓限额 |
+| 保证金可控 | MM = max(span_lite, scenario_shock, delivery_risk_floor)；volatile 更低开仓限额 |
 | 数量守恒 | Put 到期按合约数开 Perp；Call cover 封顶；wing 按聚合短腿匹配，仅持 Perp 时按实际 perp 敞口匹配 |
 
 ### 1.2 技术栈
@@ -128,11 +128,13 @@ flowchart TB
         S3 --> S4[step4_backtest.py]
     end
 
-    subgraph live [实盘路径 run_trade.py]
+    subgraph live [实盘路径 run_trade/ 包]
         S1L[step1 deribit] --> S2L[step2]
         S2L --> S3L[step3]
-        S3L --> EX[deribit/executor.py]
-        S3L --> PP[deribit/perp.py]
+        S3L --> MG[run_trade/margin_gate.py]
+        MG --> EX[deribit/executor.py]
+        MG --> PP[deribit/perp.py]
+        EX --> LS[run_trade/live_state.py 落状态]
     end
 
     S3 --> O3[(positions.csv)]
@@ -154,7 +156,7 @@ flowchart TB
 | **会计 / 账本** | 发生了哪些交易、现金流、MTM、NAV？ | `accounting/ledger.py`, `accounting/portfolio.py` |
 | **回测** | 历史持仓赚了多少？ | `step4_backtest.py`, `backtest/engine.py` |
 | **意图 / 风控 / 模拟成交** | 策略目标如何变成可审计 fill？ | `strategy/intents.py`, `risk/limits.py`, `execution/paper.py` |
-| **实盘执行** | 如何把目标持仓变成已确认成交的 Deribit 仓位？ | `run_trade.py`, `deribit/executor.py`, `execution/live_state.py`, `execution/lock.py` |
+| **实盘执行** | 如何把目标持仓变成已确认成交的 Deribit 仓位？ | `run_trade/cli.py` → `run_trade/executor.py`, `run_trade/margin_gate.py`, `run_trade/live_state.py`, `deribit/executor.py`, `execution/live_state.py`, `execution/strategy_state.py`, `execution/lock.py` |
 
 因子 **不预测涨跌方向**，只做 **卖权环境门控** 与 **交易模式切换**。
 
@@ -165,14 +167,26 @@ flowchart TB
 ```
 crypto_options_trader/
 ├── run_all.py              # 离线一键：Step1→4
-├── run_trade.py            # 实盘：status / plan / execute / account / chain
+├── run_trade.py            # 实盘薄壳入口（实现拆分在 run_trade/ 包）
+├── run_walk_forward.py     # walk-forward 离线入口
 ├── common.py               # 路径、load_config、输出目录
 ├── config/
 │   ├── default.yaml        # 主配置
+│   ├── schema.py           # 配置 schema + 严格校验（未知键拒绝）
 │   └── account.example.yaml # API 凭证模板 → 复制为 account.yaml
 ├── step1_data.py           # 数据
 ├── step2_factor.py         # 因子（纯函数在 backtest/research/factors.py）
 ├── step4_backtest.py       # 回测（引擎包装在 backtest/research/backtest.py）
+├── data/
+│   ├── cache.py            # step1 产物缓存（原子写 pickle + .bak 回退）
+│   ├── historical.py       # 历史数据包（snapshots.pkl 落盘/读取）
+│   └── deribit_history.py  # Deribit 历史链增量拉取
+├── run_trade/              # 实盘执行包（85557f1 自 run_trade.py 拆出）
+│   ├── __main__.py         # python -m run_trade 入口
+│   ├── cli.py              # 子命令展示 + main（status/plan/execute/account/chain）
+│   ├── executor.py         # 实盘编排：目标解析 → 下单 → 对账 → 落状态
+│   ├── live_state.py       # _prepare_fill_state / _persist_live_state / adopt
+│   └── margin_gate.py      # 实盘下单前 MM 闸门
 ├── accounting/
 │   ├── ledger.py           # 事件账本：交易、MTM、NAV
 │   ├── premium.py          # 从事件账本推导溢价池视图
@@ -187,18 +201,21 @@ crypto_options_trader/
 ├── execution/
 │   ├── paper.py            # Intent/RiskDecision → Fill
 │   ├── orders.py           # 实盘订单成交确认与超时取消
-│   ├── live_state.py       # 实盘目标/实际仓位/订单号持久化与核对
+│   ├── fills.py            # 期权成交净现金流唯一实现（option_fill_cashflow）
+│   ├── live_state.py       # LiveExecutionState 持久化（原子写 + .bak）
+│   ├── strategy_state.py   # WheelState 序列化 + 成交对账（C5 交叉校验）
 │   └── lock.py             # execute/adopt-state 非阻塞进程锁
 ├── models/
 │   ├── symbols.py          # OptionQuote, OptionChainSnapshot
 │   ├── option_math.py      # DTE, payoff, Black-Scholes, delta fallback
 │   ├── instruments.py      # PERP_COL 等品种常量
-│   ├── margin.py           # 离线 MM（span_lite + scenario_shock）、张数定仓
+│   ├── margin.py           # 离线 MM（span_lite + scenario_shock + delivery floor）、张数定仓
 │   ├── fees.py             # Deribit 费率（trade/delivery/funding，带生效日）
 │   └── perp.py             # 币本位永续公式（张数/PnL 换算）
 ├── strategy/
 │   ├── wheel.py            # ★ Wheel 主引擎（阶段状态机 + 开平仓）
 │   ├── wheel_lifecycle.py  # 到期腿结算 / 日内止盈（从 wheel.py 拆出）
+│   ├── wheel_ops.py        # 腿操作纯函数（_remove_leg/_quote_from_snap 等）
 │   ├── tail_engine/        # 策略编排 + 尾部套保引擎（原 step3_substrat.py）
 │   │   ├── cli.py          # step3 CLI：读 cache、跑模拟、落盘研究产物
 │   │   ├── helpers.py      # 纯函数：配置映射、定价、premium 事件
@@ -209,8 +226,9 @@ crypto_options_trader/
 │   ├── actions.py          # 策略动作事件：开仓、平仓、尾部、Perp 切换
 │   ├── intents.py          # 目标仓位差分 → TradeIntent
 │   ├── calendar.py         # 选合约
+│   ├── lots.py             # SyntheticExposureLot 记账 + Call cover 容量
 │   ├── tail.py             # 尾部选型
-│   ├── premium.py          # 溢价池账本
+│   ├── premium.py          # 溢价池账本（force_debit_capped 透支封顶）
 │   ├── regime.py           # normal / volatile
 │   ├── iv_sizing.py        # IV 档位张数
 │   ├── trend.py            # 单边趋势
@@ -228,7 +246,11 @@ crypto_options_trader/
 │   └── perp.py             # 永续调仓（PerpExecutor）
 ├── output/                 # 运行时产物（可删后重跑）
 └── docs/
-    └── PROJECT_GUIDE.md    # 本文档
+    ├── PROJECT_GUIDE.md    # 本文档
+    ├── AI_AGENT_HANDOFF.md # 轮次进度账（维护约定见其文件头）
+    ├── coverage-baseline.md
+    ├── audits/             # 历史审计工作流脚本归档
+    └── design/             # ADR（deep-crash-margin-floor.md 等）
 ```
 
 ---
@@ -511,7 +533,7 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 ### 10.3 建仓条件 `should_buy_tail`
 
-1. **强制套保**：有卖 Put 且 `force_hedge_on_short_put=true` → 即使溢价池不足也建仓（可透支 balance）
+1. **强制套保**：有卖 Put 且 `force_hedge_on_short_put=true` → 溢价池不足时可透支建仓，但透支额受 `tail.max_negative_premium_btc` 封顶（默认 0.0 = 严格预算不透支；超额时按实际扣款比例缩减 wing 张数或拒单，见 `strategy/premium.py` 的 `force_debit_capped`）
 2. **常规**：溢价池 ≥ `min_premium_btc`（0.005 BTC）且存在需套保敞口
 3. **扣款**：一旦买入完整尾部仓位，溢价池按完整估算成本扣款；`premium_pct_to_tail` 只用于预算判断，不会只扣部分成本却记录完整仓位。
 
@@ -539,18 +561,26 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 对每条短腿计算压力 mark（价格冲击 + Vega 抬升 + contingency），求和：
 
 - **ITM 卖 Put**：MM × `itm_put_mm_factor`（0.45），近似 Deribit「≈ -F」
-- **已有 ITM 卖 Put 再卖 OTM Put**：超出部分按 `covered_put_spread_factor`（0.15）计价差保证金
 - **有远期长 Put 套保**：OTM 卖 Put 的 MM × `(1 - tail_mm_offset)`，默认减 35%
 - **Perp**：`|contracts| × 10 / spot × perp_mm_rate`
 
-### 11.3 MM 上限
+组合 MM = **max(span_lite, scenario_shock, delivery_risk_floor)** 三分量
+（`models/margin.py` 的 `estimate_portfolio_mm`；深度崩盘交付下限的完整论证见
+`docs/design/deep-crash-margin-floor.md`）。
+
+> 历史：曾有 `covered_put_spread_factor`（价差备兑打折）一项，因两个 short put
+> 同为 +delta 不互为对冲、会把保证金低估约 18x 而废弃移除。
+
+### 11.3 MM 上限（new_risk_limit 门控）
 
 ```python
-normal   → max_mm_pct_calm     = 10%
-volatile → max_mm_pct_volatile = 30%
+normal   → new_risk_limit_calm     = 10%
+volatile → new_risk_limit_volatile = 5%
 ```
 
-开仓前估算加仓后 MM%；超限则缩张数或跳过。
+开仓前估算加仓后 MM%；超限则缩张数或跳过。`max_mm_pct_calm/volatile` 为
+legacy 键（仅在 `new_risk_limit_*` 缺省时充当默认值来源），紧急减仓走
+`emergency_reduce_limit`（默认 100%，减仓通道不受 new_risk 卡住）。
 
 ---
 
@@ -621,7 +651,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 
 ## 14. 实盘执行
 
-**文件**：`run_trade.py`
+**入口**：`run_trade.py`（21 行薄壳）/ `python -m run_trade` / wheel 安装后 `cot`——实现拆分在 `run_trade/` 包：`cli.py`（子命令+main）、`executor.py`（`run_strategy` 编排）、`live_state.py`（状态采集/持久化/adopt）、`margin_gate.py`（下单前 MM 闸门）。
 
 ### 14.1 子命令
 
@@ -652,7 +682,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 - 按交易所 `min_trade_amount` 与 tick size 校验数量、对齐价格
 - 顺序：平短仓、买保护腿、卖旧长腿、开新短仓；多空反转拆成平仓与开仓两笔
 - 相关挂单存在时停止；下单响应必须确认 `filled`，提交成功不等于调仓成功
-- `execution.dry_run: true`（默认）只打印计划
+- 干跑/实盘由 CLI 决定：`--plan` 钉死 `dry_run=True`、`--execute` 钉死 `dry_run=False`（`execution.dry_run` 配置值在这两条路径不生效——防误降级设计）
 - 真实执行失败后保存 partial 实际状态，下次运行先做状态核对。
 
 ### 14.4 凭证配置
@@ -678,13 +708,13 @@ account:
   equity_btc: 1.0              # 回测权益；实盘读 API
 
 margin:
-  max_mm_pct_calm: 0.10
-  max_mm_pct_volatile: 0.30
+  new_risk_limit_calm: 0.10     # 平时新开仓 MM 上限
+  new_risk_limit_volatile: 0.05 # 波动时新开仓上限（更紧）
+  emergency_reduce_limit: 1.0   # 减仓通道不受 new_risk 卡住
   contracts_per_leg: 1.0
   min_contracts: 0.1            # 支持 0.25x / 0.5x IV sizing
   tail_mm_offset: 0.35         # 有远期 Put 时卖 Put MM 折扣
   itm_put_mm_factor: 0.45
-  covered_put_spread_factor: 0.15
 
 risk:
   strict: true                  # 超 MM 时阻止新增卖权，并强制减 short option
@@ -785,12 +815,14 @@ backtest:
 ### 17.1 环境
 
 ```bash
-cd /home/linus/Documents/crypto_options_trader
+cd <repo 根目录>
+# 推荐：uv（CI 同款，uv.lock 为唯一版本事实源）
+uv sync --extra dev
+uv run python -m pytest
+uv run ruff check .
+# 或 pip：
 pip install -r requirements.txt
-# 开发与验证
 pip install -r requirements-dev.txt
-python -m pytest
-ruff check .
 ```
 
 ### 17.2 离线全流程
@@ -857,7 +889,7 @@ python run_trade.py --execute
 | 日权 / 周权 | DTE ≤3 / ~7 天的卖单 |
 | 溢价池 | PremiumPool，累计权利金按预算买尾部 |
 | 捡尸体 | 极高 IV + 薄盘口时激进卖贵权 |
-| MM | max(span_lite, scenario_shock) 维持保证金近似 |
+| MM | max(span_lite, scenario_shock, delivery_risk_floor) 维持保证金近似 |
 | Inverse Perp | 币本位永续，盈亏以 BTC 结算 |
 | smoke test | synthetic 回测标签；非收益结论 |
 
@@ -872,13 +904,13 @@ python run_trade.py --execute
 3. **单标的**：默认仅 BTC；ETH 需扩展 universe 与 perp 配置。
 4. **Wing 双边**：可同时持有 Put+Call wing（§0.14 修复后）。
 5. **Greeks**：Deribit 链缺 Delta 时用 mark IV 和 Black-Scholes 近似。
-6. **实盘**：默认 `dry_run: true`；上线前须 testnet 端到端验证。
+6. **实盘**：干跑/实盘由 CLI 决定（`--plan` / `--execute`），`execution.dry_run` 配置值不生效；上线前须 testnet 端到端验证。
 
 ### 20.2 扩展建议
 
 | 方向 | 建议落点 |
 |------|----------|
-| 接实时 index | `run_trade.py` → `fetch_index_price` |
+| 接实时 index | `step1_data.fetch_deribit_chain` 内已封装 `public/get_index_price`，扩展时复用 |
 | 手续费 | 将固定费率升级为按 Deribit fee schedule / maker-taker 档位动态计算 |
 | 多账户 | `account.yaml` 多 profile + `load_config` 参数化 |
 | 定时日终 | cron 调 `run_trade.py --plan`，人工确认后 `--execute` |
@@ -917,7 +949,7 @@ iv_rank = 0.42, regime = normal, phase = CASH
 | `wheel.weekly_dte` | `weekly_dte` | 周权目标 DTE |
 | `wheel.daily_max_dte` | `daily_max_dte` | 日权上限 DTE |
 | `wheel.volatile_daily_take_profit_pct` | 日权止盈线 |
-| `margin.max_mm_pct_*` | `MarginConfig` | MM 上限 |
+| `margin.new_risk_limit_*` | `MarginConfig` | 新开仓 MM 上限（`max_mm_pct_*` 为 legacy 默认值来源） |
 | `tail.*` | `TailConfig` | 尾部套保 |
 
 ---

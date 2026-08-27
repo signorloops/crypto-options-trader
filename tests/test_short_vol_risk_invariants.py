@@ -126,7 +126,7 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
         transition = _TailTransition()
 
         _buy_required_tail(
-            context, transition, "P", PortfolioExposure(has_long_perp=True, perp_contracts=10_000),
+            context, transition, "P", PortfolioExposure(has_long_perp=True),
         )
 
         # 分配预算 0.5 < 成本 0.8：正常拨款不得被 balance 分支放行

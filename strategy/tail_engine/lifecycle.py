@@ -235,7 +235,6 @@ def _buy_required_tail(
         existing[0] if existing else None,
         context.state.premium.balance_btc,
         context.config,
-        context.date_string,
         current_tail_dte=_expiry_dte(existing[0].expiry_str, context.date) if existing else None,
         for_side=side,
         held_sides=held,

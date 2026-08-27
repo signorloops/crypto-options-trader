@@ -45,6 +45,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         "equity_btc": "positive",
     },
     "margin": {
+        # max_mm_pct_* 为 legacy：运行时门控走 new_risk_limit_*，此二者仅在
+        # new_risk_limit_* 缺省时充当默认值来源（margin_config_from_dict）。
         "max_mm_pct_calm": "bounded",
         "max_mm_pct": "bounded",                 # legacy alias
         "max_mm_pct_volatile": "bounded",
@@ -56,8 +58,6 @@ SCHEMA: dict[str, dict[str, str]] = {
         "tail_mm_offset": "bounded",
         "perp_mm_rate": "nonnegative",
         "itm_put_mm_factor": "bounded",
-        "covered_put_spread_factor": "bounded",
-        "strangle_extra_put_factor": "bounded",  # legacy alias
         "new_risk_limit_calm": "bounded",
         "new_risk_limit_volatile": "bounded",
         "emergency_reduce_limit": "bounded",
@@ -98,6 +98,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         "premium_pct_to_tail": "bounded",
         "force_hedge_on_short_put": "bool",
         "max_entry_spread_pct": "nonnegative",
+        # 强制套保的最大透支额（BTC）；0.0=严格预算不透支（lifecycle force_debit_capped）
+        "max_negative_premium_btc": "nonnegative",
     },
     "execution": {
         "dry_run": "bool",
@@ -122,15 +124,16 @@ SCHEMA: dict[str, dict[str, str]] = {
         "perp_trade_fee_bps": "nonnegative",
         "perp_funding_rate_8h": "number",
         "perp_funding_rate_daily": "number",
-        "decision_hour_utc": "nonnegative",
         "allow_delivery_price_proxy": "bool",
+        # legacy：决策时刻的唯一事实源是 wheel.decision_hour_utc；
+        # BacktestEngine 回退读 wheel 段，此处仅为旧配置兼容（须与 wheel 段一致）。
+        "decision_hour_utc": "nonnegative",
     },
     "data": {
         "source": "choice:synthetic,deribit,historical",
         "trading_days": "positive_int",
         "append_history": "bool",
         "max_history_days": "positive_int",
-        "deribit_currency": "str",
         "historical_path": "str",
         "fetch_funding_history": "bool",
     },
@@ -211,6 +214,10 @@ def validate(cfg: dict[str, Any]) -> None:
         or not all(isinstance(x, str) and x.strip() for x in universe)
     ):
         raise ConfigError("配置 universe 必须是非空字符串列表")
+    # 消费端（step1_data / run_walk_forward）只读 universe[0]；多元素会被静默
+    # 丢弃，这里直接拒绝，避免「以为配了多品种」的假象。
+    if len(universe) != 1:
+        raise ConfigError("配置 universe 当前仅支持单品种（多余的符号会被忽略），请只保留一个")
 
     unknown_sections = sorted(set(cfg) - ALLOWED_SECTIONS)
     if unknown_sections:
@@ -235,3 +242,12 @@ def validate(cfg: dict[str, Any]) -> None:
     far = _as_number("tail.far_dte", cfg["tail"]["far_dte"])
     if rollover >= far:
         raise ConfigError("tail.rollover_dte 必须小于 tail.far_dte")
+    # 决策时刻唯一：实盘读 wheel 段，回测回退 wheel 段（见 BacktestEngine）。
+    # 若外部配置仍带 backtest.decision_hour_utc，必须与 wheel 段一致。
+    bt_hour = cfg["backtest"].get("decision_hour_utc")
+    wheel_hour = cfg["wheel"].get("decision_hour_utc")
+    if bt_hour is not None and wheel_hour is not None and bt_hour != wheel_hour:
+        raise ConfigError(
+            f"backtest.decision_hour_utc ({bt_hour}) 与 wheel.decision_hour_utc ({wheel_hour}) "
+            "不一致：回测与实盘决策时刻会静默漂移，请统一（推荐只配 wheel 段）"
+        )

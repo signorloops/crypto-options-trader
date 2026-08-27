@@ -40,7 +40,6 @@ class PortfolioExposure:
     has_short_put: bool = False
     has_short_call: bool = False
     has_long_perp: bool = False
-    perp_contracts: float = 0.0
 
 
 def normalize_tail_sides(side: str | tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
@@ -106,7 +105,6 @@ def should_buy_tail(
     current_tail: OptionQuote | None,
     premium_balance: float,
     cfg: TailConfig,
-    date_str: str,
     current_tail_dte: int | None = None,
     *,
     for_side: str | None = None,

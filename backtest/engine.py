@@ -85,12 +85,13 @@ class BacktestEngine:
         self.initial_equity_btc = float(self.cfg.get("account", {}).get("equity_btc", 1.0))
         backtest_cfg = self.cfg.get("backtest", {})
         self.fees = FeeSchedule.from_config(self.cfg)
-        # 保留旧字段供测试/诊断读取；实际计费走 self.fees
-        self.option_fee_btc_per_contract = float(backtest_cfg.get("option_fee_btc_per_contract", 0.0))
         self.option_slippage_pct = float(backtest_cfg.get("option_slippage_pct", 0.0))
-        self.perp_funding_rate_daily = float(backtest_cfg.get("perp_funding_rate_daily", 0.0))
         # 回测行的决策时刻：与 step3 一致取 Deribit 08:00 UTC 交割之后（默认 09:00）。
-        self.decision_hour_utc = int(backtest_cfg.get("decision_hour_utc", 9))
+        # 唯一事实源是 wheel.decision_hour_utc；backtest 段同名键仅为旧配置
+        # 兼容（schema 校验两段一致），缺省时回退 wheel 段。
+        self.decision_hour_utc = int(
+            backtest_cfg.get("decision_hour_utc", self.cfg.get("wheel", {}).get("decision_hour_utc", 9))
+        )
         # 交割价缺失时是否允许用结算行 spot 作显式 proxy（默认禁止：payoff 不得静默记 0）。
         self.allow_delivery_price_proxy = bool(backtest_cfg.get("allow_delivery_price_proxy", False))
 

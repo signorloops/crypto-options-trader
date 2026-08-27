@@ -12,6 +12,7 @@ import pandas as pd
 
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
+from execution.fills import option_fill_cashflow
 from execution.live_state import LiveExecutionState
 from models.instruments import PERP_COL
 from models.perp import get_perp_symbol
@@ -54,20 +55,34 @@ def _new_unique_fills(existing: list[dict], incoming: list[dict]) -> list[dict]:
 
 
 def _option_cashflow(fills: list[dict]) -> float:
-    """期权成交净现金流：权利金方向 × 数量 × 均价 − 交易所手续费。"""
-    total = 0.0
-    for fill in fills:
-        if str(fill.get("instrument", "")).endswith("-PERPETUAL"):
-            continue
-        signed = -1.0 if fill.get("action") == "buy" else 1.0
-        gross = (
-            signed
-            * float(fill.get("filled_amount", 0.0) or 0.0)
-            * float(fill.get("average_price", 0.0) or 0.0)
-        )
-        fee = abs(float(fill.get("fee", 0.0) or 0.0))
-        total += gross - fee
-    return total
+    """期权成交净现金流（唯一实现见 execution/fills.py）。"""
+    return sum(
+        cf
+        for cf in (option_fill_cashflow(fill) for fill in fills)
+        if cf is not None
+    )
+
+
+def _prepare_fill_state(
+    fills: list[dict] | None,
+) -> tuple[LiveExecutionState | None, list[dict], list[dict], float]:
+    """状态推进的唯一计算入口：读旧状态 → 去重 → 汇总现金流。
+
+    返回 (previous, new_fills, all_fills, option_cashflow)。此前
+    run_trade/executor 与本函数各持一份逐行拷贝（二次 load + 重算去重），
+    任一侧改动容差/键策略即静默漂移——收口后 executor 只消费返回值。
+    """
+    previous = LiveExecutionState.load()
+    existing_fills = list(previous.fills) if previous else []
+    new_fills = _new_unique_fills(existing_fills, fills or [])
+    # 不截断 fills（审计 D1/cluster 1，C4 回归根因）：reconcile 从 all_fills 重建
+    # premium，gross_option_cashflow_btc 却无界累加；若 previous.fills 被 [-1000:]
+    # 截断而 gross 不截，二者永久偏离 → committed premium 系统性低估、尾部预算被压低。
+    # premium.ledger 本就随成交无界增长，截断 fills 只造成口径不一致。正式长跑部署应
+    # 改为独立的成交事件账本 + 定期压缩，而非此处截断。
+    all_fills = existing_fills + new_fills
+    previous_cashflow = previous.gross_option_cashflow_btc if previous else 0.0
+    return previous, new_fills, all_fills, previous_cashflow + _option_cashflow(new_fills)
 
 
 def _persist_live_state(
@@ -83,17 +98,7 @@ def _persist_live_state(
     strategy: dict | None = None,
     commit_strategy: bool = False,
 ) -> None:
-    previous = LiveExecutionState.load()
-    existing_fills = list(previous.fills) if previous else []
-    new_fills = _new_unique_fills(existing_fills, fills or [])
-    # 不截断 fills（审计 D1/cluster 1，C4 回归根因）：reconcile 从 all_fills 重建
-    # premium，gross_option_cashflow_btc 却无界累加；若 previous.fills 被 [-1000:]
-    # 截断而 gross 不截，二者永久偏离 → committed premium 系统性低估、尾部预算被压低。
-    # premium.ledger 本就随成交无界增长，截断 fills 只造成口径不一致。正式长跑部署应
-    # 改为独立的成交事件账本 + 定期压缩，而非此处截断。
-    all_fills = existing_fills + new_fills
-    previous_cashflow = previous.gross_option_cashflow_btc if previous else 0.0
-    option_cashflow = previous_cashflow + _option_cashflow(new_fills)
+    previous, _new_fills, all_fills, option_cashflow = _prepare_fill_state(fills)
 
     if commit_strategy:
         committed_strategy = strategy

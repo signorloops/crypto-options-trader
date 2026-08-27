@@ -18,10 +18,12 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv pip install --system -e ".[dev]"
+        # uv sync 消费 uv.lock（含 dev group），让锁文件成为唯一版本事实源；
+        # 旧 uv pip install 按范围现场解析，会绕过 lock 随 registry 漂移。
+        run: uv sync --locked --extra dev
 
       - name: Ruff
-        run: ruff check .
+        run: uv run ruff check .
 
       - name: Pytest
-        run: python -m pytest -q
+        run: uv run python -m pytest -q

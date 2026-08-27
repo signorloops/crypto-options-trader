@@ -45,9 +45,6 @@ class MarginConfig:
     tail_mm_offset: float = 0.35
     perp_mm_rate: float = 0.01
     itm_put_mm_factor: float = 0.45          # ITM 卖 Put ≈ +F（多头远期），MM 折价近似
-    # covered_put_spread_factor 已废弃：两个 short put 同为 +delta、不互为对冲，
-    # 原「价差备兑」打折会把保证金低估约 18x。保留字段仅为 account.yaml 向后兼容。
-    covered_put_spread_factor: float = 0.15
 
     def max_mm_pct_for(self, regime: str = "normal") -> float:
         """开仓/新风险门控：使用 new_risk_limit（volatile 更紧）。"""
@@ -90,10 +87,6 @@ def margin_config_from_dict(cfg: dict) -> MarginConfig:
         tail_mm_offset=m.get("tail_mm_offset", 0.35),
         perp_mm_rate=m.get("perp_mm_rate", 0.01),
         itm_put_mm_factor=m.get("itm_put_mm_factor", 0.45),
-        covered_put_spread_factor=m.get(
-            "covered_put_spread_factor",
-            m.get("strangle_extra_put_factor", 0.15),
-        ),
     )
 
 

@@ -93,12 +93,3 @@ def run_wheel_backtest(
     )
 
 
-def wheel_backtest(
-    positions: pd.DataFrame,
-    mark_prices: pd.DataFrame,
-    spot: pd.Series,
-    cfg: dict,
-) -> pd.DataFrame:
-    return run_wheel_backtest(positions, mark_prices, spot, cfg).pnl
-
-

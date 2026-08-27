@@ -10,6 +10,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from execution.fills import option_fill_cashflow
 from models.instruments import PERP_COL
 from models.option_math import coerce_utc
 from models.symbols import OptionQuote
@@ -267,19 +268,11 @@ def apply_fills_to_premium(pool: PremiumPool, fills: list[dict], *, date: str) -
     """用真实成交净现金流推进 PremiumPool；返回本批净额。"""
     net = 0.0
     for fill in fills:
-        instrument = str(fill.get("instrument", ""))
-        if not instrument or instrument.endswith("-PERPETUAL") or instrument == PERP_COL:
+        cashflow = option_fill_cashflow(fill)
+        if cashflow is None:
             continue
-        signed = -1.0 if fill.get("action") == "buy" else 1.0
-        gross = (
-            signed
-            * float(fill.get("filled_amount", 0.0) or 0.0)
-            * float(fill.get("average_price", 0.0) or 0.0)
-        )
-        fee = abs(float(fill.get("fee", 0.0) or 0.0))
-        cashflow = gross - fee
         net += cashflow
-        reason = f"live fill {fill.get('action', '')} {instrument}"
+        reason = f"live fill {fill.get('action', '')} {fill.get('instrument', '')}"
         if cashflow > 0:
             pool.credit(cashflow, reason, date)
         elif cashflow < 0:

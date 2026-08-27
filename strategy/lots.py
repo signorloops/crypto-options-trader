@@ -78,20 +78,6 @@ def aggregate_short_contracts(shorts: list, option_type: str) -> float:
     return sum(float(leg.contracts) for leg in shorts if leg.option_type == option_type)
 
 
-def open_synthetic_btc(lots: list[SyntheticExposureLot], perp_contracts: float, spot: float, spec: InversePerpSpec) -> float:
-    """当前可用作 Call cover 的合成 BTC 总量。
-
-    lot 以固定 BTC 记账，inverse perp 的 BTC 等价随 spot 漂移；必须以实际
-    perp 敞口为硬上限，避免 rally 后「幽灵 lot」虚增 cover。
-    """
-    perp_btc = btc_exposure_from_contracts(perp_contracts, spot, spec)
-    open_lots = [lot for lot in lots if lot.status != "closed"]
-    if not open_lots:
-        return perp_btc
-    lot_btc = sum(max(0.0, lot.remaining_synthetic_btc) for lot in open_lots)
-    return min(lot_btc, perp_btc)
-
-
 def call_cover_capacity_btc(
     lots: list[SyntheticExposureLot],
     shorts: list,

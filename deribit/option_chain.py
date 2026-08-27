@@ -127,6 +127,7 @@ def fetch_deribit_option_chain(
             ask_size=_f(ticker.get("best_ask_amount")),
             timestamp=now,
             expiration_timestamp=meta.expiration_timestamp,
+            creation_date=meta.creation_date,
         ))
 
     quotes.sort(key=lambda q: (q.expiry_str, q.strike, q.option_type))

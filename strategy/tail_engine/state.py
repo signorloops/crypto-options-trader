@@ -18,13 +18,7 @@ def _exposure(st: WheelState) -> PortfolioExposure:
         has_short_put=any(s.option_type == "P" for s in st.shorts),
         has_short_call=any(s.option_type == "C" for s in st.shorts),
         has_long_perp=st.perp_contracts > 0,
-        perp_contracts=st.perp_contracts,
     )
-
-
-def _merge_tail(pos: dict[str, float], tail: OptionQuote | None, size: float) -> None:
-    if tail:
-        pos[tail.raw_symbol] = pos.get(tail.raw_symbol, 0) + size
 
 
 def _merge_wings(pos: dict[str, float], wings: dict[str, tuple[OptionQuote, float]]) -> None:
@@ -55,16 +49,6 @@ class TailDayResult:
     side: str | None
     actions: list[StrategyAction]
     logs: list[str]
-
-    @property
-    def tail(self) -> OptionQuote | None:
-        primary, _, _ = _primary_wing(self.wings)
-        return primary
-
-    @property
-    def contracts(self) -> float:
-        _, qty, _ = _primary_wing(self.wings)
-        return qty
 
 
 @dataclass

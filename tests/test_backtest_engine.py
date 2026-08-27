@@ -8,7 +8,7 @@ import pandas as pd
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from backtest.engine import BacktestEngine
-from backtest.research.backtest import build_mark_matrix, run_wheel_backtest, wheel_backtest
+from backtest.research.backtest import build_mark_matrix, run_wheel_backtest
 from models.instruments import PERP_COL
 from models.perp import InversePerpSpec
 from models.symbols import OptionChainSnapshot
@@ -58,7 +58,7 @@ class BacktestEngineTest(unittest.TestCase):
         marks = pd.DataFrame({"OPT": [0.10, 0.08]}, index=index)
         spot = pd.Series([100_000.0, 100_000.0], index=index)
 
-        pnl = wheel_backtest(positions, marks, spot, ZERO_COST_CFG)
+        pnl = run_wheel_backtest(positions, marks, spot, ZERO_COST_CFG).pnl
 
         self.assertAlmostEqual(pnl.loc[index[1], "daily_pnl"], 0.02)
         self.assertAlmostEqual(pnl.loc[index[1], "strategy_return"], 0.02)

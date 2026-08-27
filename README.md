@@ -48,8 +48,12 @@
 |-----------|---------|---------|
 | `account.equity_btc` | 1.0 | Account equity (backtest); live reads the Deribit API |
 | `margin.contracts_per_leg` | 1.0 | Target contracts per leg |
-| `margin.max_mm_pct_calm` | **10%** | Normal MM / equity cap |
-| `margin.max_mm_pct_volatile` | **30%** | MM / equity cap during high volatility |
+| `margin.new_risk_limit_calm` | **10%** | New-position MM / equity cap (normal) |
+| `margin.new_risk_limit_volatile` | **5%** | New-position MM / equity cap (volatile — tighter) |
+
+> `max_mm_pct_calm/volatile` are legacy keys: runtime gating uses `new_risk_limit_*`
+> (they only feed defaults when `new_risk_limit_*` is absent).
+> MM = max(span_lite, scenario_shock, delivery_risk_floor) — see `docs/design/deep-crash-margin-floor.md`.
 
 Before opening a position, estimate Portfolio Margin (PM approximation). If the post-add MM% exceeds the current regime's cap, the system automatically reduces the size or skips the leg.
 
@@ -83,7 +87,7 @@ In high volatility, sell both sides (short strangle) — when Vega lifts, daily 
 
 - Target: ~60 DTE, ~12Δ far-dated puts
 - Buy when the premium pool ≥ `min_premium_btc`
-- **Force hedge when short puts exist** (`force_hedge_on_short_put`), even if the pool is short (to compress margin)
+- **Force hedge when short puts exist** (`force_hedge_on_short_put`), overdrawing the pool up to `tail.max_negative_premium_btc` (default 0 = strict budget; excess is size-reduced or rejected)
 - Roll when remaining DTE < 14 days
 
 ## Configuration
@@ -93,8 +97,8 @@ account:
   equity_btc: 1.0
 
 margin:
-  max_mm_pct_calm: 0.10
-  max_mm_pct_volatile: 0.30
+  new_risk_limit_calm: 0.10
+  new_risk_limit_volatile: 0.05
   contracts_per_leg: 1.0
   min_contracts: 0.1
 
@@ -127,9 +131,9 @@ execution:
   perp_order_type: market
 
 backtest:
-  option_fee_btc_per_contract: 0.0003
+  option_trade_fee_btc: 0.0003
   option_slippage_pct: 0.02
-  perp_funding_rate_daily: 0.0
+  perp_funding_rate_8h: 0.0
 ```
 
 ## Running
@@ -151,7 +155,7 @@ python run_trade.py --execute       # PM pre-check, per-leg fill confirmation, f
 
 `--execute` is fail-closed: any failure to query account / positions / open orders / instrument specs / target-portfolio PM stops the run. The option execution order is close shorts, buy protection legs, sell old long legs, open new shorts; limit orders must reach `filled`, on timeout a cancel is attempted, and if cancel fails the leg explicitly enters a partial state. Actual positions, target, average fill prices, order IDs, and the cumulative option fill cash flow (immune to fill-audit truncation) are stored in `output/live/execution_state.json`. By default a strategy target is generated only once per UTC date; a process lock prevents concurrent execution or state adoption under the same output directory.
 
-When installed as a wheel, use `CRYPTO_OPTIONS_CONFIG_DIR` to point to a directory containing `default.yaml`/`account.yaml`, and `CRYPTO_OPTIONS_OUTPUT_DIR` for a writable output directory.
+When installed as a wheel, use `CRYPTO_OPTIONS_CONFIG_DIR` to point to a directory containing `default.yaml`/`account.yaml`, and `CRYPTO_OPTIONS_OUTPUT_DIR` for a writable output directory. The wheel installs a `cot` console entry point (`run_trade.py` itself is not packaged — it shares its name with the `run_trade/` package); `python -m run_trade` also works.
 
 The strategy stage emits `output/substrat/strategy_ledger.csv`, recording strategy actions, premium cashflows, trade intents, risk decisions, and paper fills; Step3's cash summary is based on `premium_cashflow`, with `paper_fill` used only for fill auditing. Under strict risk control, if MM exceeds the cap, short options are force-bought back to reduce risk. Backtest outputs include `output/backtest/pnl.csv` and an auditable event ledger `output/backtest/ledger.csv`; the ledger records option trades, option MTM, perp MTM, perp funding, perp rebalance, and NAV snapshots.
 

@@ -23,9 +23,8 @@ from models.instruments import PERP_COL
 from models.perp import PERP_INSTRUMENT
 from run_trade.live_state import (
     _actual_positions,
-    _new_unique_fills,
-    _option_cashflow,
     _persist_live_state,
+    _prepare_fill_state,
     _prepare_live_context,
 )
 from run_trade.margin_gate import _projected_margin_allowed
@@ -43,7 +42,12 @@ logger = logging.getLogger(__name__)
 
 
 def _snapshot_for_decision(cache: dict, decision_date: str, cfg: dict):
-    """取决策日快照；缺省时 as-of 回退并 restamp。"""
+    """取决策日快照；缺省时 as-of 回退并 restamp。
+
+    无任何「已发生」快照时显式失败而非拿 snapshots[0] 静默吞下——
+    旧兜底会把晚于决策日的未来快照标成决策时刻，正是回测侧 P2-24
+    防前视要拦的场景（回测 continue 跳过；实盘必须 fail-closed）。
+    """
     decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
     day = pd.Timestamp(decision_date)
     decision_ts = datetime(
@@ -59,8 +63,11 @@ def _snapshot_for_decision(cache: dict, decision_date: str, cfg: dict):
             s for s in snapshots
             if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= day.normalize()
         ]
-        snap = prior[-1] if prior else snapshots[0]
-        snap = _restamp_snapshot(snap, decision_ts)
+        if not prior:
+            raise RuntimeError(
+                f"决策日 {decision_date} 之前没有任何期权链快照，拒绝用未来快照出目标"
+            )
+        snap = _restamp_snapshot(prior[-1], decision_ts)
     return snap, day
 
 
@@ -254,14 +261,11 @@ def _execute_live_target(
 
     committed_blob: dict | None = None
     if proposed_strategy is not None:
-        previous = LiveExecutionState.load()
-        existing_fills = list(previous.fills) if previous else []
-        new_fills = _new_unique_fills(existing_fills, fills)
-        all_fills = existing_fills + new_fills
+        # 状态推进（load→去重→现金流）唯一归 _prepare_fill_state；此前这里是一份
+        # 逐行拷贝，与 _persist_live_state 各算一遍（二次磁盘 IO + 重复去重）。
+        previous, new_fills, all_fills, expected_cf = _prepare_fill_state(fills)
         # expected_cashflow = 总余额口径：独立 gross 累加器（previous.gross + 本轮增量），
         # 与 reconcile 从 all_fills 重建的 premium 交叉校验（审计 C4/C5）。
-        prev_gross = previous.gross_option_cashflow_btc if previous else 0.0
-        expected_cf = prev_gross + _option_cashflow(new_fills)
         st, wings = strategy_from_dict(proposed_strategy)
         st, wings = reconcile_strategy_to_actual(
             st,

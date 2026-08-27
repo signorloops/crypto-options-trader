@@ -14,18 +14,20 @@ dependencies = [
   # urllib3 被 deribit/rest.py 直接 import（Retry/HTTPAdapter），不能只靠
   # requests 传递引入——requests 3.x 移除 vendored urllib3 时会炸（P1-15）。
   "urllib3>=2.0,<3",
-  # 历史数据包快照从 pickle 迁往 parquet（P2-26）：pyarrow 是 pandas parquet 后端。
-  "pyarrow>=14.0",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
-  "radon>=6.0",
   "ruff>=0.6",
   # hypothesis 属性测试（tests/test_property_invariants.py）
   "hypothesis>=6.100",
 ]
+
+# 实盘入口：run_trade.py 与 run_trade/ 包同名无法同时进 py-modules，
+# wheel 安装场景经此入口调用（源码运行用 python run_trade.py / python -m run_trade）。
+[project.scripts]
+cot = "run_trade.cli:main"
 
 [tool.setuptools]
 py-modules = [
@@ -62,4 +64,7 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 dev = [
     "coverage>=7.15.4",
     "pytest-cov>=5.0",
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "hypothesis>=6.100",
 ]

@@ -1,57 +1,14 @@
-"""P1 二次回归：对抗复审发现的问题修复。"""
+"""P1 二次回归：对抗复审发现的问题修复。
+
+鉴权错误码分类已合并至 tests/test_p1_execution_path.py 的
+AuthClassificationTest（码表取并集），本文件只保留 P1-6 执行路径回归。
+"""
 
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
 
-from deribit.rest import ApiError, AuthError, DeribitRest
-
-
-class AuthCodeCorrectnessTest(unittest.TestCase):
-    """P1-10 修正：错误码集合必须以官方文档为准。"""
-
-    def _call_with_error(self, code, message):
-        rest = DeribitRest.__new__(DeribitRest)
-        rest.api_key = "k"
-        rest.api_secret = "s"
-        rest.timeout = 5.0
-        rest.base_url = "https://test.invalid/api/v2"
-        rest._session = type("S", (), {"get": None, "post": None, "mount": lambda *a, **k: None})()
-        payload = {"error": {"code": code, "message": message}}
-        with patch.object(rest, "_session") as sess:
-            resp = type("R", (), {
-                "raise_for_status": lambda self: None,
-                "json": lambda self: payload,
-            })()
-            sess.get.return_value = resp
-            sess.mount.return_value = None
-            try:
-                rest._call("private/buy", {}, auth=True)
-            except (AuthError, ApiError) as exc:
-                return type(exc).__name__
-        return "no-error"
-
-    def test_real_auth_codes_are_auth(self) -> None:
-        for code, msg in [
-            (10000, "authorization_required"),
-            (13009, "unauthorized"),
-            (13021, "forbidden"),
-            (11042, "permission_denied"),
-            (13004, "invalid signature"),
-        ]:
-            with self.subTest(code=code):
-                self.assertEqual(self._call_with_error(code, msg), "AuthError")
-
-    def test_non_auth_codes_are_not_misclassified(self) -> None:
-        # 10009=not_enough_funds, 10028=too_many_requests, 10029=not_owner_of_order
-        for code, msg in [
-            (10009, "not enough funds"),
-            (10028, "too many requests"),
-            (10029, "not owner of order"),
-        ]:
-            with self.subTest(code=code):
-                self.assertEqual(self._call_with_error(code, msg), "ApiError")
+from deribit.rest import ApiError
 
 
 class P1FixRegressionTest(unittest.TestCase):

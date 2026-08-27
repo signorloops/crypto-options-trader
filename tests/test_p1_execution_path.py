@@ -15,7 +15,7 @@ from models.perp import InversePerpSpec
 class _MultiLegRest:
     def __init__(self):
         self.placed = []
-        self._fail_next_sell = False
+        self._fail_first_close = False
 
     def private_get(self, method, params):
         if method == "private/get_account_summary":
@@ -30,8 +30,9 @@ class _MultiLegRest:
             return []
         if method in ("private/buy", "private/sell"):
             self.placed.append((method, params["instrument_name"], params["amount"]))
-            if method == "private/sell" and self._fail_next_sell:
-                self._fail_next_sell = False
+            # 平空单走 private/buy（审计复核：原钩子拦 sell 永不触发，恒真测试）
+            if method == "private/buy" and self._fail_first_close:
+                self._fail_first_close = False
                 raise ApiError("Deribit API 错误 (code=10001): rejected")
             return {"order": {"order_id": f"o-{len(self.placed)}", "order_state": "filled",
                               "filled_amount": params["amount"], "average_price": 0.05}}
@@ -65,7 +66,7 @@ def _rebalancer(rest) -> OptionsRebalancer:
 class ReduceLegsContinueOnApiErrorTest(unittest.TestCase):
     def test_close_leg_failure_does_not_block_other_closes(self) -> None:
         rest = _MultiLegRest()
-        rest._fail_next_sell = True  # 第一条 sell 减仓腿失败
+        rest._fail_first_close = True  # 第一条平仓腿（private/buy）失败
         # 目标：把两条 short put 都平掉（reduce_only buy）
         _rebalancer(rest).execute_rebalance({
             "BTC-260101-90000-P": 0.0,
@@ -207,6 +208,8 @@ class AuthClassificationTest(unittest.TestCase):
         # 后者需要重试；归为 AuthError 会误导运维并放弃重试。
         self.assertEqual(self._call_with_error(10009, "not enough funds"), "ApiError")
         self.assertEqual(self._call_with_error(10028, "too many requests"), "ApiError")
+        # 10029=not_owner_of_order（合并自 test_p1_second_pass，取并集）
+        self.assertEqual(self._call_with_error(10029, "not owner of order"), "ApiError")
 
 
 if __name__ == "__main__":

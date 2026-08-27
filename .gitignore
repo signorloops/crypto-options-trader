@@ -8,3 +8,8 @@ dist/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+
+# coverage / hypothesis 本地产物
+.coverage
+.hypothesis/
+htmlcov/

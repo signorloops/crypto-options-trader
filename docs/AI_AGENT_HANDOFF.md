@@ -6,6 +6,8 @@
 > 目标策略：**BTC inverse synthetic short-vol**<br>
 > 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
+>
+> **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/live_state.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
 
 ---
 
@@ -625,9 +627,36 @@ git diff --check                  # 无输出，退出码 0
 git diff --check                  # 无输出，退出码 0
 ```
 
-**仍未解决 / 已知**：A6 后半（sizing 层 `min_contracts` 与整张约束统一；executor 量化半边已由 47919ba 落地）；A10–A13（低）；完整 live event-sourcing；`.github/workflows/ci.yml` 待手动提交（P2 遗留）。
+**仍未解决 / 已知**：A6 后半（sizing 层 `min_contracts` 与整张约束统一；executor 量化半边已由 47919ba 落地）；A10–A13（低）；完整 live event-sourcing；~~`.github/workflows/ci.yml` 待手动提交（P2 遗留）~~ 已由 `3c90920` 提交。
 
-**建议下一步**：A6 后半 → A10–A13 → 可选 live event-sourcing → 提交 CI workflow 文件。
+**建议下一步**：A6 后半 → A10–A13 → 可选 live event-sourcing。
+
+### 0.19 第二十一轮（2026-08-27）：全项目冗余审计 + 修复
+
+> 本轮覆盖此前四轮漏记的架构重构（`85557f1`/`e7a7938`/`36399fc`/`3c90920`），并执行一次 7 维度冗余审计（死代码/重复逻辑/依赖漂移/文档/测试/配置，每维度独立 finder + adversarial verifier；58 条发现，50 confirmed / 7 partial / 0 refuted）。
+
+#### 0.19.1 漏记的四轮（摘要）
+
+- `85557f1`：实盘执行拆为 `run_trade/` 包（cli/executor/live_state/margin_gate），`run_trade.py` 变 21 行薄壳；`36399fc`：force-hedge 透支封顶 `max_negative_premium_btc`（`premium.force_debit_capped`）；`e7a7938`：coverage 基线 + `_build_order`/`_sell_regular_candidates` 拆分 + property 测试；`3c90920`：CI workflow（pytest + ruff）。
+
+#### 0.19.2 冗余审计修复（本轮主体，按批次）
+
+- **死代码删除**：`open_synthetic_btc`/`_merge_tail`/`TailDayResult.tail|.contracts`/`_pool_by_dte(max_dte)`/`should_buy_tail(date_str)`/`wheel_backtest()` 薄包装/engine write-only 属性×2/`PortfolioExposure.perp_contracts`。
+- **creation_date 断链修复**：`option_chain.py` OptionQuote 构造补 `creation_date=meta.creation_date`（P2 daily 判定接线此前从未生效）；synthetic 链同步补。
+- **依赖**：删幽灵依赖 pyarrow（P2-26 parquet 迁移从未落地）与零消费者 radon；CI 改 `uv sync --locked --extra dev` 消费 uv.lock；加 `[project.scripts] cot`；`rm -rf build/`（陈旧构件会泄漏已删模块进 wheel）；`.gitignore` 补 `.coverage/.hypothesis//htmlcov/`。
+- **配置**：`covered_put_spread_factor`+`strangle_extra_put_factor` 死链整条删除（yaml/schema/字段/工厂）；schema 补 `tail.max_negative_premium_btc`（此前写入即 ConfigError）；`data.deribit_currency` 删除（币种唯一事实源 `deribit.currency`）；`backtest.decision_hour_utc` 退出 default.yaml（engine 回退 wheel 段 + schema 跨段一致性校验）；`universe` 校验收紧为单元素；3 个隐藏 MM 参数（`price_shock`/`vol_shock_up`/`perp_mm_rate`）显式入 default.yaml。
+- **测试**：恒真测试修复（`_fail_next_sell` 钩子改拦 `private/buy`——平空单走 buy，原钩子永不触发）；`FillsTruncationTest` 删除（live_execution 版为严格超集）；鉴权码表合并取并集（10029 并入 execution_path）。
+- **重复逻辑收口**：期权净现金流唯一化 `execution/fills.py`（原 live_state 与 strategy_state 两份公式过滤条件已分叉）；`_prepare_fill_state` 收口状态推进（executor 不再复制 `_persist_live_state` 前半段、消除二次 load+重算）；实盘快照兜底 fail-closed（无已发生快照时 raise，不再静默 `snapshots[0]`——对齐回测 P2-24 防前视语义）。
+- **文档**：README×2/PROJECT_GUIDE 保证金上限改 `new_risk_limit_*`（volatile 5% 而非 30%）、MM 三分量补 `delivery_risk_floor`、force-hedge 透支语义更新、`fetch_index_price` 失效引用替换。
+
+#### 0.19.3 验证证据（2026-08-27）
+
+```text
+.venv/bin/python -m pytest        # 341 passed（344 基线 − 删除的 3 例重复/恒真 + 新增钩子语义不变）
+.venv/bin/ruff check .            # All checks passed!
+uv lock && uv sync --extra dev    # 移除 pyarrow/radon/mando/colorama
+uv build --wheel                  # 含 cot 入口；无 step3/旧 run_trade.py 泄漏
+```
 
 ### 0.8 第十轮（2026-07-18）：对抗式深度审计第二轮 — 发现 B1/B2，确认 A1–A9 修复成立
 
