@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -20,6 +19,7 @@ from execution.strategy_state import (
     strategy_to_dict,
 )
 from models.instruments import PERP_COL
+from models.option_math import DEFAULT_DECISION_HOUR_UTC
 from models.perp import PERP_INSTRUMENT
 from run_trade.live_state import (
     _actual_positions,
@@ -32,9 +32,9 @@ from step1_data import run_step1
 from step2_factor import run_step2
 from strategy.tail_engine.cli import run_step3
 from strategy.tail_engine.orchestrator import (
-    _restamp_snapshot,
     latest_target_positions,
     propose_live_day,
+    resolve_decision_snapshot,
     seed_exec_book_from_strategy,
 )
 
@@ -44,31 +44,15 @@ logger = logging.getLogger(__name__)
 def _snapshot_for_decision(cache: dict, decision_date: str, cfg: dict):
     """取决策日快照；缺省时 as-of 回退并 restamp。
 
-    无任何「已发生」快照时显式失败而非拿 snapshots[0] 静默吞下——
-    旧兜底会把晚于决策日的未来快照标成决策时刻，正是回测侧 P2-24
-    防前视要拦的场景（回测 continue 跳过；实盘必须 fail-closed）。
+    委托 orchestrator.resolve_decision_snapshot(on_missing="raise")——
+    实盘必须 fail-closed：无任何「已发生」快照时显式失败而非拿未来快照
+    静默出真金目标（与回测 P2-24 防前视同一规则、不同缺省策略）。
     """
-    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
-    day = pd.Timestamp(decision_date)
-    decision_ts = datetime(
-        day.year, day.month, day.day, decision_hour_utc, 0, 0, tzinfo=UTC,
+    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
+    snap, _decision_ts = resolve_decision_snapshot(
+        cache["snapshots"], decision_date, decision_hour_utc, on_missing="raise",
     )
-    snapshots = cache["snapshots"]
-    snap_by_date = {
-        pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s for s in snapshots
-    }
-    snap = snap_by_date.get(day.normalize())
-    if snap is None:
-        prior = [
-            s for s in snapshots
-            if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= day.normalize()
-        ]
-        if not prior:
-            raise RuntimeError(
-                f"决策日 {decision_date} 之前没有任何期权链快照，拒绝用未来快照出目标"
-            )
-        snap = _restamp_snapshot(prior[-1], decision_ts)
-    return snap, day
+    return snap, pd.Timestamp(decision_date)
 
 
 def _resolve_from_committed_strategy(

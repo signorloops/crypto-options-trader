@@ -12,6 +12,7 @@ from accounting.portfolio import PositionBook
 from models.fees import FeeSchedule, is_daily_option_expiry_by_creation
 from models.instruments import PERP_COL
 from models.option_math import (
+    DEFAULT_DECISION_HOUR_UTC,
     expiry_date,
     expiry_timestamp_utc,
     is_settled,
@@ -90,7 +91,10 @@ class BacktestEngine:
         # 唯一事实源是 wheel.decision_hour_utc；backtest 段同名键仅为旧配置
         # 兼容（schema 校验两段一致），缺省时回退 wheel 段。
         self.decision_hour_utc = int(
-            backtest_cfg.get("decision_hour_utc", self.cfg.get("wheel", {}).get("decision_hour_utc", 9))
+            backtest_cfg.get(
+                "decision_hour_utc",
+                self.cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC),
+            )
         )
         # 交割价缺失时是否允许用结算行 spot 作显式 proxy（默认禁止：payoff 不得静默记 0）。
         self.allow_delivery_price_proxy = bool(backtest_cfg.get("allow_delivery_price_proxy", False))

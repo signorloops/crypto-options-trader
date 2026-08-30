@@ -137,6 +137,14 @@ def expiry_timestamp_utc(expiry_str: str) -> datetime:
     return datetime.combine(d, time(DERIBIT_SETTLEMENT_HOUR_UTC), tzinfo=UTC)
 
 
+DEFAULT_DECISION_HOUR_UTC = 9
+"""wheel.decision_hour_utc 的全项目唯一 fallback（审计 #6/#10）。
+
+config/default.yaml 是配置事实源；此常量只用于 cfg 缺键时的兜底。
+放 models/option_math（纯数学、零下游依赖），backtest engine 与
+strategy/run_trade 都能导入而不引入跨包重依赖。"""
+
+
 def settlement_due(expiration_ts: Any, now: Any) -> bool:
     """交割时刻是否已到（>=）。expiration_ts 为交易所确认的交割时间戳。"""
     return coerce_utc(now) >= coerce_utc(expiration_ts)

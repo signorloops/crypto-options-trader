@@ -12,6 +12,7 @@ from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary
 from execution.paper import PaperBroker
+from models.option_math import DEFAULT_DECISION_HOUR_UTC
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
 from strategy.actions import StrategyAction
@@ -34,6 +35,50 @@ def _series_value(series: pd.Series, date: pd.Timestamp, default):
         return default
     value = series.loc[date]
     return default if pd.isna(value) else value
+
+
+def decision_timestamp(date, decision_hour_utc: int = DEFAULT_DECISION_HOUR_UTC) -> datetime:
+    """决策时刻时间戳：date（任意日期类）+ 指定 UTC 小时。"""
+    d = pd.Timestamp(date).date()
+    return datetime(d.year, d.month, d.day, int(decision_hour_utc), 0, 0, tzinfo=UTC)
+
+
+def resolve_decision_snapshot(
+    snapshots: list[OptionChainSnapshot],
+    date,
+    decision_hour_utc: int = DEFAULT_DECISION_HOUR_UTC,
+    *,
+    on_missing: str = "skip",
+):
+    """决策日快照的 as-of 解析——回测与实盘共用的唯一实现（审计 #6/#10）。
+
+    规则（防前视，P2-24）：优先当日快照；缺失时取最近的「已发生」快照
+    （<= 决策日，绝不用 snapshots[-1] 的未来快照）并 restamp 到决策时刻。
+
+    on_missing:
+    - "skip"（回测）：数据起点前无任何已发生快照 → 返回 None（调用方 continue）；
+    - "raise"（实盘）：raise RuntimeError——实盘绝不能用未来快照出真金目标。
+    返回 (snap, decision_ts)。
+    """
+    day = pd.Timestamp(date).normalize()
+    decision_ts = decision_timestamp(day, decision_hour_utc)
+    snap_by_date = {
+        pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s for s in snapshots
+    }
+    snap = snap_by_date.get(day)
+    if snap is None:
+        prior = [
+            s for s in snapshots
+            if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= day
+        ]
+        if not prior:
+            if on_missing == "raise":
+                raise RuntimeError(
+                    f"决策日 {day.date()} 之前没有任何期权链快照，拒绝用未来快照出目标"
+                )
+            return None, decision_ts
+        snap = _restamp_snapshot(prior[-1], decision_ts)
+    return snap, decision_ts
 
 
 def _restamp_snapshot(snap: OptionChainSnapshot, decision_ts: datetime) -> OptionChainSnapshot:
@@ -136,7 +181,7 @@ def propose_live_day(
     wcfg = wheel_config_from_dict(cfg)
     tcfg = _tail_config(cfg)
     opt_size = wcfg.margin.contracts_per_leg if wcfg.margin else 1.0
-    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
+    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
     ds = str(pd.Timestamp(date).date())
     exec_book = exec_book if exec_book is not None else PositionBook()
     ledger = ledger if ledger is not None else Ledger(initial_equity_btc=0.0)
@@ -280,9 +325,8 @@ def simulate_wheel_with_tail(
     col = underlying_close.columns[0]
     # 日频决策时刻：Deribit 08:00 UTC 交割之后（默认 09:00），到期腿在决策时
     # 已由交易所完成现金交割；早于 08:00 的决策时刻会把当日到期腿误判为未到期。
-    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
+    decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
 
-    snap_by_date = {pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s for s in snapshots}
     st = WheelState()
     wings: dict[str, tuple[OptionQuote, float]] = {}
     all_cols: set[str] = set()
@@ -296,21 +340,11 @@ def simulate_wheel_with_tail(
     premium_cursor = 0
 
     for i, date in enumerate(underlying_close.index):
-        snap = snap_by_date.get(date)
-        decision_ts = datetime(
-            date.year, date.month, date.day, decision_hour_utc, 0, 0, tzinfo=UTC,
+        snap, _ts = resolve_decision_snapshot(
+            snapshots, date, decision_hour_utc, on_missing="skip",
         )
         if snap is None:
-            # 缺当日快照：用最近的「已发生」快照（as-of），不用 snapshots[-1]
-            # （后者可能是未来快照，引入前视偏差）；若无任何已发生快照则跳过——
-            # 数据起点前没有任何已发生信息，用首张（未来）快照等于前视（P2-24）。
-            prior = [
-                s for s in snapshots
-                if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= date
-            ]
-            if not prior:
-                continue
-            snap = _restamp_snapshot(prior[-1], decision_ts)
+            continue
         spot = float(underlying_close.loc[date, col])
         iv = float(_series_value(iv_rank, date, 0.0))
         atm_value = _series_value(iv_series, date, None)
