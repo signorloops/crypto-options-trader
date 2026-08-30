@@ -11,8 +11,7 @@ from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_sym
 from models.symbols import OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.lots import OPTION_CONTRACT_SIZE_BTC, aggregate_short_contracts
-from strategy.rollover import should_roll_tail
-from strategy.tail import PortfolioExposure, estimate_tail_cost, pick_tail_leg, should_buy_tail
+from strategy.tail import PortfolioExposure, estimate_tail_cost, pick_tail_leg, should_buy_tail, should_roll_tail
 from strategy.tail_engine.helpers import _expiry_dte, _tail_side_from_decision, _tail_value_btc, _unit_price_btc
 from strategy.tail_engine.state import _TailContext, _TailTransition
 from strategy.wheel import WheelState

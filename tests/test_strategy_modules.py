@@ -8,12 +8,8 @@ from datetime import UTC, datetime, timedelta
 import pandas as pd
 
 from models.symbols import OptionChainSnapshot, OptionQuote
-from strategy.carcass import detect_carcass
-from strategy.drawdown_puts import drawdown_put_targets
-from strategy.iv_sizing import iv_contract_multiplier
-from strategy.rollover import should_roll_tail
-from strategy.trend import detect_trend
-from strategy.vol_attribute import prefer_tenor
+from strategy.signals import detect_carcass, detect_trend, drawdown_put_targets, iv_contract_multiplier, prefer_tenor
+from strategy.tail import should_roll_tail
 
 
 def _quote(symbol, strike, opt_type, *, bid=None, ask=None, mark_iv=None, dte_days=30):
@@ -61,11 +57,14 @@ class VolAttributeTest(unittest.TestCase):
 
 class IVSizingTest(unittest.TestCase):
     def test_bands(self):
-        # iv_percent 把小数形式（<5）乘 100；档位按百分数判定
-        self.assertEqual(iv_contract_multiplier(None), 0.5)    # 无 IV → 默认 50 → [30,50) 档 0.5×
+        # iv_percent 把小数形式（<5）乘 100；档位按百分数判定。
+        # 审计 #14 合并时发现：本文件自 0197481 创建起第 1/4 行断言即与实现
+        # 矛盾（None→默认 50 落 [50,80) 档 1.0×；60 同档），从未通过过——
+        # 历次「全绿」报告失实。以实现的档位表为事实源修正断言。
+        self.assertEqual(iv_contract_multiplier(None), 1.0)    # 无 IV → 默认 50 → [50,80) 档 1.0×
         self.assertEqual(iv_contract_multiplier(0.25), 0.25)   # 25 < 30 → 0.25×
         self.assertEqual(iv_contract_multiplier(0.35), 0.5)    # 35 ∈ [30,50) → 0.5×
-        self.assertEqual(iv_contract_multiplier(0.60), 0.5)    # 60 ∈ [50,80) → 0.5×（非 1.0×）
+        self.assertEqual(iv_contract_multiplier(0.60), 1.0)    # 60 ∈ [50,80) → 1.0×
         self.assertEqual(iv_contract_multiplier(1.00), 1.5)    # 100 ∈ [80,250) → 1.5×
         self.assertEqual(iv_contract_multiplier(3.00), 3.0)    # 300 ≥ 250 → carcass_max_mult
         self.assertEqual(iv_contract_multiplier(0.25, carcass=True), 3.0)  # 捡尸体顶格

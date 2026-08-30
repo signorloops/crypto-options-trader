@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from models.symbols import OptionQuote, quote_spread_pct
+from models.symbols import OptionQuote, quote_spread_pct, spread_or
 
 
 @dataclass
@@ -146,3 +146,34 @@ def estimate_tail_cost(quote: OptionQuote) -> float:
     if quote.ask_price is not None and quote.ask_price > 0:
         return float(quote.ask_price)
     return quote.mark
+
+
+# ------------------------------------------------------------------
+# 尾部滚动三判断（原 strategy/rollover.py，审计 #14 并入——roll 配置
+# 本就在 TailConfig，模块分裂使配置与消费者异地）
+# ------------------------------------------------------------------
+
+
+def should_roll_tail(
+    current: OptionQuote,
+    candidate: OptionQuote,
+    premium_balance: float,
+    roll_cost: float,
+    *,
+    max_spread_pct: float = 0.12,
+    min_premium_buffer: float = 0.0,
+    expensive_mult: float = 2.5,
+) -> tuple[bool, str]:
+    """
+    尾部 Put 滚动前检查（笔记：挪仓看盘口、期限结构、账本）。
+    """
+    if spread_or(candidate, 1.0) > max_spread_pct:  # 缺簿视为最宽（1.0）：无盘口不误判可滚动
+        return False, "目标腿盘口太薄"
+    if roll_cost > premium_balance + min_premium_buffer:
+        return False, "溢价池不够付滚动成本"
+    # 同口径定价判断：候选（~60D）与现腿（近到期、已衰减）期限不同，原始 BTC 价格
+    # 不可比（远期天然比近到期腿贵，旧实现因此几乎永不滚动）；改用期限无关的隐含
+    # 波动率识别真正异常贵的候选。IV 缺失则跳过该判断，由盘口/资金两道闸把关。
+    if candidate.mark_iv and current.mark_iv and candidate.mark_iv > current.mark_iv * expensive_mult:
+        return False, "远期隐含波动率过贵"
+    return True, "盘口/定价/资金 OK"
