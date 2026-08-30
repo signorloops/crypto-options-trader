@@ -1,4 +1,10 @@
-"""研究因子：IV Rank / regime / 卖单门控（从 step2_factor.py 拆出，供 walk-forward 复用）。"""
+"""研究因子：IV Rank / regime / 卖单门控。
+
+审计 #5 收口：因子层在文档分层里位于策略之上、回测之下，此前物理住在
+backtest/research/ 导致 strategy⇄backtest 包级环（tail_engine/cli 依赖
+backtest.research.factors，walk_forward 又依赖 strategy.tail_engine）。
+迁至 data/（仅依赖 models + strategy.regime），两个方向均单向依赖此层。
+"""
 
 from __future__ import annotations
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 
-from backtest.research.factors import build_factor_frame
 from common import (
     CACHE_PATH,
     STRATEGY_LEDGER_PATH,
@@ -16,6 +15,7 @@ from common import (
     log_setup,
 )
 from data.cache import load_cache
+from data.factors import build_factor_frame
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from strategy.tail_engine.orchestrator import latest_target_positions, simulate_wheel_with_tail
 from strategy.wheel import PERP_COL, WheelState

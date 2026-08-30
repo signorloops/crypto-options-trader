@@ -20,7 +20,7 @@ from backtest.metrics import (
     build_performance_report,
 )
 from backtest.research.backtest import build_mark_matrix, run_wheel_backtest
-from backtest.research.factors import build_factor_frame
+from data.factors import build_factor_frame
 from data.historical import HistoricalMarketBundle
 from models.instruments import PERP_COL
 from strategy.tail_engine.orchestrator import simulate_wheel_with_tail

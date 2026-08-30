@@ -10,9 +10,9 @@ import logging
 
 import pandas as pd
 
-from backtest.research.factors import build_factor_frame
 from common import CACHE_PATH, OUTPUT_DIR, load_config, log_setup
 from data.cache import load_cache
+from data.factors import build_factor_frame
 
 logger = logging.getLogger(__name__)
 

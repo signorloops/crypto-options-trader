@@ -1,7 +1,8 @@
 """Step 3 包门面。
 
-run_step3 不再 module-level import：cli 顶部依赖 backtest.research.factors
-（重研究链路），import 包即拉起会拖累所有只想要 wheel/tail 核心的调用方。
+run_step3 不再 module-level import：cli 顶部依赖 data.factors + 重研究
+链路，import 包即拉起会拖累所有只想要 wheel/tail 核心的调用方。
+（因子层已迁 data/，strategy→backtest 反向边消除，审计 #5。）
 经 __getattr__ 延迟到首次属性访问，`from strategy.tail_engine import run_step3`
 等既有写法不变。
 """
