@@ -334,6 +334,8 @@ def run_strategy(cfg: dict, execute: bool) -> int:
     else:
         logger.info("目标 Perp: 0 张")
 
+    spot = float(cache["underlying_close"].iloc[-1, 0])
+
     if not _projected_margin_allowed(
         cfg,
         execute=execute,
@@ -343,6 +345,8 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         target=target_dict,
         current=actual or {},
         regime=regime,
+        strategy=proposed_strategy,
+        spot=spot,
     ):
         return 1
 
@@ -354,7 +358,6 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         px = f" @ {o.limit_price:.6f}" if o.limit_price else ""
         logger.info(f"  {o.action} {o.amount:.1f} {o.instrument}{px}")
 
-    spot = float(cache["underlying_close"].iloc[-1, 0])
     current_perp = float(actual.get(PERP_COL, 0.0)) if actual is not None else None
     plan = perp.plan_contracts(
         spot,

@@ -9,8 +9,10 @@ import logging
 
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
-from deribit.portfolio_margin import simulate_portfolio_mm
-from models.margin import margin_config_from_dict
+from deribit.portfolio_margin import portfolio_mm_btc, simulate_portfolio_mm
+from execution.strategy_state import strategy_from_dict
+from models.margin import ShortLegRef, margin_config_from_dict
+from models.symbols import OptionQuote
 
 logger = logging.getLogger(__name__)
 
@@ -25,15 +27,55 @@ def _projected_margin_allowed(
     target: dict[str, float],
     current: dict[str, float] | None = None,
     regime: str,
+    strategy: dict | None = None,
+    spot: float | None = None,
 ) -> bool:
+    """下单前的 MM 闸门。
+
+    strategy+spot 提供时（审计 #9）：走 portfolio_mm_btc——本地 span 模型
+    与交易所 simulate_portfolio 双算，分歧超 pm_divergence_tolerance 时
+    fail-closed 取保守上界。此前该防线只在 --account 展示路径生效，
+    下单那一刻本地模型（定仓依据）与交易所 PM 的分歧永远不被发现。
+    """
     if summary is None:
         return True
-    projected_mm = simulate_portfolio_mm(
-        rebalancer.rest,
-        rebalancer.currency,
-        target,
-        spec=perp.spec,
-    )
+
+    shorts: list[ShortLegRef] = []
+    tail: OptionQuote | None = None
+    tail_contracts = 0.0
+    if strategy and spot is not None:
+        st, wings = strategy_from_dict(strategy)
+        shorts = [ShortLegRef(quote=leg.quote, contracts=leg.contracts) for leg in st.shorts]
+        # 主 wing（对冲腿）取第一个非零方向
+        for _side, (quote, qty) in wings.items():
+            if abs(qty) > 1e-9:
+                tail, tail_contracts = quote, qty
+                break
+
+    projected_mm: float | None
+    if shorts or (tail is not None):
+        projected_mm, source = portfolio_mm_btc(
+            shorts,
+            target,
+            spot=float(spot),
+            tail=tail,
+            tail_contracts=tail_contracts,
+            spec=perp.spec,
+            mc=margin_config_from_dict(cfg),
+            rest=rebalancer.rest,
+            currency=rebalancer.currency,
+        )
+        if source == "pm_divergence_conservative":
+            logger.warning(
+                "本地 MM 模型与交易所 API 分歧超容差，已取保守上界（审计 #9 接线）"
+            )
+    else:
+        projected_mm = simulate_portfolio_mm(
+            rebalancer.rest,
+            rebalancer.currency,
+            target,
+            spec=perp.spec,
+        )
     if projected_mm is None:
         message = "无法取得 Deribit 目标组合 projected maintenance margin"
         if execute:
@@ -44,8 +86,6 @@ def _projected_margin_allowed(
 
     # 非空组合却返回 <=0：API 异常（rate-limit 截断 / simulated_positions 未识别 / 接口 bug），
     # 不得放行（审计 D5）——否则真实高 MM 组合越过上限被静默执行。
-    # 带 divergence 容差的 portfolio_mm_btc（deribit/portfolio_margin.py）是独立防线但
-    # 本调用点无 strategy shorts/tail 上下文，此处先做下界合理性 fail-closed。
     target_has_positions = any(abs(float(v)) > 1e-9 for v in target.values())
     if target_has_positions and projected_mm <= 0:
         message = "目标组合非空但 projected MM<=0（疑似 API 异常）"
