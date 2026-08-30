@@ -10,7 +10,7 @@ import pandas as pd
 
 from backtest.metrics import _cagr
 from backtest.walk_forward import _link_oos_equity, iter_walk_forward_folds
-from common import load_config
+from config.loader import load_config
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.tail_engine.orchestrator import simulate_wheel_with_tail
 

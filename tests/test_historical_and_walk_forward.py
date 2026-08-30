@@ -67,7 +67,7 @@ class WalkForwardTest(unittest.TestCase):
         self.assertEqual(folds[0].test_start, dates[60])
 
     def test_run_walk_forward_smoke(self) -> None:
-        from common import load_config
+        from config.loader import load_config
 
         cfg = load_config()
         # 缩短折以提高速度

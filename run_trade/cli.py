@@ -9,7 +9,9 @@ import argparse
 import json
 import logging
 
-from common import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs, load_config, log_setup
+from config.loader import load_config
+from config.logging_setup import log_setup
+from config.paths import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs
 from deribit.executor import OptionsRebalancer
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor

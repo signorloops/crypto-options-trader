@@ -154,7 +154,7 @@ flowchart TB
 | **策略** | 该持有哪些合约？Wheel 处于哪一阶段？ | `strategy/tail_engine/`, `strategy/wheel.py`, `strategy/wheel_lifecycle.py`, `strategy/actions.py` |
 | **会计 / 账本** | 发生了哪些交易、现金流、MTM、NAV？ | `accounting/ledger.py`, `accounting/portfolio.py` |
 | **回测** | 历史持仓赚了多少？ | `step4_backtest.py`, `backtest/engine.py` |
-| **意图 / 风控 / 模拟成交** | 策略目标如何变成可审计 fill？ | `strategy/intents.py`, `risk/limits.py`, `execution/paper.py` |
+| **意图 / 风控 / 模拟成交** | 策略目标如何变成可审计 fill？ | `strategy/intents.py`, `risk/limits.py`, `strategy/tail_engine/paper.py` |
 | **实盘执行** | 如何把目标持仓变成已确认成交的 Deribit 仓位？ | `run_trade/cli.py` → `run_trade/executor.py`, `run_trade/margin_gate.py`, `run_trade/live_state.py`, `deribit/executor.py`, `execution/live_state.py`, `execution/strategy_state.py`, `execution/lock.py` |
 
 因子 **不预测涨跌方向**，只做 **卖权环境门控** 与 **交易模式切换**。
@@ -168,16 +168,19 @@ crypto_options_trader/
 ├── run_all.py              # 离线一键：Step1→4
 ├── run_trade.py            # 实盘薄壳入口（实现拆分在 run_trade/ 包）
 ├── run_walk_forward.py     # walk-forward 离线入口
-├── common.py               # 路径、load_config、输出目录
 ├── io_durability.py        # 原子写 + .bak 回退（data/cache、execution/live_state 共享）
 ├── config/
 │   ├── default.yaml        # 主配置
-│   ├── schema.py           # 配置 schema + 严格校验（未知键拒绝）
+│   ├── schema.py           # SCHEMA/DEFAULTS + 严格校验（未知键拒绝）
+│   ├── paths.py            # 输出/配置路径常量（审计 #33 自 common.py 拆出）
+│   ├── loader.py           # load_config（default+account+env 合并）
+│   ├── logging_setup.py    # 根日志器配置
 │   └── account.example.yaml # API 凭证模板 → 复制为 account.yaml
 ├── step1_data.py           # 数据
-├── step2_factor.py         # 因子（纯函数在 backtest/research/factors.py）
+├── step2_factor.py         # 因子（纯函数在 data/factors.py）
 ├── step4_backtest.py       # 回测（引擎包装在 backtest/research/backtest.py）
 ├── data/
+│   ├── factors.py          # IV Rank / regime 因子帧（审计 #5 自 backtest/research 迁出）
 │   ├── cache.py            # step1 产物缓存（原子写 pickle + .bak 回退）
 │   ├── historical.py       # 历史数据包（snapshots.pkl 落盘/读取）
 │   └── deribit_history.py  # Deribit 历史链增量拉取
@@ -196,10 +199,8 @@ crypto_options_trader/
 │   ├── metrics.py          # 双计价 NAV / CAGR / smoke 标签
 │   ├── walk_forward.py     # walk-forward 折叠与跨折复利
 │   └── research/           # 研究层（不 import 顶层脚本）
-│       ├── factors.py      # IV Rank / regime 因子帧
 │       └── backtest.py     # mark 矩阵 + wheel 回测包装
-├── execution/
-│   ├── paper.py            # Intent/RiskDecision → Fill
+├── execution/             # 纯实盘基础设施（审计 #1 后）
 │   ├── orders.py           # 实盘订单成交确认与超时取消
 │   ├── fills.py            # 期权成交净现金流唯一实现（option_fill_cashflow）
 │   ├── live_state.py       # LiveExecutionState 持久化（原子写 + .bak）

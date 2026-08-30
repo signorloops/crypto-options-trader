@@ -12,7 +12,9 @@ import pandas as pd
 
 from backtest.metrics import attach_usd_nav, build_performance_report
 from backtest.research.backtest import build_mark_matrix, run_wheel_backtest
-from common import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs, load_config, log_setup
+from config.loader import load_config
+from config.logging_setup import log_setup
+from config.paths import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs
 from data.cache import load_cache
 from models.instruments import PERP_COL
 from models.perp import get_perp_spec, get_perp_symbol

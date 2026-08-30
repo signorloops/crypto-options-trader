@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from common import LIVE_LOCK_PATH
+from config.paths import LIVE_LOCK_PATH
 
 
 @contextmanager

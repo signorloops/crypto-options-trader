@@ -3,7 +3,7 @@
 
 import logging
 
-from common import log_setup
+from config.logging_setup import log_setup
 from step1_data import run_step1
 from step2_factor import run_step2
 from step4_backtest import run_step4

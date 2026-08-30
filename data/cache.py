@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from common import CACHE_PATH, UNDERLYING_PATH, ensure_output_dirs
+from config.paths import CACHE_PATH, UNDERLYING_PATH, ensure_output_dirs
 from io_durability import atomic_replace, load_with_bak
 from models.symbols import OptionChainSnapshot
 

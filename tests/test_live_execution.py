@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from common import load_config
+from config.loader import load_config
 from execution.live_state import LiveExecutionState, positions_match
 from execution.lock import live_execution_lock
 from models.instruments import PERP_COL

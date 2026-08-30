@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import unittest
 
-from common import load_config, validate_config
+from config.loader import load_config, validate_config
 from deribit.option_chain import _normalize_iv, parse_deribit_instrument
 
 
