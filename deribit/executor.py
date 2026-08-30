@@ -88,10 +88,12 @@ class RebalanceResult:
 class OptionsRebalancer:
     """根据目标持仓调仓。"""
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, *, rest: DeribitRest | None = None):
         dcfg = cfg["deribit"]
         exec_cfg = cfg["execution"]
-        self.rest = DeribitRest(
+        # rest 可注入（测试桩）：走真实 __init__ 构造而非 __new__ 绕过——
+        # 后者迫使生产代码留 getattr 防御默认（审计 #2 前置）。
+        self.rest = rest or DeribitRest(
             host=dcfg["host"],
             testnet=dcfg.get("testnet", False),
             api_key=dcfg.get("api_key", ""),
@@ -192,8 +194,7 @@ class OptionsRebalancer:
                     fee += abs(float(raw))
                 if found:
                     return fee, "actual"
-        # 测试与 __new__ 构造的实例可能未走 __init__；属性缺失时回退默认费率表
-        schedule = getattr(self, "_fee_schedule", None) or FeeSchedule.from_config(None)
+        schedule = self._fee_schedule
         estimated = schedule.option_trade_fee_btc(
             float(price_btc or 0.0), abs(float(amount or 0.0)),
             datetime.now(UTC).date(),
@@ -308,7 +309,7 @@ class OptionsRebalancer:
 
     def _order_label(self, instrument: str, action: str, amount: float, target: float) -> str:
         return make_order_label(
-            str(getattr(self, "order_label_prefix", "cot")),
+            str(self.order_label_prefix),
             [self.currency, instrument, action, f"{amount:.8f}", f"{target:.8f}"],
         )
 
@@ -809,7 +810,7 @@ class OptionsRebalancer:
                 plan.confirmed_positions,
                 plan.target_positions,
                 valuation_date=vd,
-                option_tolerance=float(getattr(self, "rebalance_threshold", 0.1)),
+                option_tolerance=float(self.rebalance_threshold),
             )
             plan.messages.append("无需调仓" if plan.executed else "无可执行订单，但实际仓位未达到目标")
             return plan
@@ -836,7 +837,7 @@ class OptionsRebalancer:
             residuals = position_residuals(
                 plan.confirmed_positions,
                 plan.target_positions,
-                option_tolerance=float(getattr(self, "rebalance_threshold", 0.1)),
+                option_tolerance=float(self.rebalance_threshold),
             )
             if residuals:
                 plan.messages.append("注意：成交存在容差内残差 " + "; ".join(residuals))

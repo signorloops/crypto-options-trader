@@ -22,7 +22,6 @@ from datetime import UTC, datetime
 from typing import ClassVar
 
 from deribit.executor import OptionsRebalancer
-from models.fees import FeeSchedule
 from models.symbols import OptionQuote
 
 # 共享时间戳：各 audit 回归文件历史 NOW 的同一值（2026-07-10 09:00 UTC）
@@ -101,30 +100,32 @@ class FakeDeribitRest:
 
 
 def make_rebalancer(rest=None, **overrides) -> OptionsRebalancer:
-    """不走 ``__init__``（无网络/配置依赖）构造测试用 OptionsRebalancer。
+    """走真实 ``__init__`` 构造测试用 OptionsRebalancer（rest 注入测试桩）。
 
-    默认值取 20 处旧裸构造样板的中位数：dry_run=False / limit / 偏移 2% /
-    min_order_value 0 / threshold 0.1 / fill 超时与轮询 0s / label 前缀 "cot"，
-    费率表用 ``FeeSchedule.from_config(None)`` 默认档（executor 在缺失时也回退
-    同一默认，见 _fill_fee_btc）。overrides 逐键 setattr 覆盖（含 ``_fee_schedule``
-    等私有属性名）；旧样板的属性集都是这里默认值的子集——多出的属性只是
-    「显式中位数」，executor 各方法只读自己需要的属性，不改变任何行为。
+    审计 #2 前置：此前用 ``__new__`` + setattr 绕过 ``__init__``，迫使生产
+    代码留 5 处 ``getattr(self, ..., 默认)`` 防御分支（配置默认被复制到
+    conftest/prod 两处漂移风险）。默认值经 cfg dict 走真实构造路径；
+    overrides 逐键 setattr 覆盖仅保留测试临时改属性的场景。
     """
-    rebalancer = OptionsRebalancer.__new__(OptionsRebalancer)
-    attrs: dict = {
-        "rest": rest,
-        "currency": "BTC",
-        "dry_run": False,
-        "order_type": "limit",
-        "limit_offset_pct": 0.02,
-        "min_order_value": 0.0,
-        "rebalance_threshold": 0.1,
-        "fill_timeout_seconds": 0.0,
-        "fill_poll_interval_seconds": 0.0,
-        "order_label_prefix": "cot",
-        "_fee_schedule": FeeSchedule.from_config(None),
+    cfg = {
+        "deribit": {"host": "https://test.invalid", "testnet": True},
+        "execution": {
+            "dry_run": False,
+            "order_type": "limit",
+            "limit_offset_pct": 0.02,
+            "min_order_value": 0.0,
+            "rebalance_threshold": 0.1,
+            "fill_timeout_seconds": 0.0,
+            "fill_poll_interval_seconds": 0.0,
+            "order_label_prefix": "cot",
+        },
+        "backtest": {},  # FeeSchedule.from_config 走默认档
     }
-    attrs.update(overrides)
-    for name, value in attrs.items():
+    rebalancer = OptionsRebalancer(cfg, rest=rest)
+    for name, value in overrides.items():
         setattr(rebalancer, name, value)
     return rebalancer
+
+
+# 旧 __new__ 样板的属性集是上述 cfg 默认值的子集；_fee_schedule 由 __init__
+# 从 FeeSchedule.from_config(cfg) 设置（backtest 空段 → 默认档，与旧桩一致）。
