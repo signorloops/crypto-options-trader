@@ -21,13 +21,13 @@ from execution.strategy_state import (
 from models.instruments import PERP_COL
 from models.option_math import DEFAULT_DECISION_HOUR_UTC
 from models.perp import PERP_INSTRUMENT
-from run_trade.live_state import (
+from run_trade.margin_gate import _projected_margin_allowed
+from run_trade.session import (
     _actual_positions,
     _persist_live_state,
     _prepare_fill_state,
     _prepare_live_context,
 )
-from run_trade.margin_gate import _projected_margin_allowed
 from step1_data import run_step1
 from step2_factor import run_step2
 from strategy.tail_engine.cli import run_step3

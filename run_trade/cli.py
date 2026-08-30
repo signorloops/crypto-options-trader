@@ -23,7 +23,7 @@ from models.instruments import PERP_COL
 from models.margin import margin_config_from_dict
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from run_trade.executor import run_strategy
-from run_trade.live_state import adopt_live_state
+from run_trade.session import adopt_live_state
 
 logger = logging.getLogger(__name__)
 

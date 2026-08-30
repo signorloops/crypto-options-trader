@@ -24,7 +24,7 @@ from models.perp import InversePerpSpec
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.intents import IntentAction, TradeIntent
 from strategy.lots import allocate_call_cover, call_cover_capacity_btc, open_synthetic_lot
-from strategy.premium import PremiumPool
+from strategy.premium_pool import PremiumPool
 from strategy.tail_engine.manager import _atomic_tail_decisions
 from strategy.wheel import (
     ShortLeg,

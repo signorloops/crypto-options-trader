@@ -14,7 +14,7 @@ from execution.lock import live_execution_lock
 from models.instruments import PERP_COL
 from models.perp import InversePerpSpec
 from run_trade.executor import _execute_live_target
-from run_trade.live_state import _persist_live_state, _prepare_live_context
+from run_trade.session import _persist_live_state, _prepare_live_context
 
 
 class LiveExecutionTest(unittest.TestCase):
@@ -63,8 +63,8 @@ class LiveExecutionTest(unittest.TestCase):
 
         cfg = copy.deepcopy(load_config())
         with (
-            patch("run_trade.live_state.OptionsRebalancer", FakeRebalancer),
-            patch("run_trade.live_state.PerpExecutor", FakePerp),
+            patch("run_trade.session.OptionsRebalancer", FakeRebalancer),
+            patch("run_trade.session.PerpExecutor", FakePerp),
         ):
             _, perp, summary, actual = _prepare_live_context(cfg, execute=True)
 

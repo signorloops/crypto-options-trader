@@ -12,7 +12,7 @@ from accounting.premium import (
 )
 from models.symbols import OptionQuote
 from strategy.intents import IntentAction, TradeIntent
-from strategy.premium import PremiumPool
+from strategy.premium_pool import PremiumPool
 
 
 def _q(symbol, exp, strike, otype):

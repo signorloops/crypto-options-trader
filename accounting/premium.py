@@ -1,4 +1,9 @@
-"""Premium pool view derived from ledger events."""
+"""读模型：从事件账本推导溢价池视图（PremiumSummary）。
+
+写模型（credit/force_debit 的 PremiumPool）在 strategy/premium_pool.py
+（审计 #16 改名消歧：两个 premium 同名、读写语义不可从名字分辨）。
+
+Premium pool view derived from ledger events."""
 
 from __future__ import annotations
 

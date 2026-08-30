@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from models.margin import MarginConfig
-from strategy.premium import PremiumPool
+from strategy.premium_pool import PremiumPool
 from strategy.tail import TailConfig
 
 

@@ -20,7 +20,7 @@ from strategy.lots import (
     close_lots_when_perp_flat,
     release_call_cover,
 )
-from strategy.premium import PremiumPool
+from strategy.premium_pool import PremiumPool
 from strategy.wheel import ShortLeg, WheelPhase, WheelState, sync_phase
 
 logger = logging.getLogger(__name__)

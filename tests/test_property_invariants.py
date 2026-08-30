@@ -21,7 +21,7 @@ from hypothesis import strategies as st
 from accounting.ledger import EventType, Ledger
 from accounting.premium import PremiumSummary, premium_events_from_pool_entries, sync_pool_from_summary
 from deribit.executor import OptionsRebalancer
-from strategy.premium import PremiumPool
+from strategy.premium_pool import PremiumPool
 
 # Deribit BTC 期权真实网格：tick ∈ {0.0001..0.05}（tick_size_steps 分档），
 # 数量步长 ∈ {0.1, 1, 10}（按合约名义价值分档）。浮点安全上界统一取 1e6。

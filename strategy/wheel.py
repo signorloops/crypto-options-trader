@@ -37,7 +37,7 @@ from strategy.lots import (
     allocate_call_cover,
     call_cover_capacity_btc,
 )
-from strategy.premium import PremiumPool
+from strategy.premium_pool import PremiumPool
 from strategy.signals import (
     carcass_min_premium,
     detect_carcass,

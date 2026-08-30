@@ -31,7 +31,7 @@ from run_trade.executor import (
     _resolve_from_committed_strategy,
     _resolve_strategy_target,
 )
-from run_trade.live_state import _persist_live_state
+from run_trade.session import _persist_live_state
 from strategy.lots import SyntheticExposureLot
 from strategy.tail_engine.manager import _execute_strategy_target
 from strategy.tail_engine.paper import PaperBroker

@@ -133,7 +133,7 @@ flowchart TB
         S3L --> MG[run_trade/margin_gate.py]
         MG --> EX[deribit/executor.py]
         MG --> PP[deribit/perp.py]
-        EX --> LS[run_trade/live_state.py 落状态]
+        EX --> LS[run_trade/session.py 落状态]
     end
 
     S3 --> O3[(positions.csv)]
@@ -155,7 +155,7 @@ flowchart TB
 | **会计 / 账本** | 发生了哪些交易、现金流、MTM、NAV？ | `accounting/ledger.py`, `accounting/portfolio.py` |
 | **回测** | 历史持仓赚了多少？ | `step4_backtest.py`, `backtest/engine.py` |
 | **意图 / 风控 / 模拟成交** | 策略目标如何变成可审计 fill？ | `strategy/intents.py`, `risk/limits.py`, `strategy/tail_engine/paper.py` |
-| **实盘执行** | 如何把目标持仓变成已确认成交的 Deribit 仓位？ | `run_trade/cli.py` → `run_trade/executor.py`, `run_trade/margin_gate.py`, `run_trade/live_state.py`, `deribit/executor.py`, `execution/live_state.py`, `execution/strategy_state.py`, `execution/lock.py` |
+| **实盘执行** | 如何把目标持仓变成已确认成交的 Deribit 仓位？ | `run_trade/cli.py` → `run_trade/executor.py`, `run_trade/margin_gate.py`, `run_trade/session.py`, `deribit/executor.py`, `execution/live_state.py`, `execution/strategy_state.py`, `execution/lock.py` |
 
 因子 **不预测涨跌方向**，只做 **卖权环境门控** 与 **交易模式切换**。
 
@@ -188,7 +188,7 @@ crypto_options_trader/
 │   ├── __main__.py         # python -m run_trade 入口
 │   ├── cli.py              # 子命令展示 + main（status/plan/execute/account/chain）
 │   ├── executor.py         # 实盘编排：目标解析 → 下单 → 对账 → 落状态
-│   ├── live_state.py       # _prepare_fill_state / _persist_live_state / adopt
+│   ├── session.py          # _prepare_fill_state / _persist_live_state / adopt（审计 #16 改名）
 │   └── margin_gate.py      # 实盘下单前 MM 闸门
 ├── accounting/
 │   ├── ledger.py           # 事件账本：交易、MTM、NAV
@@ -514,7 +514,7 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 ## 10. 尾部套保与溢价池
 
-### 10.1 PremiumPool（`strategy/premium.py`）
+### 10.1 PremiumPool（`strategy/premium_pool.py`）
 
 - `credit(amount)`：卖权收权利金
 - `debit(amount)`：买回平仓、买尾部（余额不足时 `debit` 失败）
@@ -537,7 +537,7 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 ### 10.3 建仓条件 `should_buy_tail`
 
-1. **强制套保**：有卖 Put 且 `force_hedge_on_short_put=true` → 溢价池不足时可透支建仓，但透支额受 `tail.max_negative_premium_btc` 封顶（默认 0.0 = 严格预算不透支；超额时按实际扣款比例缩减 wing 张数或拒单，见 `strategy/premium.py` 的 `force_debit_capped`）
+1. **强制套保**：有卖 Put 且 `force_hedge_on_short_put=true` → 溢价池不足时可透支建仓，但透支额受 `tail.max_negative_premium_btc` 封顶（默认 0.0 = 严格预算不透支；超额时按实际扣款比例缩减 wing 张数或拒单，见 `strategy/premium_pool.py` 的 `force_debit_capped`）
 2. **常规**：溢价池 ≥ `min_premium_btc`（0.005 BTC）且存在需套保敞口
 3. **扣款**：一旦买入完整尾部仓位，溢价池按完整估算成本扣款；`premium_pct_to_tail` 只用于预算判断，不会只扣部分成本却记录完整仓位。
 

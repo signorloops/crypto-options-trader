@@ -7,7 +7,7 @@
 > 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层），359 passed / ruff clean**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 >
-> **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/live_state.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
+> **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/session.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
 
 ---
 
@@ -158,7 +158,7 @@ git diff --check                  # 无输出，退出码 0
 
 | 编号 | 严重度 | 位置 | 一句话 | 修复 |
 |------|--------|------|--------|------|
-| D1 | 🟠 Med | `run_trade/live_state.py` 的 `_persist_live_state`（原 `run_trade.py:211`，run_trade 拆包后迁移） | `_persist_live_state` 把 fills 截到 `[-1000:]`，但 `gross_option_cashflow_btc` 无界累加；C4 让 reconcile 从 all_fills 重建 premium → 二者永久偏离、committed premium 系统性低估、尾部预算被压低（**C4 修复引入的回归**） | 移除截断（premium.ledger 本就无界，截 fills 只造口径不一致）；更新 `test_live_execution` 旧断言 |
+| D1 | 🟠 Med | `run_trade/session.py` 的 `_persist_live_state`（原 `run_trade.py:211`，run_trade 拆包后迁移） | `_persist_live_state` 把 fills 截到 `[-1000:]`，但 `gross_option_cashflow_btc` 无界累加；C4 让 reconcile 从 all_fills 重建 premium → 二者永久偏离、committed premium 系统性低估、尾部预算被压低（**C4 修复引入的回归**） | 移除截断（premium.ledger 本就无界，截 fills 只造口径不一致）；更新 `test_live_execution` 旧断言 |
 | D2 | 🟠 Med | `deribit/executor.py:253,211` | `_instrument_rules(symbol, mid)` 按 mid 选 tick，但 `_round_price` 作用在 offset 后的限价；buy 跨 tick 档（真实 BTC 期权 >=0.005 用 0.0005）时生成非 grid 价被 Deribit 10043 拒单 → break 中止整轮 | 拆 `_instrument_rules` 返回原始 info + `_select_tick(info,price)`；按最终限价重选档并自洽取整（≤2 次收敛） |
 | D3 | 🟢 Low | `execution/strategy_state.py:288` | reconcile 的 entry_mark 只从 `new_fills` 取 VWAP；C3 让 partial→retry 保留当日腿，但该腿成交在 partial 期间已落 all_fills（本轮 new_fills 空）→ entry_mark 残留 paper snap mark（**C3/C4 兄弟回归**） | vwaps 改用 `effective_fills`（与 premium 同源） |
 | D4 | 🔴 High | `execution/orders.py` + `deribit/executor.py:556` | `wait_for_order_fill` 超时取消后 raise `OrderNotConfirmed` 不返回部分成交；handler 只 continue → 取消前已部分成交（限价 OTM 期权常见路径）从 confirmed_orders 丢失 → 权利金与 entry_mark 永久偏离 | `OrderNotConfirmed` 携带 `partial_fill`；`_capture_partial_fill` 取消后取终态；handler 记录部分成交 |
@@ -236,7 +236,7 @@ git diff --check                  # 无输出，退出码 0
 | bundle-cache | 🟠 Med | `data/historical.py:159` + `run_walk_forward.py:63` | `bundle_from_cache` 只从**参数**取 `funding_8h/delivery_prices`（默认 None→空），**不从 cache 读**；而 `cache_from_bundle`/step1 把它们写进 cache → `run_walk_forward` 的 cache 回退路径静默丢 funding/delivery（回测不计 perp funding、delivery 退 spot proxy） | round16 finder + solo |
 | E1 | 🟠 Med | `strategy/tail_engine/manager.py`（`_atomic_tail_decisions` / `_apply_margin_controls`；原 `step3_substrat.py:643,916`，行号已迁移） | `_atomic_tail_decisions` 全局拒单（任一 sell_tail 拒 → 全部 buy_tail 拒）错杀未配对的强制 P-wing；`_apply_margin_controls`（含 force_reduce）在 `_execute_strategy_target` 回滚之前已用「含对冲 MM」判定 → 真实无对冲 MM 超 emergency 时强平漏触发 | round15 3/3 |
 | E2 | 🟢 Low | `strategy/wheel.py:376` | `_trim_wind_legs` 遇快照缺腿直接 `continue`，与同文件 `_check_daily_take_profit`（回退 leg.quote.mark）不对称 → REST 缺口 + 上涨趋势时漏平裸/亏 Call | round15 2/2 |
-| E3 | 🟢 Low | `strategy/premium.py:46` | 回滚只还原 `balance`：`total_earned/total_spent` 经 credit/force_debit 反向冲销双计、`overdraft_btc` 无任何递减路径单向永久累加 | round15 3/3 |
+| E3 | 🟢 Low | `strategy/premium_pool.py:46` | 回滚只还原 `balance`：`total_earned/total_spent` 经 credit/force_debit 反向冲销双计、`overdraft_btc` 无任何递减路径单向永久累加 | round15 3/3 |
 | F3 | 🟢 Low | `deribit/perp.py:38,166` + `run_trade.py:147` | `float(NaN)` 不抛 → 绕过 `get_position` 的 fail-closed 与 `execute_plan`/`_actual_positions` 的 `abs(x)>=1` 后置校验（inf 不可利用，仅 NaN）；已被 `positions_match` 兜底，低危 | round16 2/2 |
 | DC1 | 🟢 Low | `models/margin.py:54-65` | `__post_init__` calm 侧保留 B1 同型哨兵（`new_risk_limit_calm==0.10` 当「未设」）→ 直接构造 `MarginConfig(max_mm_pct_calm=0.20, new_risk_limit_calm=0.10)` 时被覆盖为 0.20；config 路径（`margin_config_from_dict` 默认=calm）安全 | round16 finder |
 | DC2 | 🟢 Low | `config/default.yaml` | `backtest.allow_delivery_price_proxy=true` 默认值与自身 fail-closed docstring 矛盾，实盘回测静默用 spot 替代 delivery TWAP | round16 finder |
@@ -304,7 +304,7 @@ git diff --check                  # 无输出，退出码 0
 
 | 编号 | 严重度 | 位置 | 一句话 | 来源 |
 |------|--------|------|--------|------|
-| **R18-2** | 🟠 Med-High | `accounting/premium.py:60-61` + `strategy/premium.py:62-75` | E3 新增的 `reverse_debit` 在池里是 `balance += amount`（正向），但 `premium_events_from_pool_entries` 只把 `type=="credit"` 当正、其余一律 `-amount` → reverse_debit 被记成 `-amount`；rejected buy_tail 回滚时 ledger 回放余额比真实低 `2×cost`，`sync_pool_from_summary` 不仅告警还**覆写**正确的内存池余额为错误值（实证 0.10 → −0.02）→ premium 池/尾部预算系统性压低 | solo 实证（脚本复现） |
+| **R18-2** | 🟠 Med-High | `accounting/premium.py:60-61` + `strategy/premium_pool.py:62-75` | E3 新增的 `reverse_debit` 在池里是 `balance += amount`（正向），但 `premium_events_from_pool_entries` 只把 `type=="credit"` 当正、其余一律 `-amount` → reverse_debit 被记成 `-amount`；rejected buy_tail 回滚时 ledger 回放余额比真实低 `2×cost`，`sync_pool_from_summary` 不仅告警还**覆写**正确的内存池余额为错误值（实证 0.10 → −0.02）→ premium 池/尾部预算系统性压低 | solo 实证（脚本复现） |
 | **R18-1** | 🟡 Med | `strategy/tail_engine/orchestrator.py`（`propose_live_day` wings 回滚，原 `step3_substrat.py:981-983`）+ `strategy/tail_engine/manager.py`（`_rollback_rejected_opens`，原 `:692-741`；行号均已迁移） | `propose_live_day` 在任一 tail 动作被拒时把 `wings` 整盘回滚到 `_manage_tail` 前快照，但 `_rollback_rejected_opens` 只回滚**被拒**动作的 premium；因 `buy_tail` 永不开仓风险（`intents.py:33`）、`sell_tail` 是开仓风险（`:36`），「X 侧滚仓被拒 + Y 侧新买批准」现实可达 → Y 的 wing 被快照抹掉、premium 借记保留、target 仍含它 → live 次日 `positions_match` 误报孤儿 wing 直接 halt | solo trace + 可达性证明 |
 
 ---
@@ -328,7 +328,7 @@ git diff --check                  # 无输出，退出码 0
 
 **R18-2（Med-High）— `accounting/premium.py::premium_events_from_pool_entries` 把 `reverse_debit` 记反号（E3 回归）**
 
-根因：E3 修复（§0.15）在 `PremiumPool` 引入 `reverse_debit`（`strategy/premium.py:62-75`，`balance += amount`，正向）与 `reverse_credit`（`balance -= amount`，负向）。但 `premium_events_from_pool_entries`（`accounting/premium.py:54-69`）的符号判定是 `cashflow = amount if entry_type == "credit" else -amount`——只认 `credit` 为正，`debit`/`reverse_credit`/`reverse_debit` 一律 `-amount`。`reverse_credit` 池效应恰好也是 `-amount`（巧合正确），唯独 `reverse_debit` 池效应是 `+amount` 却被记成 `-amount`。
+根因：E3 修复（§0.15）在 `PremiumPool` 引入 `reverse_debit`（`strategy/premium_pool.py:62-75`，`balance += amount`，正向）与 `reverse_credit`（`balance -= amount`，负向）。但 `premium_events_from_pool_entries`（`accounting/premium.py:54-69`）的符号判定是 `cashflow = amount if entry_type == "credit" else -amount`——只认 `credit` 为正，`debit`/`reverse_credit`/`reverse_debit` 一律 `-amount`。`reverse_credit` 池效应恰好也是 `-amount`（巧合正确），唯独 `reverse_debit` 池效应是 `+amount` 却被记成 `-amount`。
 
 触发路径（常见）：`_execute_strategy_target`（`strategy/tail_engine/manager.py`，原 `step3_substrat.py:744`，行号已迁移）→ 风控 `risk.approve` 在 strict + MM 超限时拒绝 `sell_tail`（opening-risk）→ `_atomic_tail_decisions` 原子拒绝同侧 `buy_tail` → `_rollback_rejected_opens`（同文件）对该 `buy_tail` 调 `pool.reverse_debit(cost)`。随后 `_record_new_premium_events`（`strategy/tail_engine/helpers.py`）把新池条目（含 `debit` + `reverse_debit`）转成 `PREMIUM_CASHFLOW` 事件写账本，`PremiumSummary.from_ledger` 回放得错误余额，`sync_pool_from_summary`（`accounting/premium.py`）**先告警再覆写** `pool.balance/earned/spent`。每条被拒 tail 滚仓都会触发，volatile + strict 高 MM 场景高发。
 
