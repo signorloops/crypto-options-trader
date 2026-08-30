@@ -16,13 +16,10 @@ dependencies = [
   "urllib3>=2.0,<3",
 ]
 
-[project.optional-dependencies]
-dev = [
-  "pytest>=8.0",
-  "ruff>=0.6",
-  # hypothesis 属性测试（tests/test_property_invariants.py）
-  "hypothesis>=6.100",
-]
+# dev 依赖唯一声明在 [dependency-groups].dev（uv 原生，uv.lock 消费）。
+# 审计 #21：此前 [project.optional-dependencies].dev 是第二份列表且已漂移
+# （缺 coverage/pytest-cov），`pip install .[dev]` 装出的环境跑不了
+# coverage 命令——删掉，`--extra dev` 语义不再存在。
 
 # 实盘入口：run_trade.py 与 run_trade/ 包同名无法同时进 py-modules，
 # wheel 安装场景经此入口调用（源码运行用 python run_trade.py / python -m run_trade）。

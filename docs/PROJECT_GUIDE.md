@@ -823,11 +823,11 @@ backtest:
 
 ```bash
 cd <repo 根目录>
-# 推荐：uv（CI 同款，uv.lock 为唯一版本事实源）
-uv sync --extra dev
+# 推荐：uv（CI 同款，uv.lock 为唯一版本事实源；dev group 默认随 sync 安装）
+uv sync
 uv run python -m pytest
 uv run ruff check .
-# 或 pip：
+# 或 pip（requirements*.txt 为兜底镜像，事实源在 pyproject）：
 pip install -r requirements.txt
 pip install -r requirements-dev.txt
 ```
