@@ -1,6 +1,6 @@
 # Coverage Baseline
 
-> 基线日期：2026-08-30（第二十二轮审计 #19 重建）。命令：`.venv/bin/python -m pytest --cov=. --cov-report=term-missing --cov-report=html`
+> 基线日期：2026-08-30（第二十三轮审计 #19 重建）。命令：`.venv/bin/python -m pytest --cov=. --cov-report=term-missing --cov-report=html`
 > 总体：**8773 stmts / 1121 miss = 87%**（含 tests/ 自身；cli 冒烟测试后）。HTML 报告：`htmlcov/index.html`（本地产物，不入库）。
 > 规则：本文件是**只降不升的 ratchet 基线**——任何 PR 使下列数字变差即为回归；
 > 提升后应更新对应行。低于 80% 的模块标 ⚠️，附一行原因与去向。
@@ -15,7 +15,7 @@
 | accounting/premium.py | 96% | |
 | backtest/engine.py | 98% | |
 | deribit/executor.py | 89% | 剩余 42 行主要是 REST 异常分支 |
-| deribit/pricing.py | 100% | 22 轮拆出的限价/tick 原语 |
+| deribit/pricing.py | 100% | 第 22 轮拆出的限价/tick 原语 |
 | execution/live_state.py | 96% | |
 | execution/lock.py | 100% | |
 | execution/paper.py | 100% | |

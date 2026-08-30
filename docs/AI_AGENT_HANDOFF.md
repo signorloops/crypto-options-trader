@@ -4,7 +4,7 @@
 > 项目目录：`/Users/linus/Documents/crypto-options-trader`（历史小节中的 `/home/linus/Documents/crypto_options_trader` 为原 Linux 检出路径，已失效，以本行为准）<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试），336 passed / ruff clean**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 >
 > **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/live_state.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
@@ -601,7 +601,7 @@ git diff --check                  # 无输出，退出码 0
 
 **P1（风险/对齐/基建）**：reduce_only（close）腿 `ApiError` 继续循环而非 break（open 腿仍 break）；`deribit/perp.py` 两步 reversal 开腿失败同轮回补目标（先重读真实仓位，无静默 0.0 兜底）；`rest.py` 时钟校验 fail-closed、auth 错误按 JSON-RPC code（10000/11042/13004/13006/13009/13021）分类（10009/10028/10029 不再误判 AuthError）；`run_trade.py --execute` 主网真金横幅 + 钉死 `dry_run=False`、`_projected_margin_allowed` 放行净减险 rebalance、`show_account` 交叉验证 MM；`portfolio_margin.py` 优先 `maintenance_margin`；`MarginConfig.dynamic_equity_btc` 动态 NAV；结算 `delivery_price` 全链路（propose/simulate/run_step3/walk_forward）；`TailConfig.roll_max_spread_pct/rollover_expensive_mult`；`pyproject.toml` 打包修复。
 
-回归测试：`test_theory_fixes`（P0-1 kink）、`test_wheel_strategy`、`test_live_execution_fees`、`test_live_state_durability`、`test_walk_forward_overlap`、`test_p1_execution_path`、`test_p1_alignment`、`test_p1_settlement_alignment`（`test_live_execution_amount_step` 已整删、镜像用例由 decomposed 层承接；`test_p1_second_pass` 已于第二十二轮删除——与 `test_p1_execution_path` 严格重复，见 §0.20）。
+回归测试：`test_theory_fixes`（P0-1 kink）、`test_wheel_strategy`、`test_live_execution_fees`、`test_live_state_durability`、`test_walk_forward_overlap`、`test_p1_execution_path`、`test_p1_alignment`、`test_p1_settlement_alignment`（`test_live_execution_amount_step` 已整删、镜像用例由 decomposed 层承接；`test_p1_second_pass` 已于第二十三轮删除——与 `test_p1_execution_path` 严格重复，见 §0.20）。
 
 #### 0.18.3 P2（`0d7e408`）：ruff 规则 / 日志持久化 / 数据健壮性 / 清理
 
@@ -676,6 +676,31 @@ run_all.py / run_walk_forward.py  # 冒烟 exit=0
 ```
 
 **仍未解决 / 已知**：A6 后半（sizing 层 `min_contracts` 与整张约束统一）；A10–A13（低）；完整 live event-sourcing。
+
+### 0.20 第二十三轮（2026-08-30）：重构审计 6 维度 + 第一批修复
+
+> 完整报告（40 项发现全文 + 逐条对抗验证证据 + 修复建议）：`docs/audits/round23-refactor-audit-report.md`。方法：6 维度 finder（架构/重复/巨文件/碎片化/测试文档/配置打包）→ 每维度 1 个对抗验证 agent；40 条发现 38 confirmed / 2 refuted（验证还修正了 5 处虚高严重度与多处事实错误）。workflow runId `wf_bb9c006b-eeb`。
+
+#### 0.20.1 本轮已修复（第一批：小改动，5 项）
+
+- **wheel 打包（报告 #3/#4，高）**：`io_durability` 补入 `pyproject.toml` py-modules——此前 wheel 缺该模块，pip install 后 `cot` 入口在 `execution/live_state.py:12` 直接 ModuleNotFoundError（验证 agent 干净 venv 端到端复现）；CI 加「build wheel + 干净 venv 安装 + `cot --help`/import 冒烟」步骤（`uv sync` 是 editable 安装，永远看不见此断裂）。
+- **文档断链（#18，中）**：本文件 6 处 `test_audit_roundN.py` 引用改为第 21 轮后的实际文件名（`:399` 的可运行 pytest 命令此前 file-not-found）；`:604` 回归清单删除两个已不存在的文件；3 个 ADR 同步；新增 `scripts/check_docs_test_refs.py` + CI 步骤守卫（docs/ 引用的 tests/test_*.py 必须存在；docs/audits/ 历史报告豁免）。
+- **PROJECT_GUIDE（#20/#39，中低）**：§15.5 修复 `cb960f3` 弄破的 yaml 围栏并补全 9 个执行键（含 `rebalance_threshold`）；§15.6 与 default.yaml 对齐——`allow_delivery_price_proxy` 从错误的 `true` 改回 `false`（审计 DC2 fail-closed 默认，照抄原文会翻转安全默认），legacy 键移入专门注释；头部 `/home/linus/...` 过期路径删除；§4 模块图补 pricing/orders_common/io_durability。
+- **coverage 基线（#19，中）**：基线表重建为 2026-08-30 实测值（修正 margin 95→93 等 6 处漂移；补 r22 新模块）；CI pytest 加 `--cov-fail-under=86`（实测 87.22%），ratchet 从纯文档声明变为强制门；新增 `tests/test_cli_smoke.py`（`run_trade/cli.py` 0%→33%——145 条语句的 argparse 分发此前完全未测，原文档误称"入口块"）。
+- **重复测试（#17 部分）**：`test_p1_second_pass.py` 整删——唯一用例与 `test_p1_execution_path.py::ReduceLegsContinueOnApiErrorTest` 严格重复（同场景同断言）。
+
+```text
+.venv/bin/python -m pytest -q --cov=. --cov-fail-under=86   # 338 passed（336+2 CLI 冒烟）, 87.22%
+.venv/bin/ruff check .                                       # All checks passed!
+uv build --wheel && 干净 venv cot --help                      # 修后通过（修前 ModuleNotFoundError）
+.venv/bin/python scripts/check_docs_test_refs.py             # docs/ 中的测试文件引用全部有效
+```
+
+#### 0.20.2 待办（第二/三批，见报告「建议实施顺序」）
+
+- **第二批（不变量收口，含 2 项政策决定）**：premium pool 费用口径统一（#11，方向建议"研究改净额"但会改回测数字，需确认）；MM divergence 门是否接进执行路径（#9，改动实盘路径需确认）；其余（#8 结算谓词 / #6+#10 快照 resolver / #7 预计算 plan / #21+#22 配置与依赖收口）为行为保持的机械收口。
+- **第三批（结构性）**：`OptionsRebalancer` 拆分（#2）→ `paper.py` 迁出 `execution/`（#1）→ 因子层搬出 `backtest/`（#5）→ `common.py` 归位（#33）→ 同名模块改名（#16）/ 测试文件重组（#17 主体）/ strategy 微模块合并（#14）。
+- 编号说明：第二十二轮已被 §0.19.4 占用（2026-08-28 收口），本轮顺延为第二十三轮；报告文件名已同步（round23-refactor-audit-report.md）。
 
 ### 0.8 第十轮（2026-07-18）：对抗式深度审计第二轮 — 发现 B1/B2，确认 A1–A9 修复成立
 
