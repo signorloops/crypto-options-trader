@@ -17,7 +17,6 @@ from conftest import put_quote as _put_quote
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from execution.live_state import LiveExecutionState
-from execution.paper import PaperBroker
 from execution.strategy_state import (
     reconcile_strategy_to_actual,
     strategy_from_dict,
@@ -35,6 +34,7 @@ from run_trade.executor import (
 from run_trade.live_state import _persist_live_state
 from strategy.lots import SyntheticExposureLot
 from strategy.tail_engine.manager import _execute_strategy_target
+from strategy.tail_engine.paper import PaperBroker
 from strategy.wheel import ShortLeg, WheelConfig, WheelPhase, WheelState, run_wheel_day
 
 

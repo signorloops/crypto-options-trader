@@ -13,7 +13,6 @@ from conftest import FakeDeribitRest, make_rebalancer
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary
-from execution.paper import PaperBroker
 from models.margin import MarginConfig
 from models.perp import InversePerpSpec, contracts_for_btc_exposure
 from models.symbols import OptionChainSnapshot, OptionQuote
@@ -31,6 +30,7 @@ from strategy.tail_engine.manager import (
     _rollback_rejected_opens,
     _tail_action_rejected,
 )
+from strategy.tail_engine.paper import PaperBroker
 from strategy.wheel import (
     ShortLeg,
     WheelConfig,

@@ -9,7 +9,6 @@ import pandas as pd
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary, sync_pool_from_summary
-from execution.paper import PaperBroker
 from models.symbols import OptionQuote
 from risk.limits import RiskManager
 from strategy.actions import StrategyAction, StrategyActionType
@@ -28,6 +27,7 @@ from strategy.tail_engine.lifecycle import (
     _roll_expiring_wing,
     _settle_expired_wings,
 )
+from strategy.tail_engine.paper import PaperBroker
 from strategy.tail_engine.state import (
     TailDayResult,
     TargetExecutionResult,

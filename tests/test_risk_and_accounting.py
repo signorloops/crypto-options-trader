@@ -6,11 +6,11 @@ import unittest
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary, premium_events_from_pool_entries
-from execution.paper import PaperBroker
 from models.instruments import PERP_COL
 from risk.limits import RiskManager
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.intents import intents_from_target_positions
+from strategy.tail_engine.paper import PaperBroker
 
 
 class RiskAndAccountingTest(unittest.TestCase):

@@ -11,7 +11,6 @@ import pandas as pd
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary
-from execution.paper import PaperBroker
 from models.option_math import DEFAULT_DECISION_HOUR_UTC
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
@@ -24,6 +23,7 @@ from strategy.tail_engine.manager import (
     _manage_tail,
     _tail_action_rejected,
 )
+from strategy.tail_engine.paper import PaperBroker
 from strategy.tail_engine.state import _merge_wings, _primary_wing
 from strategy.wheel import WheelState, run_wheel_day, wheel_config_from_dict, wheel_positions
 
