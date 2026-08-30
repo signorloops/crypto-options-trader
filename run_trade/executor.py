@@ -187,6 +187,7 @@ def _execute_live_target(
     phase: str,
     regime: str,
     proposed_strategy: dict | None = None,
+    option_plan=None,
 ) -> int:
     order_ids: list[str] = []
     fills: list[dict] = []
@@ -196,7 +197,11 @@ def _execute_live_target(
     try:
         # 先期权后 Perp：保护腿 / 短腿依赖屏障必须先确认，再开方向风险（审计 B2）。
         # 旧逻辑在 perp 风险增加时先开 Perp，保护失败会留下裸方向敞口。
-        option_result = rebalancer.execute_rebalance(option_target, valuation_date=decision_date)
+        # option_plan（审计 #7）：把 run_strategy 已规划并展示给操作员的 plan
+        # 直接传入——execute_rebalance 不再二次规划，审阅的 plan 即执行的 plan。
+        option_result = rebalancer.execute_rebalance(
+            option_target, valuation_date=decision_date, plan=option_plan,
+        )
         order_ids.extend(option_result.confirmed_order_ids)
         fills.extend(getattr(option_result, "confirmed_orders", []))
         if not option_result.executed:
@@ -375,4 +380,5 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         phase=phase,
         regime=regime,
         proposed_strategy=proposed_strategy,
+        option_plan=result,
     )

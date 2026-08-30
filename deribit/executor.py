@@ -776,9 +776,19 @@ class OptionsRebalancer:
         target_positions: dict[str, float],
         *,
         valuation_date: str = "",
+        plan: RebalanceResult | None = None,
     ) -> RebalanceResult:
+        """执行调仓到目标仓位。
+
+        plan：可选的已完成 plan_rebalance 结果（审计 #7）。提供时直接执行
+        该 plan，跳过内部 re-plan——每遍规划都要重新拉 account+positions
+        +逐合约 ticker/instrument，重复规划不仅双倍行情延迟，还会让
+        「操作员审阅过的 plan」与「实际执行的 plan」来自两个不同时刻的
+        盘口快照。None 时保持旧行为（内部自行规划）。
+        """
         vd = valuation_date or datetime.now(UTC).date().isoformat()
-        plan = self.plan_rebalance(target_positions)
+        if plan is None:
+            plan = self.plan_rebalance(target_positions)
         if self.dry_run:
             plan.messages.append("dry_run=true，未实际下单")
             return plan
