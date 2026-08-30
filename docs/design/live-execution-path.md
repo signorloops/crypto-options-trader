@@ -177,5 +177,5 @@ Perp 流动性最好、成交最快。但攻击者只问一句：**如果保护�
 - 相关 ADR：`phase-b-barrier.md`（Phase B 屏障细节）、`deep-crash-margin-floor.md`
   （MM 闸门背后的保证金模型）
 - 回归测试：`tests/test_live_execution.py`、`tests/test_audit_r14_d1_d2_d3.py`、
-  `tests/test_live_state_durability.py`、`tests/test_p1_execution_path.py`、
-  `tests/test_p1_second_pass.py`
+  `tests/test_live_state_durability.py`、`tests/test_p1_execution_path.py`
+  （原 test_p1_second_pass.py 已删——严格重复，见审计 #17）

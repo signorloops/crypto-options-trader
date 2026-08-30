@@ -188,4 +188,4 @@ continue 的最坏情形是多一次注定失败的请求；break 的最坏情�
   `deep-crash-margin-floor.md`
 - 回归测试：`tests/test_execution_dependencies.py`（P0-3 屏障三态：
   TransientError / min_order_value / 部分成交）、`tests/test_p1_execution_path.py`
-  （P1-6）、`tests/test_p1_second_pass.py`（P1-6 复核）
+  （P1-6；原复核文件 test_p1_second_pass.py 已删——严格重复，见审计 #17）

@@ -25,6 +25,10 @@ jobs:
       - name: Ruff
         run: uv run ruff check .
 
+      # 审计 #18：pytest 收集发现不了文档里 referenced-but-deleted 的测试文件。
+      - name: Docs test references
+        run: uv run python scripts/check_docs_test_refs.py
+
       - name: Pytest
         run: uv run python -m pytest -q
 
