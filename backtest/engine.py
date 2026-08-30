@@ -14,9 +14,9 @@ from models.instruments import PERP_COL
 from models.option_math import (
     expiry_date,
     expiry_timestamp_utc,
+    is_settled,
     option_payoff_btc,
     parse_option_symbol,
-    settlement_due,
 )
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, get_perp_spec, get_perp_symbol, perp_pnl_btc
 
@@ -421,8 +421,7 @@ class BacktestEngine:
             event_id = f"{symbol}|{parsed.expiry_str}"
             if event_id in settled_ids:
                 continue
-            expiration = expiry_timestamp_utc(parsed.expiry_str)
-            if not settlement_due(expiration, decision_ts):
+            if not is_settled(parsed.expiry_str, decision_ts):
                 continue
             price, is_proxy = self._resolve_delivery_price(
                 symbol, parsed.expiry_str, delivery_prices, raw_spot, curr_spot,
@@ -454,7 +453,7 @@ class BacktestEngine:
                 metadata={
                     "strike": parsed.strike,
                     "option_type": parsed.option_type,
-                    "expiration_timestamp": expiration.isoformat(),
+                    "expiration_timestamp": expiry_timestamp_utc(parsed.expiry_str).isoformat(),
                     "delivery_price": price,
                     "delivery_price_proxy": is_proxy,
                     "delivery_fee_btc": delivery_fee,
@@ -632,7 +631,7 @@ class BacktestEngine:
         event_id = f"{symbol}|{parsed.expiry_str}"
         if event_id in settled_ids:
             return True
-        return settlement_due(expiry_timestamp_utc(parsed.expiry_str), decision_ts)
+        return is_settled(parsed.expiry_str, decision_ts)
 
     def _rebalance_perp(
         self,

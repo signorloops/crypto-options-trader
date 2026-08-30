@@ -142,6 +142,21 @@ def settlement_due(expiration_ts: Any, now: Any) -> bool:
     return coerce_utc(now) >= coerce_utc(expiration_ts)
 
 
+def is_settled(expiry: Any, decision_ts: Any) -> bool:
+    """期权是否已过 Deribit 交割时刻（08:00 UTC）——全项目唯一结算判定谓词。
+
+    审计 #8：此前三处 scanner 各写各的（wheel/backtest 用 timestamp 规则、
+    tail 用 date-only `dte_at(...) != 0`），decision_hour_utc < 8 时同一天
+    会「删掉到期 wing、保留同到期 ITM 短腿」。收口为单一实现：
+    - expiry 可传交易所时间戳（OptionQuote.expiration_utc，首选）或到期日
+      字符串（fallback 到 expiry_timestamp_utc 的 08:00 UTC）；
+    - decision_ts 用决策时刻时间戳（含 decision_hour_utc），而非裸日期。
+    """
+    if isinstance(expiry, str):
+        expiry = expiry_timestamp_utc(expiry)
+    return settlement_due(expiry, decision_ts)
+
+
 def hours_to_expiry(expiration_ts: Any, now: Any) -> float:
     """距交割的小时数；已交割为负值。"""
     return (coerce_utc(expiration_ts) - coerce_utc(now)).total_seconds() / 3600.0

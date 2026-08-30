@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from strategy.wheel import ShortLeg, WheelConfig, WheelState
 
 from models.instruments import PERP_COL
-from models.option_math import coerce_date, expiry_date, option_payoff_btc, settlement_due
+from models.option_math import coerce_date, expiry_date, is_settled, option_payoff_btc
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, contracts_for_btc_exposure
 from models.symbols import OptionChainSnapshot
 from strategy.actions import StrategyAction, StrategyActionType
@@ -58,7 +58,7 @@ def _cash_settle_expired_legs(
     08:00 之前把旧腿提前结算，还可能再开一笔同日到期腿。
     """
     logs: list[str] = []
-    expired = [leg for leg in st.shorts if settlement_due(leg.quote.expiration_utc, date)]
+    expired = [leg for leg in st.shorts if is_settled(leg.quote.expiration_utc, date)]
     if not expired:
         return logs, SettlementIntents(pre_perp=st.perp_contracts)
 

@@ -215,7 +215,7 @@ def propose_live_day(
     if _tail_action_rejected(execution.decisions):
         # 按 side 精细回滚：异侧已批准 buy_tail 保留；当日已结算 wing 不复活（R18-1/C2）
         wings = _rollback_wings_for_rejected_tail(
-            tail_result.wings, wings_snapshot, execution.decisions, date,
+            tail_result.wings, wings_snapshot, execution.decisions, date, cfg,
         )
 
     equity_btc = wcfg.margin.equity_btc if wcfg.margin else 1.0

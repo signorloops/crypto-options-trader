@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pandas as pd
 
-from models.option_math import option_payoff_btc
+from models.option_math import is_settled, option_payoff_btc
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from models.symbols import OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
@@ -50,6 +50,10 @@ def _settle_expired_wings(
     transition: _TailTransition,
     delivery_price: float | None = None,
 ) -> None:
+    # 结算时刻判定统一走 is_settled（审计 #8）：context.date 是裸日期（午夜），
+    # 加 decision_hour_utc 后与 wheel/backtest 的 timestamp 规则一致——
+    # decision_hour < 8 时不再出现「wing 已删、同到期 short 还挂着」的分叉。
+    decision_ts = context.date + pd.Timedelta(hours=_decision_hour(context.raw_config))
     # 结算价优先用交易所交割价；缺省回落当日决策 spot（与 run_wheel_day 对齐，P1-11）
     settle_spot = (
         float(delivery_price)
@@ -58,7 +62,7 @@ def _settle_expired_wings(
     )
     for side in list(transition.wings):
         tail, qty = transition.wings[side]
-        if _expiry_dte(tail.expiry_str, context.date) != 0:
+        if not is_settled(tail.expiry_str, decision_ts):
             continue
         settlement = option_payoff_btc(settle_spot, tail.strike, tail.option_type) * qty
         reason = f"尾部到期结算 {tail.raw_symbol}"
@@ -82,18 +86,28 @@ def _settle_expired_wings(
 def _wings_excluding_settled(
     snapshot: dict[str, tuple[OptionQuote, float]],
     date: pd.Timestamp,
+    cfg: dict | None = None,
 ) -> dict[str, tuple[OptionQuote, float]]:
     """tail 拒单整盘回滚 wings 快照时，排除当日已到期（已被 _settle_expired_wings
     结算并删除）的 wing。
 
-    结算是真实经济事件，不应被 tail 交易拒单的整盘回滚复活——否则次日 _expiry_dte
-    恒为 0 会把同一笔交割重复结算（审计 C2）。仅回滚未到期 wing 到交易前状态。
+    结算是真实经济事件，不应被 tail 交易拒单的整盘回滚复活——否则会重复结算
+    同一笔交割（审计 C2）。仅回滚未到期 wing 到交易前状态。
+    判定与 _settle_expired_wings 同一规则（is_settled，审计 #8）。
     """
+    decision_ts = date + pd.Timedelta(hours=_decision_hour(cfg))
     return {
         side: (quote, qty)
         for side, (quote, qty) in snapshot.items()
-        if _expiry_dte(quote.expiry_str, date) != 0
+        if not is_settled(quote.expiry_str, decision_ts)
     }
+
+
+def _decision_hour(cfg: dict | None) -> int:
+    """decision_hour_utc（审计 #8 配套）：无配置时与全项目 fallback 一致取 9。"""
+    if not cfg:
+        return 9
+    return int(cfg.get("wheel", {}).get("decision_hour_utc", 9))
 
 
 def _rollback_wings_for_rejected_tail(
@@ -101,6 +115,7 @@ def _rollback_wings_for_rejected_tail(
     wings_snapshot: dict[str, tuple[OptionQuote, float]],
     decisions: list,
     date: pd.Timestamp,
+    cfg: dict | None = None,
 ) -> dict[str, tuple[OptionQuote, float]]:
     """仅回滚「有被拒 tail 动作的 side」到 manage 前（恢复旧 wing / 撤销新买，
     排除当日已结算）；异侧已批准 buy_tail 的新 wing 保留（审计 R18-1）。"""
@@ -111,7 +126,7 @@ def _rollback_wings_for_rejected_tail(
         and d.intent.metadata.get("strategy_action_type") in {"sell_tail", "buy_tail"}
     }
     rejected_sides.discard(None)
-    snapshot = _wings_excluding_settled(wings_snapshot, date)
+    snapshot = _wings_excluding_settled(wings_snapshot, date, cfg)
     out = dict(wings_post)
     for side in rejected_sides:
         if side in snapshot:
