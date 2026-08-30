@@ -12,6 +12,7 @@ from enum import StrEnum
 
 import pandas as pd
 
+from models.fees import FeeSchedule
 from models.instruments import PERP_COL
 from models.margin import (
     MarginConfig,
@@ -99,6 +100,10 @@ class WheelConfig:
     min_hours_to_expiry: float = 0.0
     max_entry_spread_pct: float | None = None  # None=不过滤；配置/yaml 可设 0.15
     margin: MarginConfig | None = None
+    # 权利金池费用口径（审计 #11）：提供时开仓/买回按 FeeSchedule 估算费记净额，
+    # 与实盘 reconciliation（option_fill_cashflow = gross - fee）对齐；None 保持
+    # 历史毛额口径（旧测试/研究 yaml 兼容）。
+    fees: FeeSchedule | None = None
 
 
 def _refresh_short_quotes(
@@ -166,6 +171,8 @@ def _trim_wind_legs(
     snap: OptionChainSnapshot,
     ds: str,
     actions: list[StrategyAction],
+    *,
+    fees: FeeSchedule | None = None,
 ) -> list[str]:
     if regime != "volatile" or trend == "range":
         return []
@@ -178,7 +185,7 @@ def _trim_wind_legs(
         cur = _quote_from_snap(snap, leg.quote.raw_symbol)
         mark = cur.mark if cur is not None else leg.quote.mark
         if trend == "up" and leg.option_type == "C" and not (leg is wc and st.perp_contracts > 0):
-            cost = mark * leg.contracts
+            cost = mark * leg.contracts + (fees.option_trade_fee_btc(mark, leg.contracts, ds) if fees else 0.0)
             st.premium.force_debit(cost, f"趋势平 Call {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
@@ -194,7 +201,7 @@ def _trim_wind_legs(
             _remove_leg(st, leg)
             logs.append(f"单边上涨 → 平逆风 Call {leg.quote.raw_symbol}")
         elif trend == "down" and leg.option_type == "P" and leg is not wp:
-            cost = mark * leg.contracts
+            cost = mark * leg.contracts + (fees.option_trade_fee_btc(mark, leg.contracts, ds) if fees else 0.0)
             st.premium.force_debit(cost, f"趋势平 Put {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,
@@ -235,8 +242,14 @@ def _open_short(
     perp_spec: InversePerpSpec | None = None,
     take_profit_pct: float | None = None,
     exit_policy_id: str = "default",
+    fees: FeeSchedule | None = None,
 ) -> str:
-    prem = quote.mark * contracts
+    prem_gross = quote.mark * contracts
+    # 净额口径（审计 #11）：与实盘 reconciliation 对齐——池记 mark - 估算费。
+    # cashflow_btc（策略动作与 ledger 事件）仍记毛额；费用由回测引擎单列
+    # OPTION_TRADE 费用 cashflow，避免双计。
+    fee = fees.option_trade_fee_btc(quote.mark, contracts, ds) if fees else 0.0
+    prem_net = prem_gross - fee
     tag = "日权" if tenor == "daily" else "周期权"
     st.shorts.append(ShortLeg(
         quote=quote, entry_mark=quote.mark, tenor=tenor,
@@ -247,7 +260,7 @@ def _open_short(
     # Covered Call：把名义分配到 synthetic lot（无 lot 时仅靠 capacity 上限约束）
     if option_type == "C" and contracts > 0 and st.lots:
         allocate_call_cover(st.lots, contracts * OPTION_CONTRACT_SIZE_BTC)
-    st.premium.credit(prem, f"卖 {tag} {option_type} {quote.raw_symbol}", ds)
+    st.premium.credit(prem_net, f"卖 {tag} {option_type} {quote.raw_symbol}", ds)
     actions.append(StrategyAction(
         date=ds,
         action_type=StrategyActionType.SELL_TO_OPEN_OPTION,
@@ -255,7 +268,7 @@ def _open_short(
         quantity_delta=-contracts,
         target_quantity=-contracts,
         price_btc=quote.mark,
-        cashflow_btc=prem,
+        cashflow_btc=prem_gross,
         reason=f"卖 {tag} {option_type} {quote.raw_symbol}",
         metadata={
             "option_type": option_type,
@@ -265,12 +278,14 @@ def _open_short(
             "perp_symbol": perp_spec.symbol if perp_spec else None,
             "exit_policy_id": exit_policy_id,
             "take_profit_pct": take_profit_pct,
+            "fee_btc": fee,
+            "net_credit_btc": prem_net,
         },
     ))
     d = quote.delta or 0
     return (
         f"卖 {option_type} {quote.raw_symbol}（{tag} DTE={quote.dte}）"
-        f" ×{contracts:.0f} 张，Δ≈{abs(d):.0%}，权利金 ≈{prem:.4f} BTC"
+        f" ×{contracts:.0f} 张，Δ≈{abs(d):.0%}，权利金 ≈{prem_net:.4f} BTC（毛 {prem_gross:.4f}）"
     )
 
 
@@ -476,6 +491,7 @@ def _open_candidate_leg(
             cfg.volatile_daily_take_profit_pct if tenor == "daily" else None
         ),
         exit_policy_id="daily_take_profit" if tenor == "daily" else "default",
+        fees=cfg.fees,
     )
 
 
@@ -563,6 +579,7 @@ def _sell_drawdown_candidates(
                 cfg.volatile_daily_take_profit_pct if tenor == "daily" else None
             ),
             exit_policy_id="daily_take_profit" if tenor == "daily" else "default",
+            fees=cfg.fees,
         )
         logs.append(f"{message} [下跌分批 {target_dte}D]")
     return logs
@@ -625,7 +642,7 @@ def run_wheel_day(
     sync_phase(st)
 
     logs.extend(_check_daily_take_profit(st, snap, cfg, regime, ds, carcass, actions))
-    logs.extend(_trim_wind_legs(st, trend, regime, snap, ds, actions))
+    logs.extend(_trim_wind_legs(st, trend, regime, snap, ds, actions, fees=cfg.fees))
 
     sync_phase(st)
 
@@ -687,4 +704,5 @@ def wheel_config_from_dict(cfg: dict) -> WheelConfig:
         min_hours_to_expiry=w.get("min_hours_to_expiry", 0.0),
         max_entry_spread_pct=w.get("max_entry_spread_pct", 0.15),
         margin=margin_config_from_dict(cfg),
+        fees=FeeSchedule.from_config(cfg),
     )

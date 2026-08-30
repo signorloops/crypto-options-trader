@@ -283,7 +283,9 @@ def _check_daily_take_profit(
         cur_mark = cur.mark if cur is not None else leg.quote.mark
         pct = _short_profit_pct(leg, cur_mark)
         if pct >= threshold:
-            cost = cur_mark * leg.contracts
+            cost = cur_mark * leg.contracts + (
+                cfg.fees.option_trade_fee_btc(cur_mark, leg.contracts, ds) if cfg.fees else 0.0
+            )
             st.premium.force_debit(cost, f"买回日权 {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
                 date=ds,

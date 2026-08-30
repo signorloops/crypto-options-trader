@@ -7,7 +7,13 @@ from dataclasses import dataclass, field
 
 @dataclass
 class PremiumPool:
-    """累计权利金（BTC），用于拨款买尾部期权。"""
+    """累计权利金（BTC），用于拨款买尾部期权。
+
+    费用口径（审计 #11）：净额。WheelConfig.fees 接线时开仓 credit /
+    买回 debit 均按 FeeSchedule 估算费后的净额入账，与实盘 reconciliation
+    （execution/fills.option_fill_cashflow = 毛额 - fee）同口径——研究侧
+    高估可用尾部预算的分歧已消除。fees=None（旧配置/测试）保持历史毛额。
+    """
 
     balance_btc: float = 0.0
     total_earned_btc: float = 0.0
