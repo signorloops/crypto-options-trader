@@ -152,6 +152,140 @@ SCHEMA: dict[str, dict[str, str]] = {
 REQUIRED_SECTIONS = set(SCHEMA)
 ALLOWED_SECTIONS = set(SCHEMA) | {"universe"}
 
+# 配置默认值层（审计 #22）：section → key → 出厂默认。此前值维度有三份
+# 竞争事实源——default.yaml、dataclass 默认、散布在 ~113 处 consumer 的
+# .get(key, 字面量)——已实测漂移（engine option_slippage_pct 回退 0.0 而
+# yaml 是 0.02）。本表与 SCHEMA 同文件共同演化；tests/test_config_defaults_parity.py
+# 强制三处一致（SCHEMA keys == DEFAULTS keys == default.yaml keys，且
+# default.yaml 值 == DEFAULTS 值）。consumer 的 .get 字面量应改为读本表。
+DEFAULTS: dict[str, dict[str, Any]] = {
+    "deribit": {
+        "host": "https://www.deribit.com",
+        "testnet": False,
+        "api_key": "",
+        "api_secret": "",
+        "currency": "BTC",
+        "perp_symbol": "BTC-PERPETUAL",
+    },
+    "perp": {
+        "contract_size_usd": 10,
+        "settle_ccy": "BTC",
+    },
+    "factor": {
+        "iv_rank_window": 20,
+        "iv_rank_min": 0.30,
+        "volatile_iv_rank": 0.65,
+        "volatile_iv_jump": 0.12,
+        "volatile_daily_move": 0.03,
+        "write_detail_csv": False,
+    },
+    "account": {
+        "equity_btc": 1.0,
+    },
+    "margin": {
+        "new_risk_limit_calm": 0.10,
+        "new_risk_limit_volatile": 0.05,
+        "emergency_reduce_limit": 1.0,
+        "pm_divergence_tolerance": 0.50,
+        "contracts_per_leg": 1.0,
+        "min_contracts": 0.1,
+        "contingency_btc": 0.01,
+        "price_shock": 0.175,
+        "vol_shock_up": 0.45,
+        "perp_mm_rate": 0.01,
+        "tail_mm_offset": 0.35,
+        "itm_put_mm_factor": 0.45,
+    },
+    "risk": {
+        "strict": True,
+    },
+    "wheel": {
+        "sell_mode": "premium",
+        "min_sell_premium_btc": 0.01,
+        "put_delta": 0.25,
+        "call_delta": 0.25,
+        "max_sell_delta": 0.35,
+        "weekly_dte": 7,
+        "daily_max_dte": 3,
+        "volatile_daily_take_profit_pct": 0.80,
+        "carcass_iv_min_pct": 100.0,
+        "carcass_spread_min_pct": 0.08,
+        "carcass_max_iv_mult": 3.0,
+        "carcass_take_profit_floor_pct": 0.65,
+        "drawdown_size_multiplier": 0.8,
+        "trend_lookback": 10,
+        "decision_hour_utc": 9,
+        "min_hours_to_expiry": 0.0,
+        "max_entry_spread_pct": 0.15,
+    },
+    "tail": {
+        "enabled": True,
+        "put_delta": 0.12,
+        "call_delta": 0.12,
+        "far_dte": 60,
+        "rollover_dte": 14,
+        "roll_max_spread_pct": 0.12,
+        "rollover_expensive_mult": 2.5,
+        "min_premium_btc": 0.005,
+        "premium_pct_to_tail": 0.50,
+        "force_hedge_on_short_put": True,
+        "max_negative_premium_btc": 0.0,
+        "max_entry_spread_pct": 0.20,
+    },
+    "execution": {
+        # dry_run 不设默认：CLI 无条件钉死（--plan→True / --execute→False），
+        # 配置值不生效（审计 P1-9）。
+        "order_type": "limit",
+        "limit_offset_pct": 0.02,
+        "perp_order_type": "market",
+        "perp_limit_offset_pct": 0.002,
+        "min_order_value": 0.001,
+        "rebalance_threshold": 0.10,
+        "fill_timeout_seconds": 15,
+        "fill_poll_interval_seconds": 0.5,
+        "order_label_prefix": "cot",
+        "one_decision_per_day": True,
+    },
+    "backtest": {
+        "option_trade_fee_btc": 0.0003,
+        "option_trade_fee_cap_pct": 0.125,
+        "option_slippage_pct": 0.02,
+        "option_delivery_rate": 0.00015,
+        "option_delivery_cap_pct": 0.125,
+        "perp_trade_fee_bps": 5.0,
+        "perp_funding_rate_8h": 0.0,
+        "allow_delivery_price_proxy": False,
+    },
+    "data": {
+        "source": "synthetic",
+        "trading_days": 90,
+        "append_history": True,
+        "max_history_days": 252,
+        "historical_path": "",
+        "fetch_funding_history": False,
+    },
+    "walk_forward": {
+        "train_days": 60,
+        "test_days": 20,
+        "step_days": 20,
+    },
+}
+
+
+def section_default(section: str, key: str, override: dict | None = None) -> Any:
+    """读一个配置默认值；override（某段 mapping）里有键则优先。
+
+    给 consumer 收口 .get(key, 字面量) 用：``section_default("wheel", "put_delta", w)``
+    等价于 ``w.get("put_delta", <与 yaml 同源的默认>)``，但默认值来自
+    唯一事实源（tests 强制与 default.yaml 逐值一致）。
+    """
+    if override is not None and key in override:
+        return override[key]
+    try:
+        return DEFAULTS[section][key]
+    except KeyError as exc:
+        raise ConfigError(f"无默认值可读：{section}.{key}") from exc
+
 
 class ConfigError(ValueError):
     """配置校验错误（ValueError 子类，保持既有 except ValueError 兼容）。"""

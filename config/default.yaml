@@ -68,6 +68,7 @@ wheel:
 tail:
   enabled: true
   put_delta: 0.12
+  call_delta: 0.12               # Call wing 目标 delta（裸短 Call 时对冲用）
   far_dte: 60
   rollover_dte: 14
   roll_max_spread_pct: 0.12

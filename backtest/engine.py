@@ -9,6 +9,7 @@ import pandas as pd
 
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
+from config.schema import DEFAULTS
 from models.fees import FeeSchedule, is_daily_option_expiry_by_creation
 from models.instruments import PERP_COL
 from models.option_math import (
@@ -86,7 +87,11 @@ class BacktestEngine:
         self.initial_equity_btc = float(self.cfg.get("account", {}).get("equity_btc", 1.0))
         backtest_cfg = self.cfg.get("backtest", {})
         self.fees = FeeSchedule.from_config(self.cfg)
-        self.option_slippage_pct = float(backtest_cfg.get("option_slippage_pct", 0.0))
+        # 审计 #22：回退值此前是 0.0 而 default.yaml 是 0.02——手搓 dict 的
+        # 调用方会静默拿到零滑点。改读 DEFAULTS（与 yaml 逐值一致，有 parity 测试）。
+        self.option_slippage_pct = float(
+            backtest_cfg.get("option_slippage_pct", DEFAULTS["backtest"]["option_slippage_pct"])
+        )
         # 回测行的决策时刻：与 step3 一致取 Deribit 08:00 UTC 交割之后（默认 09:00）。
         # 唯一事实源是 wheel.decision_hour_utc；backtest 段同名键仅为旧配置
         # 兼容（schema 校验两段一致），缺省时回退 wheel 段。
