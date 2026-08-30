@@ -1,7 +1,7 @@
 # BTC Inverse Synthetic Short-Vol：AI Agent 交接文档
 
 > 交接日期：2026-07-18（Asia/Hong_Kong）<br>
-> 项目目录：`/home/linus/Documents/crypto_options_trader`<br>
+> 项目目录：`/Users/linus/Documents/crypto-options-trader`（历史小节中的 `/home/linus/Documents/crypto_options_trader` 为原 Linux 检出路径，已失效，以本行为准）<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
 > 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。

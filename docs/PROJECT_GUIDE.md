@@ -1,7 +1,6 @@
 # Crypto Options Trader — 完整项目指南
 
-> 路径：`/home/linus/Documents/crypto_options_trader/`
-> 版本：与当前代码库同步（2026-07）
+> 版本：与当前代码库同步（2026-08-30，第二十二轮审计修复后）
 > 受众：需要自己维护、扩展或实盘部署的开发者
 
 ---
@@ -170,6 +169,7 @@ crypto_options_trader/
 ├── run_trade.py            # 实盘薄壳入口（实现拆分在 run_trade/ 包）
 ├── run_walk_forward.py     # walk-forward 离线入口
 ├── common.py               # 路径、load_config、输出目录
+├── io_durability.py        # 原子写 + .bak 回退（data/cache、execution/live_state 共享）
 ├── config/
 │   ├── default.yaml        # 主配置
 │   ├── schema.py           # 配置 schema + 严格校验（未知键拒绝）
@@ -243,7 +243,9 @@ crypto_options_trader/
 │   ├── option_chain.py     # 拉链解析
 │   ├── portfolio_margin.py # simulate_portfolio API（实盘 MM）
 │   ├── executor.py         # 期权调仓
-│   └── perp.py             # 永续调仓（PerpExecutor）
+│   ├── perp.py             # 永续调仓（PerpExecutor）
+│   ├── pricing.py          # 限价构建 + tick 取整原语（executor/perp 共享）
+│   └── orders_common.py    # 订单字段共享（label/类型归一）
 ├── output/                 # 运行时产物（可删后重跑）
 └── docs/
     ├── PROJECT_GUIDE.md    # 本文档
@@ -764,16 +766,17 @@ execution:
   order_type: limit
   limit_offset_pct: 0.02
   perp_order_type: market
+  perp_limit_offset_pct: 0.002
+  min_order_value: 0.001
+  rebalance_threshold: 0.10
   fill_timeout_seconds: 15
   fill_poll_interval_seconds: 0.5
+  order_label_prefix: "cot"
+  one_decision_per_day: true
 ```
 
 > `execution.dry_run` 已在 default.yaml 移除：干跑/实盘由 CLI 钉死
 > （`--plan` → True、`--execute` → False），配置值不生效。
-  one_decision_per_day: true
-  perp_limit_offset_pct: 0.002
-  min_order_value: 0.001
-```
 
 ### 15.6 回测成本
 
@@ -781,16 +784,17 @@ execution:
 backtest:
   option_trade_fee_btc: 0.0003
   option_trade_fee_cap_pct: 0.125
-  option_fee_btc_per_contract: 0.0003   # 旧别名
   option_slippage_pct: 0.02
   option_delivery_rate: 0.00015
   option_delivery_cap_pct: 0.125
   perp_trade_fee_bps: 5.0
   perp_funding_rate_8h: 0.0
-  perp_funding_rate_daily: 0.0          # 旧别名 → 8h = daily/3
-  decision_hour_utc: 9
-  allow_delivery_price_proxy: true      # 仅 synthetic smoke
+  allow_delivery_price_proxy: false     # 审计 DC2 默认 fail-closed；synthetic smoke 由入口显式开启
 ```
+
+> Legacy 键（schema 兼容注册，**不在 default.yaml**）：`backtest.option_fee_btc_per_contract`
+> （→ `option_trade_fee_btc`）、`backtest.perp_funding_rate_daily`（→ `8h = daily/3`）、
+> `backtest.decision_hour_utc`（→ 唯一事实源 `wheel.decision_hour_utc`）。新配置勿用。
 
 ---
 
