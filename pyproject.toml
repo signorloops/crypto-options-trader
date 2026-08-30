@@ -30,8 +30,11 @@ dev = [
 cot = "run_trade.cli:main"
 
 [tool.setuptools]
+# 平铺布局下根目录 py-module 必须逐一枚举；漏一个（审计 #3/#4：io_durability）
+# wheel 就缺模块、安装后 cot 入口直接 ModuleNotFoundError。
 py-modules = [
   "common",
+  "io_durability",
   "run_all",
   "run_walk_forward",
   "step1_data",

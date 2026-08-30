@@ -27,3 +27,13 @@ jobs:
 
       - name: Pytest
         run: uv run python -m pytest -q
+
+      # 审计 #3/#4：uv sync 是 editable 安装、根目录模块从源码解析，
+      # wheel 缺 py-module（如 io_durability）CI 完全看不见——必须真构建真装。
+      - name: Wheel smoke test
+        run: |
+          uv build --wheel
+          python -m venv /tmp/wheelvenv
+          /tmp/wheelvenv/bin/pip install --quiet dist/*.whl
+          /tmp/wheelvenv/bin/cot --help
+          /tmp/wheelvenv/bin/python -c "import execution.live_state, data.cache"
