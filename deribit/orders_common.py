@@ -10,6 +10,7 @@ executor._order_slices 与 PerpExecutor.plan_contracts 手工展开同一步骤�
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass, field
 
 # make_order_label 契约（勿改）：
 # digest = sha256(payload)[:16]（16 位 hex）、label = f"{prefix}-{digest}"[:64]。
@@ -62,3 +63,39 @@ def slices(current: float, target: float, min_delta: float) -> list[tuple[str, f
     if abs(target) < abs(current):
         return [("buy" if delta > 0 else "sell", abs(delta), True, TAG_REDUCE)]
     return [("buy" if delta > 0 else "sell", abs(delta), False, TAG_OPEN)]
+
+
+# ------------------------------------------------------------------
+# 调仓计划数据类（审计 #2 自 executor.py 下沉：planner/executor 共用，
+# 消除 planner→executor 循环导入）
+# ------------------------------------------------------------------
+
+@dataclass
+class OrderPlan:
+    instrument: str
+    action: str          # buy | sell
+    amount: float        # 张数
+    order_type: str
+    limit_price: float | None = None
+    reason: str = ""
+    reduce_only: bool = False
+    label: str = ""
+    # A 平短/降风险 → B 买 mandatory hedge → C 卖旧 long hedge → D 开新短腿
+    phase: str = "D"
+
+
+@dataclass
+class RebalanceResult:
+    currency: str
+    equity_btc: float
+    target_positions: dict[str, float]
+    current_positions: dict[str, float]
+    orders: list[OrderPlan] = field(default_factory=list)
+    executed: bool = False
+    messages: list[str] = field(default_factory=list)
+    confirmed_positions: dict[str, float] = field(default_factory=dict)
+    confirmed_order_ids: list[str] = field(default_factory=list)
+    confirmed_orders: list[dict] = field(default_factory=list)
+    planning_errors: list[str] = field(default_factory=list)
+    unexecutable_instruments: list[str] = field(default_factory=list)
+    blocked_dependents: list[str] = field(default_factory=list)
