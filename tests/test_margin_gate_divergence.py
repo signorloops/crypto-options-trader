@@ -17,6 +17,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from conftest import make_rebalancer
+
+from models.perp import InversePerpSpec
 from run_trade.margin_gate import _projected_margin_allowed
 
 
@@ -136,3 +139,49 @@ class MarginGateDivergenceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- P1-12 净减险放行（审计 #17 重组拆入）----
+
+
+class ReduceOnlyMarginGateTest(unittest.TestCase):
+    def _gate_target(self, *, target: dict[str, float], current: dict[str, float]) -> bool:
+        from deribit.perp import PerpExecutor
+        from run_trade.margin_gate import _projected_margin_allowed
+
+        class FakeRestPM:
+            def private_get(self, method, params):
+                if method == "private/simulate_portfolio":
+                    return {"maintenance_margin": 0.50}  # 超 10% 上限
+                return {}
+
+        rebalancer = make_rebalancer(FakeRestPM())
+        perp = PerpExecutor.__new__(PerpExecutor)
+        perp.spec = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
+        summary = {"equity": 1.0, "maintenance_margin": 0.60}
+        cfg = {"margin": {"max_mm_pct_calm": 0.10}}
+        return _projected_margin_allowed(
+            cfg,
+            execute=True,
+            rebalancer=rebalancer,
+            perp=perp,
+            summary=summary,
+            target=target,
+            current=current,
+            regime="normal",
+        )
+
+    def test_reduce_only_rebalance_allowed_when_over_limit(self) -> None:
+        # P1-12：净减仓调仓即使目标 MM 超上限也应放行
+        # 目标把 -1.0 张减到 -0.2 张（净减仓）
+        allowed = self._gate_target(
+            target={"BTC-260101-90000-P": -0.2}, current={"BTC-260101-90000-P": -1.0},
+        )
+        self.assertTrue(allowed, "净减仓调仓即使超 new_risk 上限也应放行")
+
+    def test_risk_increasing_rebalance_blocked_when_over_limit(self) -> None:
+        # 目标从 -0.2 加到 -1.0（加风险）
+        allowed = self._gate_target(
+            target={"BTC-260101-90000-P": -1.0}, current={"BTC-260101-90000-P": -0.2},
+        )
+        self.assertFalse(allowed, "加风险调仓超上限应被拒")

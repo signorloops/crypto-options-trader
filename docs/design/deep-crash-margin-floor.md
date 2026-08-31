@@ -201,4 +201,4 @@ span 是逐腿计价，floor 是全局配对。）
   `phase-b-barrier.md`
 - 回归测试：`tests/test_theory_fixes.py`（DeepCrashMarginFloorTest 9 例 +
   kink 2 例）、`tests/test_wheel_strategy.py`（floor 进入定仓）、
-  `tests/test_audit_r14_d1_d2_d3.py`（MM 闸门下界）
+  `tests/test_executor_settlement_paths.py（按行为拆分）`（MM 闸门下界）

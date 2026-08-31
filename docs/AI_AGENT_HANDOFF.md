@@ -131,7 +131,7 @@ git diff --check                  # 无输出，退出码 0
 
 **审计覆盖**：9 维度 finder（lot-conservation / premium-tail-budget / margin-model / settlement-expiry / execution-barriers / backtest-accounting / strategy-rules / live-state-targets / committed-strategy-state）。其中 5 维度 finder 因 429 中断无产出（premium-tail / execution-barriers / backtest-accounting / strategy-rules / live-state-targets），仍为下轮 backlog。存活的 margin / settlement / committed-strategy-state 三维度 + solo 复核的 lot-conservation 共产出上述 8 条（finder 已产出但 verifier 被 429 掐断的 lot-conservation「capacity rally」、committed-strategy-state「partial 丢权利金 / reconcile 漏释放 cover / expected_cashflow 恒等」均由主 Agent 独立 trace 确认）。
 
-**测试**（`tests/test_audit_r13_c1_f1_l1_c2_c3_c4_c5_l2.py`，10 用例，纪律：现状能过、修完即红）：C1 多头不计 MM；F1 OTM 交割费=0；L1 rally capacity 扣 matched；C2 `_wings_excluding_settled` 排除到期 wing；C3 confirmed 复用 / partial 不复用陈旧；C4 全量重建 premium；C5 分歧告警；L2 partial / 平仓释放 cover。
+**测试**（`tests/test_wing_settlement.py 等（按行为拆分，见 §0.20.3）`，10 用例，纪律：现状能过、修完即红）：C1 多头不计 MM；F1 OTM 交割费=0；L1 rally capacity 扣 matched；C2 `_wings_excluding_settled` 排除到期 wing；C3 confirmed 复用 / partial 不复用陈旧；C4 全量重建 premium；C5 分歧告警；L2 partial / 平仓释放 cover。
 
 **验证证据**：
 
@@ -173,7 +173,7 @@ git diff --check                  # 无输出，退出码 0
 | R1 | 🟠 Med | `backtest/walk_forward.py:177` | OOS 聚合把各折（每折 equity 从 initial 重置）pd.concat 当连续曲线算 CAGR/最大回撤；守卫 `"nav_btc" in columns` 是死代码（实际列是 `equity_btc`），折边界 1.10→1.0 跳变被当真实回撤、total_return 只取末折 | **已在 §0.13 修复** |
 | R2 | 🟡 Low-Med | `backtest/engine.py:233` | `_settle_expired_options` 无「已结算 symbol」去重守卫；若 target 跨到期日仍给该 symbol 非零目标 → 结算(归零)→rebalance 重开→次日再结算，无限循环累积 phantom payoff | **已在 §0.13 修复** |
 
-**测试**（`tests/test_audit_r14_d1_d2_d3.py`，5 用例，现状能过-修完即红）：D1 不截断 fills、D2 buy 跨档重选 tick、D3 entry_mark 全量、D4 部分成交取消后记录、D5 非空 MM<=0 fail-closed。另更新 `tests/test_live_execution.py` 旧截断断言为不截断。
+**测试**（`tests/test_executor_settlement_paths.py（按行为拆分）`，5 用例，现状能过-修完即红）：D1 不截断 fills、D2 buy 跨档重选 tick、D3 entry_mark 全量、D4 部分成交取消后记录、D5 非空 MM<=0 fail-closed。另更新 `tests/test_live_execution.py` 旧截断断言为不截断。
 
 **验证证据**：
 
@@ -208,7 +208,7 @@ git diff --check                  # 无输出，退出码 0
 | R1 `total_return` | 0.05（末折） | 0.155（复利） |
 | R2 跨到期非零 target 结算次数 | 2 | 1 |
 
-**测试**（`tests/test_audit_r15_walkforward_settlement.py`，2 用例）：R1 跨折复利；R2 不重复结算且到期后仓位归零。
+**测试**（`tests/test_walk_forward_overlap.py + test_engine_pipeline.py`，2 用例）：R1 跨折复利；R2 不重复结算且到期后仓位归零。
 
 **验证证据**：
 
@@ -284,7 +284,7 @@ git diff --check                  # 无输出，退出码 0
 
 **未修（本轮明确留下）**：~~E1 后半——`_apply_margin_controls` 在 execute/rollback 前用含对冲 MM 判定 force-reduce（需重排 propose 日循环）~~（→ 已修：`2369580` 的 `reduce_wings` 接线，见 §0.18）；A6/A10–A13；backtest-engine-deep。
 
-**测试**（`tests/test_audit_r16_e4_f1_f2_d3_bundle_e1_e2_e3_dc1.py`，9 用例）：E4/F1、F2、D3 VWAP/reconcile、bundle-cache、E1 side-scope、E2 trim、E3 reverse、DC1。
+**测试**（`tests/test_call_cover_capacity.py 等（按行为拆分）`，9 用例）：E4/F1、F2、D3 VWAP/reconcile、bundle-cache、E1 side-scope、E2 trim、E3 reverse、DC1。
 
 **验证证据**：
 
@@ -315,7 +315,7 @@ git diff --check                  # 无输出，退出码 0
 
 **执行顺序**：
 
-1. **R18-2**（Med-High，先做，机械低风险）：改 1 个函数 + 新增 `tests/test_audit_r18_reverse_debit_wings_rollback.py`。详见下「R18-2 修复规格」。
+1. **R18-2**（Med-High，先做，机械低风险）：改 1 个函数 + 新增 `tests/test_premium_pool.py + test_tail_engine_rollback.py`。详见下「R18-2 修复规格」。
 2. **R18-1**（Med）：抽 1 个 helper + 改 `propose_live_day` 2 行 + 新增测试。详见下「R18-1 修复规格」。
 3. **A7 文档对齐**（零代码，5 分钟）：把 §19.3 表格 A7 行的「`reduce_mm_pct_for`/`emergency_reduce_limit` 定义但从不调用」与 §0.4 backlog 「A6 / A10–A13（低优先）」中的 A7 表述改为**已修**——证据：`strategy/wheel.py` 的 `portfolio_margin_btc`（`limit_kind=="reduce"` 分支调 `mc.reduce_mm_pct_for`；本轮 grep 时位于 :182）、`strategy/tail_engine/manager.py`（`_force_reduce_margin` 用 reduce 档、`_apply_margin_controls` gate 用 new_risk / force-reduce 用 reduce_limit；原 `step3_substrat.py` 的 `196,232,616-633` 行，行号已迁移，以函数名定位）。
 4. （可选）速率重置 **2026-07-19 18:58:33** 后：脚本 verify 阶段 `parallel()` bug **本轮已修**，原计划 `Workflow({scriptPath: ".../round18-adversarial-audit-wf_90ea70a0-432.js", resumeFromRunId: "wf_90ea70a0-432"})` 重放缓存补完对抗验证。**脚本未保留、不可重放（历史记录）**——该脚本从未入仓（`docs/audits/` 无此文件），缓存目录也已删除；如需补完 round18 对抗验证，须基于归档脚本（`docs/audits/claude_audit_round16.js` 为最新一份）重写等价脚本。
@@ -356,7 +356,7 @@ sign = +1.0 if entry_type in {"credit", "reverse_debit"} else -1.0
 cashflow = sign * amount
 ```
 
-- 新测试 `tests/test_audit_r18_reverse_debit_wings_rollback.py`（断言正确行为，**现状红、修后绿**）：
+- 新测试 `tests/test_premium_pool.py + test_tail_engine_rollback.py`（断言正确行为，**现状红、修后绿**）：
 
 ```python
 """第十八轮（§0.16）回归：R18-2 reverse_debit 记号、R18-1 wings 精细回滚。"""
@@ -396,7 +396,7 @@ if __name__ == "__main__":
     unittest.main()
 ```
 
-- 验证：`.venv/bin/python -m pytest tests/test_audit_r18_reverse_debit_wings_rollback.py::ReverseDebitSignTest -q`（修前该用例红、修后绿）；全量应 **152 passed**。
+- 验证：`.venv/bin/python -m pytest tests/test_premium_pool.py + test_tail_engine_rollback.py::ReverseDebitSignTest -q`（修前该用例红、修后绿）；全量应 **152 passed**。
 
 ---
 
@@ -462,7 +462,7 @@ def _rollback_wings_for_rejected_tail(
 
   （`tail_result`、`wings_snapshot`、`execution`、`date` 均为 `propose_live_day` 内既有局部变量；`_tail_side_from_decision`/`_wings_excluding_settled` 同模块已定义。）
 
-- 新增测试类（加进同一 `tests/test_audit_r18_reverse_debit_wings_rollback.py`，import 已在上方给出；**现状红、修后绿**）：
+- 新增测试类（加进同一 `tests/test_premium_pool.py + test_tail_engine_rollback.py`，import 已在上方给出；**现状红、修后绿**）：
 
 ```python
 @dataclass
@@ -500,7 +500,7 @@ class WingsSurgicalRollbackTest(unittest.TestCase):
 
   旧整盘回滚在此场景返回 `{"P": old_p}`（C 被抹掉）→ `assertIn("C")` 红；修后绿。
 
-- 验证：`.venv/bin/python -m pytest tests/test_audit_r18_reverse_debit_wings_rollback.py -q`（两个用例修前红、修后绿）；全量应 **153 passed**。
+- 验证：`.venv/bin/python -m pytest tests/test_premium_pool.py + test_tail_engine_rollback.py -q`（两个用例修前红、修后绿）；全量应 **153 passed**。
 - 可选加固：在 `tests/test_live_state_reconciliation.py` 补一个端到端 `propose_live_day` mixed-tail-day 用例（构造 strict + 高 MM 使一侧 sell_tail 拒、另一侧 buy_tail 批准），断言返回 `wings` 与 `target_positions` 一致、次日不触发 `positions_match` 误报。helper 级单测已足够锁定回归，端到端用例视精力而定。
 
 ---
@@ -562,7 +562,7 @@ class WingsSurgicalRollbackTest(unittest.TestCase):
 | R18-1 | 新增 `_rollback_wings_for_rejected_tail`（按被拒 side 精细回滚）；`propose_live_day` 改用之 |
 | A7 | 文档对齐：§19.3 / §0.6 表标为已修；无代码改动 |
 
-**测试**（`tests/test_audit_r18_reverse_debit_wings_rollback.py`，2 用例）：R18-2 回放余额与 sync 后池一致；R18-1 异侧已批准 buy_tail 保留、被拒侧恢复旧 wing。
+**测试**（`tests/test_premium_pool.py + test_tail_engine_rollback.py`，2 用例）：R18-2 回放余额与 sync 后池一致；R18-1 异侧已批准 buy_tail 保留、被拒侧恢复旧 wing。
 
 **验证证据**：
 

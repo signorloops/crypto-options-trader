@@ -154,3 +154,27 @@ class PerpFeeWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- r13-F1 OTM 交割费=0（审计 #17 拆入）----
+
+
+class OtmDeliveryFeeTest(unittest.TestCase):
+    def test_otm_delivery_fee_is_zero(self) -> None:
+        """F1：OTM 到期期权作废、无交割费。旧 option_delivery_fee_btc 在 cap=0 时
+        回退 raw，对作废周权收 0.00015 BTC/张，且费用随 payoff 非单调
+        （OTM 比 slightly-ITM 收更多），系统性拖低回测 P&L。"""
+        sched = FeeSchedule(tiers=(FeeTier(
+            effective_from=date(2000, 1, 1),
+            option_delivery_rate=0.00015, option_delivery_cap_pct=0.125,
+        ),))
+        otm = sched.option_delivery_fee_btc(
+            amount=1.0, option_price_btc=0.0, is_daily=False, as_of="2026-01-02",
+        )
+        self.assertEqual(otm, 0.0, msg="OTM 到期交割费应为 0")
+
+        # 费用必须随 option value 单调（略 ITM 受 cap 约束，不比 OTM 多）
+        slightly_itm = sched.option_delivery_fee_btc(
+            amount=1.0, option_price_btc=0.0005, is_daily=False, as_of="2026-01-02",
+        )
+        self.assertLessEqual(slightly_itm, 0.00015)

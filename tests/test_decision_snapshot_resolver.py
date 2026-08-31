@@ -12,8 +12,8 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from models.symbols import OptionChainSnapshot
-from strategy.tail_engine.orchestrator import resolve_decision_snapshot
+from models.symbols import OptionChainSnapshot, OptionQuote
+from strategy.tail_engine.orchestrator import _restamp_snapshot, resolve_decision_snapshot
 
 
 def _snap(ts: datetime) -> OptionChainSnapshot:
@@ -61,3 +61,21 @@ class ResolveDecisionSnapshotTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- a4 restamp（审计 #17 重组拆入）----
+
+
+class A4RestampTest(unittest.TestCase):
+    def test_restamp_updates_hours_to_expiry(self) -> None:
+        exp = datetime(2026, 7, 17, 8, 0, tzinfo=UTC)
+        old_ts = datetime(2026, 7, 14, 9, 0, tzinfo=UTC)
+        q = OptionQuote(
+            "BTC-17JUL26-90000-P", "BTC", "20260717", 90_000, "P",
+            mark_price=0.01, timestamp=old_ts, expiration_timestamp=exp,
+        )
+        snap = OptionChainSnapshot("test", "BTC", old_ts, [q])
+        decision = datetime(2026, 7, 17, 9, 0, tzinfo=UTC)
+        stamped = _restamp_snapshot(snap, decision)
+        self.assertLess(stamped.quotes[0].hours_to_expiry, 0)
+        self.assertEqual(stamped.timestamp, decision)

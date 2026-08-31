@@ -1,7 +1,7 @@
-"""第十四轮对抗式深审（2026-07-19）回归：D1 / D2 / D3。
+"""执行器：部分成交、tick 跨档与 MM 门。
 
-每条测试对应 docs/AI_AGENT_HANDOFF.md §0.12（第十四轮）中的一条确认 finding。
-纪律（§19）：现状能过、修完即红 —— 这些用例在修复前必须失败，修复后通过。
+来源（审计 #17 重组，断言与 docstring 原样保留）：
+- test_audit_r14…（D2/D3/D4/D5）
 """
 
 from __future__ import annotations
@@ -13,16 +13,13 @@ from conftest import FakeDeribitRest, make_rebalancer
 from conftest import on_grid as _on_grid
 from conftest import put_quote as _put_quote
 
+from deribit.rest import DeribitRest, TransientError
 from execution.strategy_state import (
     reconcile_strategy_to_actual,
     strategy_from_dict,
     strategy_to_dict,
 )
 from strategy.wheel import ShortLeg, WheelPhase, WheelState
-
-# D1（fills 不截断）回归已由 tests/test_live_execution.py 的
-# test_live_fills_not_truncated_and_cashflow_cumulative 覆盖（本文件旧版的严格超集，
-# 额外锁 gross 累计与同 fill 去重）。
 
 
 class TickTierCrossGridTest(unittest.TestCase):
@@ -172,3 +169,70 @@ class MmGateLowerBoundTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- residuals-A5 fill 缺失阻断（审计 #17 重组拆入）----
+
+
+class AuditResidualA5Test(unittest.TestCase):
+    def test_missing_filled_amount_blocks_phase_b_dependents(self) -> None:
+        """A5: Phase B 成交回报缺 filled_amount → 屏障失败，阻断 short。"""
+        attempted: list[str] = []
+
+        class FakeRest(FakeDeribitRest):
+            def private_get(self, method, params):
+                if method in ("private/buy", "private/sell"):
+                    attempted.append(method)
+                    if method == "private/buy":
+                        return {
+                            "order": {
+                                "order_id": "h-1",
+                                "order_state": "filled",
+                                "average_price": 0.05,
+                            },
+                        }
+                    return {
+                        "order": {
+                            "order_id": "s-1",
+                            "order_state": "filled",
+                            "filled_amount": params["amount"],
+                            "average_price": 0.05,
+                        },
+                    }
+                return super().private_get(method, params)
+
+        rebalancer = make_rebalancer(FakeRest(), order_label_prefix="test")
+
+        with patch(
+            "deribit.executor.wait_for_order_fill",
+            side_effect=lambda rest, result, **kw: (result or {}).get("order") or {},
+        ):
+            result = rebalancer.execute_rebalance({TAIL: 1.0, SHORT: -1.0})
+
+        self.assertFalse(result.executed)
+        self.assertNotIn("private/sell", attempted)
+        self.assertTrue(
+            any("mandatory hedge" in msg or "部分成交" in msg for msg in result.messages),
+        )
+
+
+# ---- a8 缺结果护栏（审计 #17 重组拆入）----
+
+
+class A8MissingResultTest(unittest.TestCase):
+    def test_missing_result_raises_transient(self) -> None:
+        from unittest.mock import MagicMock
+
+        rest = DeribitRest(api_key="k", api_secret="s")
+        fake = MagicMock()
+        fake.raise_for_status.return_value = None
+        fake.json.return_value = {"status": "ok"}
+        rest._session.get = MagicMock(return_value=fake)
+        with self.assertRaises(TransientError):
+            rest.public_get("public/get_time", {})
+
+
+# ---- 拆入类的常量（审计 #17）----
+
+TAIL = "BTC-25SEP26-60000-P"
+SHORT = "BTC-24JUL26-90000-P"

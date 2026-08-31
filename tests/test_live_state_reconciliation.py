@@ -12,12 +12,15 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pandas as pd
+from conftest import SHARED_NOW as NOW
 from conftest import put_quote as _put_quote
 
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
+from data.historical import HistoricalMarketBundle, bundle_from_cache, cache_from_bundle
 from execution.live_state import LiveExecutionState
 from execution.strategy_state import (
+    _fill_vwap_by_instrument,
     reconcile_strategy_to_actual,
     strategy_from_dict,
     strategy_to_dict,
@@ -381,3 +384,126 @@ class LiveStateReconciliationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- r13-C3 confirmed 复用（审计 #17 重组拆入）----
+
+
+class ReuseDailyTargetTest(unittest.TestCase):
+    def _live(self, status: str) -> LiveExecutionState:
+        stale = strategy_to_dict(WheelState(lots=[_open_lot()]), {})
+        return LiveExecutionState(
+            decision_date="2026-07-10",
+            status=status,
+            desired_positions={"BTC-260731-90000-P": -1.0},
+            actual_positions={"BTC-260731-90000-P": -1.0},
+            strategy=stale,
+            phase="short_put",
+            regime="normal",
+        )
+
+    def test_confirmed_same_day_reuses_target(self) -> None:
+        """同日 confirmed 重跑：复用已持久化目标（幂等、不重决策）。"""
+        live = self._live("confirmed")
+        with (
+            patch.object(LiveExecutionState, "load", return_value=live),
+            patch("run_trade.executor._resolve_from_committed_strategy") as mock_resolve,
+        ):
+            target, _phase, _regime, proposed = _resolve_strategy_target(
+                {"execution": {"one_decision_per_day": True}},
+                execute=False, actual=None, decision_date="2026-07-10",
+            )
+        mock_resolve.assert_not_called()
+        self.assertEqual(proposed, live.strategy)
+        self.assertAlmostEqual(target["BTC-260731-90000-P"], -1.0)
+
+    def test_partial_same_day_does_not_reuse_stale_strategy(self) -> None:
+        """C3：partial 同日 retry 不得复用陈旧 strategy 当 proposed。
+        partial 持久化时 committed_strategy = previous.strategy（=S_{N-1}，不含当日
+        新开腿）；若 reuse 命中，reconcile 只遍历 S_{N-1}.shorts → 当日新开腿被静默
+        丢弃（含其止盈元数据与权利金）。修复：reuse 仅对 confirmed 生效。"""
+        live = self._live("partial")
+        fresh = strategy_to_dict(WheelState(), {})
+        with (
+            patch.object(LiveExecutionState, "load", return_value=live),
+            patch(
+                "run_trade.executor._resolve_from_committed_strategy",
+                return_value=({"BTC-260731-90000-P": -1.0}, "short_put", "normal", fresh),
+            ) as mock_resolve,
+        ):
+            _target, _phase, _regime, proposed = _resolve_strategy_target(
+                {"execution": {"one_decision_per_day": True}},
+                execute=False, actual=None, decision_date="2026-07-10",
+            )
+        mock_resolve.assert_called_once()
+        self.assertIsNot(proposed, live.strategy)
+
+
+# ---- r16-D3/bundle VWAP（审计 #17 重组拆入）----
+
+
+class FillVwapDirectionTest(unittest.TestCase):
+    def test_vwap_ignores_opposite_side_fills(self) -> None:
+        """D3-回归：先平后重开不得把买平仓价混进 short entry VWAP。"""
+        sym = "BTC-260731-90000-P"
+        fills = [
+            {"instrument": sym, "action": "sell", "filled_amount": 1.0, "average_price": 0.10},
+            {"instrument": sym, "action": "buy", "filled_amount": 1.0, "average_price": 0.02},
+            {"instrument": sym, "action": "sell", "filled_amount": 1.0, "average_price": 0.08},
+        ]
+        vwap = _fill_vwap_by_instrument(fills)
+        self.assertAlmostEqual(vwap[sym], 0.09)  # (0.10+0.08)/2，不含 0.02
+
+    def test_reconcile_entry_mark_uses_sell_vwap(self) -> None:
+        sym = "BTC-260731-90000-P"
+        fills = [
+            {"instrument": sym, "action": "sell", "filled_amount": 1.0, "average_price": 0.10, "order_id": "a"},
+            {"instrument": sym, "action": "buy", "filled_amount": 1.0, "average_price": 0.02, "order_id": "b"},
+            {"instrument": sym, "action": "sell", "filled_amount": 1.0, "average_price": 0.08, "order_id": "c"},
+        ]
+        st = WheelState(
+            phase=WheelPhase.SHORT_PUT,
+            shorts=[ShortLeg(_q16(sym, "20260731", 90_000, "P", mark=0.03), 0.03, "weekly", "P", 1.0)],
+        )
+        committed, _ = reconcile_strategy_to_actual(
+            *strategy_from_dict(strategy_to_dict(st, {})),
+            {sym: -1.0},
+            fills,
+            decision_date="2026-07-10",
+            all_fills=fills,
+        )
+        self.assertAlmostEqual(committed.shorts[0].entry_mark, 0.09)
+
+
+class BundleCacheRoundtripTest(unittest.TestCase):
+    def test_bundle_from_cache_reads_funding_and_delivery(self) -> None:
+        """bundle-cache：未显式传参时须从 cache 回读 funding/delivery。"""
+        idx = pd.date_range("2026-01-01", periods=3, freq="D")
+        bundle = HistoricalMarketBundle(
+            underlying_close=pd.DataFrame({"BTC": [100000.0, 101000.0, 102000.0]}, index=idx),
+            snapshots=[],
+            funding_8h=pd.Series([0.001, 0.002, 0.003], index=idx, name="rate_8h"),
+            delivery_prices=pd.Series([100000.0, 101000.0, 102000.0], index=idx, name="price"),
+            source="synthetic",
+        )
+        restored = bundle_from_cache(cache_from_bundle(bundle))
+        self.assertEqual(len(restored.funding_8h), 3)
+        self.assertEqual(len(restored.delivery_prices), 3)
+        self.assertAlmostEqual(float(restored.funding_8h.iloc[1]), 0.002)
+
+
+# ---- 拆入类的模块级 helper（审计 #17）----
+
+
+def _q(symbol, exp, strike, otype):
+    return OptionQuote(symbol, "BTC", exp, strike, otype, mark_price=0.02, delta=0.25)
+
+
+# ---- r16 拆入类专用 quote 工厂（kwargs 版，与本文件简版 _q 区分；审计 #17）----
+
+def _q16(symbol, exp, strike, otype, *, mark=0.02, delta=0.25, spot=100_000.0, ts=None):
+    return OptionQuote(
+        symbol, "BTC", exp, strike, otype,
+        mark_price=mark, delta=delta, index_price=spot,
+        timestamp=ts or NOW,
+    )

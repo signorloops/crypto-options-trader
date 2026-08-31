@@ -380,3 +380,38 @@ class PipelineParityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- r15-R2 结算幂等（审计 #17 自 test_audit_r15_walkforward_settlement.py 拆入）----
+
+
+class EngineSettlementIdempotencyTest(unittest.TestCase):
+    def test_target_past_expiry_does_not_resettle(self) -> None:
+        """R2：target 跨到期日仍非零时，不得结算→重开→再结算累积 phantom payoff。
+        引擎需 settled-set + 禁止对已到期/已结算合约 reopen。"""
+        symbol = "BTC-260103-90000-P"
+        dates = pd.date_range("2026-01-02", periods=3, freq="D")
+        positions = pd.DataFrame(
+            {symbol: [-1.0, -1.0, -1.0], PERP_COL: [0.0, 0.0, 0.0]},
+            index=dates,
+        )
+        marks = pd.DataFrame({symbol: [0.01, 0.0, 0.0]}, index=dates)
+        spot = pd.Series([100_000.0, 70_000.0, 70_000.0], index=dates)
+        engine = BacktestEngine({
+            "account": {"equity_btc": 1.0},
+            "backtest": {
+                "allow_delivery_price_proxy": True,
+                "option_trade_fee_rate": 0.0,
+                "option_delivery_rate": 0.0,
+                "perp_trade_fee_bps": 0.0,
+                "perp_funding_rate_8h": 0.0,
+            },
+        })
+        result = engine.run(
+            positions, marks, spot, delivery_prices={symbol: 70_000.0},
+        )
+        settle = result.events[result.events["event_type"] == "option_settlement"]
+        self.assertEqual(len(settle), 1, "同一合约到期只应结算一次")
+        # 到期后不得 reopen：该 symbol 最终仓位应为 0
+        sym_events = result.events[result.events["instrument"] == symbol]
+        self.assertAlmostEqual(float(sym_events.iloc[-1]["position_after"]), 0.0)

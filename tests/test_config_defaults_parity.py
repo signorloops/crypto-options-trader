@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 from config.schema import DEFAULTS, SCHEMA
+from strategy.tail import TailConfig
 
 DEFAULT_YAML = Path(__file__).resolve().parent.parent / "config" / "default.yaml"
 
@@ -83,3 +84,16 @@ class ConfigDefaultsParityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- P1 TailConfig 键（审计 #17 重组拆入）----
+
+
+class TailConfigKeysTest(unittest.TestCase):
+    def test_roll_keys_present(self) -> None:
+        # P1-16：TailConfig 必须带 roll 两键，_roll_expiring_wing 不再绕过
+        cfg = TailConfig()
+        self.assertTrue(hasattr(cfg, "roll_max_spread_pct"))
+        self.assertTrue(hasattr(cfg, "rollover_expensive_mult"))
+        self.assertEqual(cfg.roll_max_spread_pct, 0.12)
+        self.assertEqual(cfg.rollover_expensive_mult, 2.5)
