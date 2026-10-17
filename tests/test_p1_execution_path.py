@@ -125,6 +125,106 @@ class PerpReversalRecoveryTest(unittest.TestCase):
         self.assertGreaterEqual(len(rest.placed), 2)
 
 
+# ---------- 缺陷 4: 多步调仓失败携带已成交订单 ----------
+
+
+class _StagedPerpRest:
+    """多步计划桩：按步成交，指定步骤抛错；get_position 可控用于失配路径。"""
+
+    def __init__(self, *, fail_step: int | None = None, final_contracts: float = 0.0):
+        self.fail_step = fail_step
+        self.final_contracts = final_contracts
+        self.placed = 0
+
+    def private_get(self, method, params):
+        if method == "private/get_position":
+            return {"size": self.final_contracts * 10}
+        if method == "private/get_open_orders_by_instrument":
+            return []
+        if method == "private/get_order_state":
+            return {"order_id": params.get("order_id"), "order_state": "filled",
+                    "filled_amount": 1, "average_price": 100000}
+        if method in ("private/buy", "private/sell"):
+            self.placed += 1
+            if self.fail_step is not None and self.placed == self.fail_step:
+                raise RuntimeError("Deribit HTTP 502")
+            return {"order": {"order_id": f"p-{self.placed}", "order_state": "filled",
+                              "filled_amount": params["contracts"], "average_price": 100000}}
+        raise RuntimeError(method)
+
+    def public_get(self, method, params):
+        return {"contract_size": 10, "settlement_currency": "BTC", "tick_size": 0.5}
+
+
+def _make_perp_executor(rest) -> PerpExecutor:
+    executor = PerpExecutor.__new__(PerpExecutor)
+    executor.rest = rest
+    executor.symbol = "BTC-PERPETUAL"
+    executor.spec = InversePerpSpec(symbol="BTC-PERPETUAL", contract_size_usd=10, settle_ccy="BTC")
+    executor.fill_timeout_seconds = 0.01
+    executor.fill_poll_interval_seconds = 0.001
+    executor.order_label_prefix = "cot"
+    return executor
+
+
+class PerpFailureCarriesConfirmedOrdersTest(unittest.TestCase):
+    def test_reversal_failure_carries_prior_step_orders(self) -> None:
+        """反转补偿路径：第一步已成交、第二步失败时，异常必须携带已成交订单。"""
+        from deribit.perp import PerpExecutionError
+
+        rest = _ReversalPerpRest()
+        executor = _make_perp_executor(rest)
+        plan = {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": -5000.0,
+            "target_btc": -0.05,
+            "steps": [
+                {"action": "sell", "amount": 10000.0, "reduce_only": True, "reason": "平旧仓"},
+                {"action": "sell", "amount": 5000.0, "reduce_only": False, "reason": "开新仓"},
+            ],
+        }
+        with self.assertRaises(PerpExecutionError) as ctx:
+            executor.execute_plan(plan, dry_run=False, order_type="market")
+        self.assertEqual(
+            [o.get("order_id") for o in ctx.exception.confirmed_orders],
+            ["p-1"],
+            "第一步已成交订单必须随异常携带",
+        )
+
+    def test_non_recovery_failure_carries_prior_step_orders(self) -> None:
+        """非补偿路径（reduce_only 步骤失败、无挂单可取消的裸 re-raise）同样携带。"""
+        from deribit.perp import PerpExecutionError
+
+        rest = _StagedPerpRest(fail_step=2)
+        executor = _make_perp_executor(rest)
+        plan = {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": 0.0,
+            "steps": [
+                {"action": "sell", "amount": 10.0, "reduce_only": True, "reason": "平旧仓1"},
+                {"action": "sell", "amount": 10.0, "reduce_only": True, "reason": "平旧仓2"},
+            ],
+        }
+        with self.assertRaises(PerpExecutionError) as ctx:
+            executor.execute_plan(plan, dry_run=False, order_type="market")
+        self.assertEqual([o.get("order_id") for o in ctx.exception.confirmed_orders], ["p-1"])
+
+    def test_position_mismatch_carries_all_orders(self) -> None:
+        """成交后仓位不一致路径：全部已成交订单随异常携带。"""
+        from deribit.perp import PerpExecutionError
+
+        rest = _StagedPerpRest()  # 步骤全成交，但 get_position 恒 0 → 与目标失配
+        executor = _make_perp_executor(rest)
+        plan = {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": 5.0,
+            "steps": [{"action": "buy", "amount": 5.0, "reduce_only": False, "reason": "开新仓"}],
+        }
+        with self.assertRaises(PerpExecutionError) as ctx:
+            executor.execute_plan(plan, dry_run=False, order_type="market")
+        self.assertEqual([o.get("order_id") for o in ctx.exception.confirmed_orders], ["p-1"])
+
+
 # ---------- P1-8: clock_synced fail-closed ----------
 
 class ClockSyncTest(unittest.TestCase):

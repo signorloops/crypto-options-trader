@@ -191,6 +191,7 @@ def _execute_live_target(
 ) -> int:
     order_ids: list[str] = []
     fills: list[dict] = []
+    option_fills_collected = False
     exec_cfg = cfg["execution"]
     perp_order_type = exec_cfg.get("perp_order_type", exec_cfg.get("order_type", "market"))
     perp_offset = exec_cfg.get("perp_limit_offset_pct", exec_cfg.get("limit_offset_pct", 0.002))
@@ -204,6 +205,7 @@ def _execute_live_target(
         )
         order_ids.extend(option_result.confirmed_order_ids)
         fills.extend(getattr(option_result, "confirmed_orders", []))
+        option_fills_collected = True
         if not option_result.executed:
             raise RuntimeError("期权实际仓位未达到目标")
 
@@ -229,10 +231,29 @@ def _execute_live_target(
         )
         if not matched:
             raise RuntimeError("; ".join(mismatches))
-    except RuntimeError as exc:
+    except Exception as exc:
+        # 只捕获 Exception：KeyboardInterrupt / SystemExit 是 BaseException，不吞。
+        # 下单途中任何异常（不只 RuntimeError）都必须落 partial——否则连已收集
+        # 的 fills 都不保存，本轮真实成交全部丢失。
+        if not option_fills_collected and option_plan is not None:
+            # execute_rebalance 中途抛出（未返回 option_result）：已成交腿由
+            # _record_fill 原地写进传入的 option_plan，从这里取回，否则前序
+            # 期权成交与权利金现金流丢失。
+            order_ids.extend(option_plan.confirmed_order_ids)
+            fills.extend(option_plan.confirmed_orders)
+        prior_orders = getattr(exc, "confirmed_orders", None)
+        if prior_orders:
+            # PerpExecutionError：多步调仓前序步骤已成交的订单并入 fills 再落盘，
+            # 否则第一步成交不进 fills（权利金/仓位账目与交易所不一致）。
+            fills.extend(
+                _perp_fill_records({"orders": prior_orders}, getattr(perp, "symbol", PERP_INSTRUMENT))
+            )
+            order_ids.extend(
+                str(order.get("order_id", "")) for order in prior_orders
+            )
         try:
             confirmed = _actual_positions(rebalancer, perp)
-        except RuntimeError:
+        except Exception:
             confirmed = actual
         _persist_live_state(
             decision_date=decision_date,
@@ -245,41 +266,62 @@ def _execute_live_target(
             regime=regime,
             commit_strategy=False,
         )
-        logger.error(f"调仓未完成，已保存 partial 状态: {exc}")
+        logger.error(f"调仓未完成，已保存 partial 状态: {type(exc).__name__}: {exc}")
         return 1
 
-    committed_blob: dict | None = None
-    if proposed_strategy is not None:
-        # 状态推进（load→去重→现金流）唯一归 _prepare_fill_state；此前这里是一份
-        # 逐行拷贝，与 _persist_live_state 各算一遍（二次磁盘 IO + 重复去重）。
-        previous, new_fills, all_fills, expected_cf = _prepare_fill_state(fills)
-        # expected_cashflow = 总余额口径：独立 gross 累加器（previous.gross + 本轮增量），
-        # 与 reconcile 从 all_fills 重建的 premium 交叉校验（审计 C4/C5）。
-        st, wings = strategy_from_dict(proposed_strategy)
-        st, wings = reconcile_strategy_to_actual(
-            st,
-            wings,
-            confirmed,
-            new_fills,
-            decision_date=decision_date,
-            previous_strategy=previous.strategy if previous else None,
-            expected_cashflow=expected_cf,
-            all_fills=all_fills,
-        )
-        committed_blob = strategy_to_dict(st, wings)
+    # 订单已全部成交（match 通过）。reconcile / commit 阶段异常也必须保住 fills
+    # 与 confirmed 仓位（status=partial、不推进 strategy）——否则权利金现金流
+    # 丢失，下次运行因本地状态与交易所不一致被拒，只能 --adopt-state。
+    # _persist_live_state 内部 _prepare_fill_state 按 order_id 去重，重复传
+    # 同一批 fills 安全。
+    try:
+        committed_blob: dict | None = None
+        if proposed_strategy is not None:
+            # 状态推进（load→去重→现金流）唯一归 _prepare_fill_state；此前这里是一份
+            # 逐行拷贝，与 _persist_live_state 各算一遍（二次磁盘 IO + 重复去重）。
+            previous, new_fills, all_fills, expected_cf = _prepare_fill_state(fills)
+            # expected_cashflow = 总余额口径：独立 gross 累加器（previous.gross + 本轮增量），
+            # 与 reconcile 从 all_fills 重建的 premium 交叉校验（审计 C4/C5）。
+            st, wings = strategy_from_dict(proposed_strategy)
+            st, wings = reconcile_strategy_to_actual(
+                st,
+                wings,
+                confirmed,
+                new_fills,
+                decision_date=decision_date,
+                previous_strategy=previous.strategy if previous else None,
+                expected_cashflow=expected_cf,
+                all_fills=all_fills,
+            )
+            committed_blob = strategy_to_dict(st, wings)
 
-    _persist_live_state(
-        decision_date=decision_date,
-        status="confirmed",
-        desired=target,
-        actual=confirmed,
-        order_ids=order_ids,
-        fills=fills,
-        phase=phase,
-        regime=regime,
-        strategy=committed_blob,
-        commit_strategy=committed_blob is not None,
-    )
+        _persist_live_state(
+            decision_date=decision_date,
+            status="confirmed",
+            desired=target,
+            actual=confirmed,
+            order_ids=order_ids,
+            fills=fills,
+            phase=phase,
+            regime=regime,
+            strategy=committed_blob,
+            commit_strategy=committed_blob is not None,
+        )
+    except Exception as exc:
+        _persist_live_state(
+            decision_date=decision_date,
+            status="partial",
+            desired=target,
+            actual=confirmed,
+            order_ids=order_ids,
+            fills=fills,
+            phase=phase,
+            regime=regime,
+            commit_strategy=False,
+        )
+        logger.error(f"成交后状态推进失败，已保存 partial 状态: {type(exc).__name__}: {exc}")
+        return 1
+
     logger.info("所有订单已成交并完成最终仓位核对")
     return 0
 

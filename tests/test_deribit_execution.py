@@ -346,6 +346,68 @@ class DeribitExecutionTest(unittest.TestCase):
                 poll_interval_seconds=0.0,
             )
 
+    def test_immediate_cancel_with_partial_fill_raises_not_confirmed(self) -> None:
+        # 初始响应即终态 cancelled 且 filled_amount>0（市价单部分成交后剩余被撤 /
+        # MMP 撤单）：真实成交已落地，必须以 partial_fill 交给调用方记录，
+        # 而非裸 RuntimeError（权利金/entry_mark 漏记、开仓腿被误判 ABORTED）。
+        from execution.orders import OrderNotConfirmed
+
+        class FakeRest:
+            def private_get(self, method, params):
+                raise RuntimeError(method)
+
+        with self.assertRaises(OrderNotConfirmed) as ctx:
+            wait_for_order_fill(
+                FakeRest(),
+                {"order": {"order_id": "c1", "order_state": "cancelled",
+                           "filled_amount": 0.6, "average_price": 0.052}},
+                timeout_seconds=0.0,
+                poll_interval_seconds=0.0,
+            )
+        self.assertEqual(
+            ctx.exception.partial_fill,
+            {"order_id": "c1", "order_state": "cancelled",
+             "filled_amount": 0.6, "average_price": 0.052},
+        )
+
+    def test_immediate_cancel_zero_fill_keeps_plain_runtime_error(self) -> None:
+        from execution.orders import OrderNotConfirmed
+
+        class FakeRest:
+            def private_get(self, method, params):
+                raise RuntimeError(method)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            wait_for_order_fill(
+                FakeRest(),
+                {"order": {"order_id": "c0", "order_state": "rejected",
+                           "filled_amount": 0.0}},
+                timeout_seconds=0.0,
+                poll_interval_seconds=0.0,
+            )
+        self.assertNotIsInstance(ctx.exception, OrderNotConfirmed)
+
+    def test_poll_cancel_with_partial_fill_raises_not_confirmed(self) -> None:
+        # 轮询途中转 cancelled 且有成交：与初始响应同样携带 partial_fill
+        from execution.orders import OrderNotConfirmed
+
+        class FakeRest:
+            def private_get(self, method, params):
+                if method == "private/get_order_state":
+                    return {"order_id": "c2", "order_state": "cancelled",
+                            "filled_amount": 0.3, "average_price": 0.04}
+                raise RuntimeError(method)
+
+        with self.assertRaises(OrderNotConfirmed) as ctx:
+            wait_for_order_fill(
+                FakeRest(),
+                {"order": {"order_id": "c2", "order_state": "open"}},
+                timeout_seconds=0.5,
+                poll_interval_seconds=0.0,
+            )
+        self.assertAlmostEqual(ctx.exception.partial_fill["filled_amount"], 0.3)
+        self.assertEqual(ctx.exception.partial_fill["order_state"], "cancelled")
+
     def test_reconcile_after_transient_cancels_labelled_open_order(self) -> None:
         # 提交侧瞬时错误拿不到 order_id 时，按 label 扫描挂单并取消匹配项，满足契约。
         from execution.orders import reconcile_after_transient

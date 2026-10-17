@@ -11,6 +11,7 @@ from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import portfolio_mm_btc, simulate_portfolio_mm
 from execution.strategy_state import strategy_from_dict
+from models.instruments import PERP_COL
 from models.margin import ShortLegRef, margin_config_from_dict
 from models.symbols import OptionQuote
 
@@ -102,12 +103,28 @@ def _projected_margin_allowed(
     if projected_pct <= limit:
         return True
 
-    # 净减仓调仓（每个 symbol |target| ≤ |current| 且至少一个严格减小）降风险，
-    # 即使目标组合 MM 仍超 new_risk 上限也应放行——否则账户卡在风险状态（P1-12）。
+    # 净减仓调仓降风险，即使目标组合 MM 仍超 new_risk 上限也应放行——否则账户
+    # 卡在风险状态（P1-12）。判定必须遍历 current ∪ target：旧实现只看 current
+    # 的 symbol，目标里新开的合约完全不被检查；且平掉多头保护翼也被算作降风险，
+    # 实际是拆对冲、MM 上升。多头期权（current>0 且非 PERP_COL）的减少不算降
+    # 风险；Perp 多空减仓仍可视作降风险。
     if current:
+
+        def _leg_only_reduces(sym: str) -> bool:
+            cur = float(current.get(sym, 0.0))
+            tgt = float(target.get(sym, 0.0))
+            if sym not in current:
+                # 新符号（目标里新开的合约）：必须为 0 才不算加仓
+                return abs(tgt) <= 1e-9
+            if abs(tgt) > abs(cur) + 1e-9:
+                return False  # 加仓
+            if abs(tgt) > 1e-9 and (cur > 0) != (tgt > 0):
+                return False  # 跨零反手不算减仓
+            # 多头期权减少 = 拆保护翼，不是降风险（Perp 多空减仓除外）
+            return not (cur > 1e-9 and sym != PERP_COL and abs(tgt) < abs(cur) - 1e-9)
+
         reduces_risk = all(
-            abs(float(target.get(sym, 0.0))) <= abs(float(cur)) + 1e-9
-            for sym, cur in current.items()
+            _leg_only_reduces(sym) for sym in set(current) | set(target)
         ) and any(
             abs(float(target.get(sym, 0.0))) < abs(float(cur)) - 1e-9
             for sym, cur in current.items()

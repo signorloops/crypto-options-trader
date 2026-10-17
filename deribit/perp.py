@@ -15,6 +15,20 @@ from models.perp import (
 )
 
 
+class PerpExecutionError(RuntimeError):
+    """多步调仓失败时携带已成交订单（前序步骤已落地、后续步骤失败）。
+
+    保持 RuntimeError 子类以兼容现有 ``except RuntimeError`` 调用方；
+    run_trade/executor._execute_live_target 据 confirmed_orders 把已成交
+    订单并入 fills 落 partial，否则前序步骤的真实成交丢失（权利金/仓位
+    账目与交易所不一致）。
+    """
+
+    def __init__(self, msg: str, *, confirmed_orders: list[dict] | None = None) -> None:
+        super().__init__(msg)
+        self.confirmed_orders: list[dict] = list(confirmed_orders or [])
+
+
 class PerpExecutor:
     # 限价模式取整所需的 instrument 信息在计划期取一次缓存到实例：
     # 消除旧实现「每下一单都 public/get_instrument 取 tick_size」的 API 开销。
@@ -158,20 +172,26 @@ class PerpExecutor:
                     and confirmed_orders
                 ):
                     recovery = self._recover_reversal(plan, order_type, limit_offset_pct)
-                    raise RuntimeError(
-                        f"{self.symbol} 反转开新仓失败: {exc}；{recovery}"
+                    raise PerpExecutionError(
+                        f"{self.symbol} 反转开新仓失败: {exc}；{recovery}",
+                        confirmed_orders=confirmed_orders,
                     ) from exc
                 if cancelled:
-                    raise RuntimeError(
-                        f"{self.symbol} 步骤瞬时错误，已取消可能落地的挂单 {cancelled}: {exc}"
+                    raise PerpExecutionError(
+                        f"{self.symbol} 步骤瞬时错误，已取消可能落地的挂单 {cancelled}: {exc}",
+                        confirmed_orders=confirmed_orders,
                     ) from exc
-                raise
+                raise PerpExecutionError(
+                    f"{self.symbol} 步骤失败: {exc}",
+                    confirmed_orders=confirmed_orders,
+                ) from exc
 
         confirmed_contracts = self.get_position()
         target_contracts = float(plan["target_contracts"])
         if abs(confirmed_contracts - target_contracts) >= 1.0:
-            raise RuntimeError(
-                f"{self.symbol} 成交后仓位 {confirmed_contracts:.0f} 与目标 {target_contracts:.0f} 不一致"
+            raise PerpExecutionError(
+                f"{self.symbol} 成交后仓位 {confirmed_contracts:.0f} 与目标 {target_contracts:.0f} 不一致",
+                confirmed_orders=confirmed_orders,
             )
         return {
             "orders": confirmed_orders,

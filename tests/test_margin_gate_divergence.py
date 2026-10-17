@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from conftest import make_rebalancer
 
+from models.instruments import PERP_COL
 from models.perp import InversePerpSpec
 from run_trade.margin_gate import _projected_margin_allowed
 
@@ -185,3 +186,47 @@ class ReduceOnlyMarginGateTest(unittest.TestCase):
             target={"BTC-260101-90000-P": -1.0}, current={"BTC-260101-90000-P": -0.2},
         )
         self.assertFalse(allowed, "加风险调仓超上限应被拒")
+
+    def test_new_symbol_in_target_blocks_reduction_bypass(self) -> None:
+        # 净减仓放行只遍历 current 的 symbol：目标里新开的合约（不在 current 中）
+        # 完全不被检查——减一条短腿的同时新开 5 张更深短腿也能借「净减仓」越过 MM 上限。
+        allowed = self._gate_target(
+            target={"BTC-27NOV26-60000-P": -0.5, "BTC-27NOV26-50000-P": -5.0},
+            current={"BTC-27NOV26-60000-P": -1.0},
+        )
+        self.assertFalse(allowed, "目标含新开合约时不得按净减仓放行")
+
+    def test_long_option_reduction_is_not_risk_reduction(self) -> None:
+        # 减少/平掉多头期权（保护性 long put/call 翼）被旧实现算作降风险，
+        # 实际是拆对冲、MM 上升。
+        allowed = self._gate_target(
+            target={"BTC-27NOV26-60000-P": -1.0},
+            current={"BTC-27NOV26-60000-P": -1.0, "BTC-25DEC26-40000-P": 1.0},
+        )
+        self.assertFalse(allowed, "减少/平掉多头期权不得按净减仓放行")
+
+    def test_zero_crossing_reversal_is_not_reduction(self) -> None:
+        # 跨零反手（-1.0 → +0.5）虽 |target|<|current|，但方向翻转不是净减仓
+        allowed = self._gate_target(
+            target={"BTC-260101-90000-P": 0.5}, current={"BTC-260101-90000-P": -1.0},
+        )
+        self.assertFalse(allowed, "跨零反手不得按净减仓放行")
+
+    def test_perp_reduction_still_allowed_over_limit(self) -> None:
+        # Perp 多空减仓仍是真实降风险（P1-12 原语义保留）；多头减仓同理放行
+        for current, target in (
+            ({PERP_COL: 100.0}, {PERP_COL: 50.0}),
+            ({PERP_COL: -100.0}, {PERP_COL: -50.0}),
+        ):
+            self.assertTrue(
+                self._gate_target(target=target, current=current),
+                "减 Perp 仓位即使超 new_risk 上限也应放行",
+            )
+
+    def test_unchanged_long_wing_does_not_block_short_reduction(self) -> None:
+        # 保护翼原样保留（|target|==|current|）、短腿净减：仍是净减仓
+        allowed = self._gate_target(
+            target={"BTC-27NOV26-60000-P": -0.5, "BTC-25DEC26-40000-P": 1.0},
+            current={"BTC-27NOV26-60000-P": -1.0, "BTC-25DEC26-40000-P": 1.0},
+        )
+        self.assertTrue(allowed, "短腿净减且保护翼不变应按净减仓放行")

@@ -40,6 +40,28 @@ def _capture_partial_fill(rest, order_id: Any) -> dict | None:
     }
 
 
+def _terminal_failure(order_id: Any, state: str, order: dict) -> Exception:
+    """终态 cancelled/rejected：有部分成交 → OrderNotConfirmed 携带 partial_fill。
+
+    市价单部分成交后剩余被撤 / MMP 撤单都会直接落到终态 cancelled：真实成交
+    已落地（持仓已变），必须让调用方记录（审计 D4 同族），否则权利金/entry_mark
+    漏记、开仓腿还被判 ABORTED 中止整轮。零成交维持普通 RuntimeError 行为。
+    字段格式与 _capture_partial_fill 一致。
+    """
+    amount = float(order.get("filled_amount", 0.0) or 0.0)
+    if amount <= 0.0:
+        return RuntimeError(f"订单 {order_id} 状态为 {state}")
+    return OrderNotConfirmed(
+        f"订单 {order_id} 状态为 {state}（已部分成交 {amount:g}）",
+        partial_fill={
+            "order_id": str(order_id),
+            "order_state": str(order.get("order_state", state)),
+            "filled_amount": amount,
+            "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
+        },
+    )
+
+
 def _try_cancel(rest, order_id: Any) -> None:
     """Cancel an order. Raise RuntimeError (preserving the 自动取消失败 wording) if the
     cancel itself fails — a failed cancel is genuinely unrecoverable (the order may
@@ -118,7 +140,7 @@ def wait_for_order_fill(
     if state == "filled":
         return order
     if state in TERMINAL_FAILURE_STATES:
-        raise RuntimeError(f"订单 {order_id} 状态为 {state}")
+        raise _terminal_failure(order_id, state, order)
 
     deadline = time.monotonic() + max(timeout_seconds, 0.0)
     poll_errors = 0
@@ -143,7 +165,7 @@ def wait_for_order_fill(
         if state == "filled":
             return current
         if state in TERMINAL_FAILURE_STATES:
-            raise RuntimeError(f"订单 {order_id} 状态为 {state}")
+            raise _terminal_failure(order_id, state, current or {})
 
     if cancel_on_timeout:
         _try_cancel(rest, order_id)

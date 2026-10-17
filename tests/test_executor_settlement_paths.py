@@ -141,6 +141,41 @@ class PartialFillOnCancelTest(unittest.TestCase):
         )
 
 
+class PartialFillOnDirectCancelTest(unittest.TestCase):
+    def test_cancelled_with_partial_fill_recorded_and_hedge_barrier_pulled(self) -> None:
+        """订单直接到达终态 cancelled 但已有部分成交（市价残量被撤/MMP）：
+        真实成交必须进 confirmed_orders（partial_cancelled=True），该腿 SKIP
+        而非 ABORTED 中止整轮；Phase B（mandatory hedge）时仍拉下屏障阻止
+        dependent shorts。旧实现 raise 裸 RuntimeError 不带 partial_fill。"""
+
+        attempted: list[str] = []
+
+        class FakeRest(FakeDeribitRest):
+            def private_get(self, method, params):
+                if method in ("private/buy", "private/sell"):
+                    attempted.append(method)
+                    if method == "private/buy":
+                        return {"order": {"order_id": "c1", "order_state": "cancelled",
+                                          "filled_amount": 0.6, "average_price": 0.05}}
+                    return {"order": {"order_id": "s1", "order_state": "filled",
+                                      "filled_amount": params["amount"], "average_price": 0.05}}
+                return super().private_get(method, params)
+
+        rebalancer = make_rebalancer(FakeRest(), order_label_prefix="test")
+
+        result = rebalancer.execute_rebalance(
+            {TAIL: 1.0, SHORT: -1.0}, valuation_date="2026-07-10",
+        )
+
+        partials = [o for o in result.confirmed_orders if o.get("partial_cancelled")]
+        self.assertEqual(len(partials), 1, "部分成交必须进 confirmed_orders")
+        self.assertAlmostEqual(partials[0]["filled_amount"], 0.6)
+        self.assertEqual(partials[0]["order_state"], "cancelled")
+        # Phase B 未足额确认 → 屏障拉下，dependent short 被阻止（不得再卖开仓）
+        self.assertIn(SHORT, result.blocked_dependents)
+        self.assertNotIn("private/sell", attempted)
+
+
 class MmGateLowerBoundTest(unittest.TestCase):
     def test_zero_api_mm_for_nonempty_target_blocks(self) -> None:
         """D5：非空目标组合却从 simulate_portfolio_mm 得到 <=0（API 异常：rate-limit

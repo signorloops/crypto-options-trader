@@ -7,8 +7,10 @@ Phase 3 / P0-5 MVP：风险拒绝不推进 committed state；手续费净入权�
 from __future__ import annotations
 
 import copy
+import tempfile
 import unittest
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
@@ -18,6 +20,7 @@ from conftest import put_quote as _put_quote
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from data.historical import HistoricalMarketBundle, bundle_from_cache, cache_from_bundle
+from deribit.orders_common import RebalanceResult
 from execution.live_state import LiveExecutionState
 from execution.strategy_state import (
     _fill_vwap_by_instrument,
@@ -507,3 +510,170 @@ def _q16(symbol, exp, strike, otype, *, mark=0.02, delta=0.25, spot=100_000.0, t
         mark_price=mark, delta=delta, index_price=spot,
         timestamp=ts or NOW,
     )
+
+
+# ---- 执行各阶段异常的状态落盘（本轮缺陷修复）----
+
+
+_OPTION_FILL = {
+    "instrument": "BTC-260731-90000-P",
+    "action": "sell",
+    "order_id": "f-1",
+    "order_state": "filled",
+    "filled_amount": 1.0,
+    "average_price": 0.10,
+    "fee": 0.0,
+}
+
+
+class ExecutionExceptionDurabilityTest(unittest.TestCase):
+    """下单/成交后各阶段异常都必须落 partial 状态（含已收集 fills）。
+
+    旧实现只 ``except RuntimeError``：下单途中 KeyError/TypeError/ValueError
+    直接崩出、连 partial 状态都不存；reconcile/commit 在 try 之外，订单全部
+    成交后任何异常都让本轮 fills / 权利金现金流全部丢失，下次运行因本地
+    状态与交易所不一致被拒，只能 --adopt-state。
+    """
+
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.state_path = Path(self._dir.name) / "execution_state.json"
+
+    def _run(self, rebalancer, perp, **overrides) -> int:
+        """把 LiveExecutionState.load/save 重定向到 tmp 目录后跑 _execute_live_target。"""
+        kwargs = dict(
+            rebalancer=rebalancer,
+            perp=perp,
+            option_target={"BTC-260731-90000-P": -1.0},
+            perp_plan=None,
+            target={"BTC-260731-90000-P": -1.0},
+            actual={},
+            decision_date="2026-07-10",
+            phase="short_put",
+            regime="normal",
+        )
+        kwargs.update(overrides)
+        real_load, real_save = LiveExecutionState.load, LiveExecutionState.save
+        path = self.state_path
+
+        def _load(*_args, **_kwargs):
+            return real_load(path)
+
+        def _save(state, *_args, **_kwargs):
+            return real_save(state, path)
+
+        with (
+            patch.object(LiveExecutionState, "load", _load),
+            patch.object(LiveExecutionState, "save", _save),
+            patch("run_trade.executor._actual_positions", return_value={"BTC-260731-90000-P": -1.0}),
+        ):
+            return _execute_live_target(
+                {"execution": {"rebalance_threshold": 0.1}}, **kwargs,
+            )
+
+    def _saved(self) -> LiveExecutionState | None:
+        return LiveExecutionState.load(self.state_path)
+
+    def test_order_phase_keyerror_still_persists_partial(self) -> None:
+        class FakePerp:
+            pass
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                raise KeyError("boom")
+
+        result = self._run(FakeRebalancer(), FakePerp())
+
+        self.assertEqual(result, 1)
+        state = self._saved()
+        self.assertIsNotNone(state, "下单途中异常也必须落 partial 状态")
+        self.assertEqual(state.status, "partial")
+
+    def test_mid_rebalance_exception_recovers_fills_from_plan(self) -> None:
+        """execute_rebalance 中途抛出：已成交腿已原地写进传入的 option_plan，须取回落盘。"""
+
+        class FakePerp:
+            pass
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, *, plan, **kwargs):
+                plan.confirmed_order_ids.append("f-1")
+                plan.confirmed_orders.append(dict(_OPTION_FILL))
+                raise KeyError("mid-boom")
+
+        plan = RebalanceResult(
+            currency="BTC", equity_btc=1.0,
+            target_positions={"BTC-260731-90000-P": -1.0}, current_positions={},
+        )
+        result = self._run(FakeRebalancer(), FakePerp(), option_plan=plan)
+
+        self.assertEqual(result, 1)
+        state = self._saved()
+        self.assertEqual(state.status, "partial")
+        self.assertIn("f-1", state.order_ids)
+        self.assertTrue(
+            any(f.get("order_id") == "f-1" for f in state.fills),
+            "execute_rebalance 中途异常不得丢掉 plan 上已记录的期权成交",
+        )
+
+    def test_order_phase_keyerror_keeps_collected_fills(self) -> None:
+        class FakePerp:
+            def execute_plan(self, *args, **kwargs):
+                raise KeyError("perp-boom")
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                return type(
+                    "Result",
+                    (),
+                    {"confirmed_order_ids": ["f-1"], "confirmed_orders": [dict(_OPTION_FILL)],
+                     "executed": True},
+                )()
+
+        result = self._run(FakeRebalancer(), FakePerp(), perp_plan={"target_contracts": 5.0})
+
+        self.assertEqual(result, 1)
+        state = self._saved()
+        self.assertEqual(state.status, "partial")
+        self.assertTrue(
+            any(f.get("order_id") == "f-1" for f in state.fills),
+            "Perp 阶段异常不得丢掉已收集的期权 fills",
+        )
+
+    def test_reconcile_failure_after_match_still_persists_fills(self) -> None:
+        class FakePerp:
+            pass
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                return type(
+                    "Result",
+                    (),
+                    {"confirmed_order_ids": ["f-1"], "confirmed_orders": [dict(_OPTION_FILL)],
+                     "executed": True},
+                )()
+
+        proposed = {
+            "phase": "short_put",
+            "shorts": [],
+            "lots": [],
+            "wings": {},
+            "premium": {},
+            "perp_contracts": 0,
+            "basis_strike": 0,
+        }
+        with patch(
+            "run_trade.executor.reconcile_strategy_to_actual",
+            side_effect=ValueError("boom"),
+        ):
+            result = self._run(FakeRebalancer(), FakePerp(), proposed_strategy=proposed)
+
+        self.assertEqual(result, 1)
+        state = self._saved()
+        self.assertEqual(state.status, "partial")
+        self.assertTrue(
+            any(f.get("order_id") == "f-1" for f in state.fills),
+            "成交后 reconcile 失败不得丢掉本轮 fills（权利金现金流）",
+        )
+        self.assertIsNone(state.strategy, "reconcile 失败不得推进 strategy")

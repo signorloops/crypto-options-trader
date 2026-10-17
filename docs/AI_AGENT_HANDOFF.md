@@ -1961,3 +1961,22 @@ _manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策
 - **A7**：构造 MM 介于 `new_risk_limit` 与 `emergency_reduce_limit` 之间 → 断言 strict 模式**不**强平；并把 `emergency_reduce_limit` 调小后断言强平触发（证明旋钮生效）。
 - **A8**：fake REST 返回 `{"status":"ok"}`（无 result/error）→ 断言 `get_positions` 抛 `TransientError/ApiError`（RuntimeError 子类），而非裸 `TypeError`。
 - **A9**：拒掉 `sell_to_open` 后 → 断言 `result.premium_summary.balance_btc == st.premium.balance_btc == PremiumSummary.from_ledger(ledger).balance_btc`（三者一致）；末日持久化产物同。
+
+### 0.21 第二十四轮（2026-10-17）：实盘执行路径 4 项缺陷修复（红-绿回归）
+
+> 4 项均先写回归测试在旧代码上复现（红）再修（绿）；未触碰 `config/default.yaml` 数值，未 commit。异常类型契约保持：`OrderNotConfirmed` / `PerpExecutionError` 均为 `RuntimeError` 子类，旧 `except RuntimeError` 调用方不受影响。
+
+- **缺陷 1（高）保证金闸门"净减仓放行"可被绕过**（`run_trade/margin_gate.py::_projected_margin_allowed`）：`reduces_risk` 改为遍历 `set(current) | set(target)`——目标新开的合约（不在 current 中）目标必须为 0；同号且 `|target|≤|current|` 才算不增风险，跨零反手不算；多头期权（`current>0` 且非 `PERP_COL`）的减少不算降风险（拆保护翼、MM 上升），Perp 多空减仓仍放行；纯减短腿/减 Perp 的既有放行行为保留。
+  新增测试（`tests/test_margin_gate_divergence.py::ReduceOnlyMarginGateTest`）：`test_new_symbol_in_target_blocks_reduction_bypass`、`test_long_option_reduction_is_not_risk_reduction`、`test_zero_crossing_reversal_is_not_reduction`、`test_perp_reduction_still_allowed_over_limit`、`test_unchanged_long_wing_does_not_block_short_reduction`。
+- **缺陷 2（高）成交后异常导致状态完全不落盘**（`run_trade/executor.py::_execute_live_target`）：下单阶段 try 改为 `except Exception`（KeyboardInterrupt/SystemExit 是 BaseException 不吞），任何异常都落 partial（含已收集 fills）后返回 1，日志写异常类型；match 通过后 reconcile/commit 阶段包进第二个 try，异常时仍以 `status="partial"`、`commit_strategy=False` 落盘 fills 与 confirmed 仓位（`_persist_live_state` 内部 `_prepare_fill_state` 按 order_id 去重，重复传同一批 fills 安全）。
+  新增测试（`tests/test_live_state_reconciliation.py::ExecutionExceptionDurabilityTest`，LiveExecutionState.load/save 重定向到 tmp 目录做真实磁盘 round-trip）：`test_order_phase_keyerror_still_persists_partial`、`test_order_phase_keyerror_keeps_collected_fills`、`test_reconcile_failure_after_match_still_persists_fills`、`test_mid_rebalance_exception_recovers_fills_from_plan`（复核补漏：`execute_rebalance` 中途抛出时，已成交腿从原地写入的 `option_plan.confirmed_orders` 取回落盘）。
+- **缺陷 3（中）订单直接 cancelled/rejected 时丢失部分成交**（`execution/orders.py::wait_for_order_fill`）：初始响应与轮询两处终态判定统一走 `_terminal_failure`——`filled_amount>0` 抛 `OrderNotConfirmed(partial_fill={order_id, order_state, filled_amount, average_price})`（字段格式与 `_capture_partial_fill` 一致），由 `deribit/executor.py::_handle_not_confirmed` 记录部分成交并 SKIP（Phase B 仍拉下屏障）；零成交维持普通 RuntimeError。
+  新增测试：`tests/test_deribit_execution.py::DeribitExecutionTest` 的 `test_immediate_cancel_with_partial_fill_raises_not_confirmed`、`test_immediate_cancel_zero_fill_keeps_plain_runtime_error`、`test_poll_cancel_with_partial_fill_raises_not_confirmed`；`tests/test_executor_settlement_paths.py::PartialFillOnDirectCancelTest::test_cancelled_with_partial_fill_recorded_and_hedge_barrier_pulled`。
+- **缺陷 4（中）Perp 多步调仓失败丢失前序步骤成交**（`deribit/perp.py`）：新增 `PerpExecutionError(RuntimeError)`（属性 `confirmed_orders: list[dict]`）；`execute_plan` 失败路径（反转补偿、已取消挂单、裸 re-raise、成交后仓位不一致）全部携带已成交订单；`_execute_live_target` 异常分支把这些订单经 `_perp_fill_records` 并入 fills/order_ids 再落 partial。
+  新增测试：`tests/test_p1_execution_path.py::PerpFailureCarriesConfirmedOrdersTest` 的 `test_reversal_failure_carries_prior_step_orders`、`test_non_recovery_failure_carries_prior_step_orders`、`test_position_mismatch_carries_all_orders`；`tests/test_live_execution.py::LiveExecutionTest::test_live_perp_step_failure_keeps_prior_step_fills`。
+
+```text
+uv run ruff check .                                          # All checks passed!
+uv run python scripts/check_docs_test_refs.py                # docs/ 中的测试文件引用全部有效
+uv run python -m pytest -q --cov=. --cov-fail-under=86       # 376 passed（基线 359 + 新增 17）, 87.95%
+```
