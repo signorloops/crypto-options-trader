@@ -1,7 +1,13 @@
 """Walk-forward：滚动样本外评估。
 
 当前策略无可学习参数拟合；每一折在 **test 窗口** 上独立跑
-因子 → 策略 → 回测，汇总 OOS 绩效，避免「整段历史一把梭」的错觉。
+策略 → 回测，汇总 OOS 绩效，避免「整段历史一把梭」的错觉。
+
+warm-up（硬伤审查 #3）：因子（IV rank 滚动窗口、regime）与趋势回看用
+**train + test** 的历史计算、只取 test 段——旧实现只在 test 切片上算因子，
+每折前 iv_rank_window/2 天 rank 为 NaN（不开仓）、趋势无回看，20 天的 test
+窗口里有一半时间策略是「冷启动」状态，OOS 绩效系统性失真。只读过去数据，
+不引入前视。
 """
 
 from __future__ import annotations
@@ -103,12 +109,12 @@ def _run_fold_backtest(
         )
         return empty, report
 
-    # 伪造 cache 形状供 build_factor_frame
-    cache = {
-        "underlying_close": test.underlying_close,
-        "snapshots": test.snapshots,
-    }
-    factor_df = build_factor_frame(cache, cfg)
+    # warm-up：train 段只作为因子/趋势的历史（不前视），策略只在 test 段决策
+    history = bundle.slice(fold.train_start, fold.test_end)
+    factor_df = build_factor_frame(
+        {"underlying_close": history.underlying_close, "snapshots": history.snapshots},
+        cfg,
+    ).reindex(test.underlying_close.index)
     positions, _journal = simulate_wheel_with_tail(
         test.snapshots,
         test.underlying_close,
@@ -117,6 +123,8 @@ def _run_fold_backtest(
         factor_df["regime"],
         cfg,
         delivery_prices=test.delivery_prices if len(test.delivery_prices) else None,
+        funding_rates_8h=test.funding_8h if len(test.funding_8h) else None,
+        price_history=history.underlying_close.iloc[:, 0],
     )
     spot = test.underlying_close.iloc[:, 0]
     opt_syms = [c for c in positions.columns if c != PERP_COL and positions[c].abs().sum() > 0]

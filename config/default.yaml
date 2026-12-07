@@ -22,17 +22,21 @@ factor:
   volatile_iv_jump: 0.12       # IV 单日跳升 12%+
   volatile_daily_move: 0.03     # 标的单日涨跌 3%+
   write_detail_csv: false      # true 时 step2 落盘 output/factor/factor_detail.csv（人工审计产物，无程序化读者）
+  iv_tenor_days: 30            # ATM IV 常数期限（天，总方差插值）；0 = 旧「最近到期」口径（1 天日权噪声大）
+  iv_rank_source: auto         # auto：cache 有覆盖最新日的 DVOL 历史则 rank 用 DVOL，否则快照 ATM IV
 
 account:
   equity_btc: 1.0               # 账户权益（回测基准；实盘读 API）
 
 margin:
-  # 开仓/新风险门控走 new_risk_limit_*（volatile 更紧）；max_mm_pct_* 为
-  # legacy 键，仅在 new_risk_limit_* 缺省时充当默认值来源。
-  new_risk_limit_calm: 0.10
-  new_risk_limit_volatile: 0.05   # Phase 4：波动市降低新开风险
-  emergency_reduce_limit: 1.0     # 减仓通道不受 new_risk 卡住
-  pm_divergence_tolerance: 0.50
+  # 风险预算 = 持有期崩盘情景下的压力损失 / 权益（ADR D-6，docs/design/deep-crash-margin-floor.md）。
+  # 这是风险偏好旋钮，不是交易所保证金率：calm 0.35 = 「一次 5σ 级崩盘最多亏 35% 权益」。
+  # max_mm_pct_* 为 legacy 键，仅在 new_risk_limit_* 缺省时充当默认值来源。
+  new_risk_limit_calm: 0.35
+  new_risk_limit_volatile: 0.20   # Phase 4：波动市降低新开风险
+  emergency_reduce_limit: 0.75    # 压力损失超此比例 → strict 模式强制买回短腿
+  exchange_mm_limit: 0.50         # 实盘闸门：Deribit simulate 维持保证金 / 权益上限
+  leg_notional_pct: 1.0           # 每腿目标名义 = 权益 × 此值（BTC）；0 = 用 contracts_per_leg 绝对张数
   contracts_per_leg: 1.0
   min_contracts: 0.1
   contingency_btc: 0.01
@@ -42,6 +46,14 @@ margin:
   perp_mm_rate: 0.01
   tail_mm_offset: 0.35
   itm_put_mm_factor: 0.45
+  # 持有期崩盘情景：深度 = clamp(1 − exp(−k·σ·√T), min, max)，T=短腿剩余期限，
+  # σ=max(stress_vol_floor, 腿 mark_iv)。默认 7 天 ≈ −42.5%、30 天 ≈ −67%；
+  # 想复现旧「固定 −90%」口径：crash_min_shock = crash_max_shock = 0.9。
+  stress_sigmas: 5.0
+  stress_vol_floor: 0.80
+  crash_min_shock: 0.30
+  crash_max_shock: 0.90
+  stress_horizon_days: 7.0        # 无短期权（纯 perp / wing）组合的压力持有期
 
 risk:
   strict: true
@@ -118,6 +130,9 @@ data:
   # historical 模式：指向 data/historical 落盘目录（含 snapshots.pkl 等）
   historical_path: ""
   fetch_funding_history: false         # deribit 源可选补拉 funding 历史
+  # deribit 源：回填 N 天交割价（价格历史 + 到期结算价）与 DVOL（IV rank 历史），
+  # 新部署首日即可算 IV rank / 趋势；0 = 不回填（只用自己跑过的那些天，rank 需积累 iv_rank_window 天）
+  history_backfill_days: 120
 
 walk_forward:
   train_days: 60

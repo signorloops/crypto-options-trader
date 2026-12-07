@@ -2,7 +2,10 @@
 
 ## Status
 
-accepted
+accepted；2026-12 由 D-6（持有期崩盘深度 + 预算语义）与 D-7（perp 紧急缩减）修订。
+D-2/D-3 中「固定 −90% 网格 `DEFAULT_SPOT_SHOCKS`」与「未覆盖腿 `qty×K/S_min`」两处
+已被取代（`DEFAULT_SPOT_SHOCKS` 已删除），其余推理（1/S 发散、floor 独立于网格、
+width 降序贪心、kink 二分）不变。
 
 ## Context
 
@@ -79,10 +82,13 @@ S→0 特殊场景」？三个理由：
    floor 是「该结构在 S→0 时的负债上确界」的**解析界**。测量可以随网格加密
    改变，解析界不能——把它藏进测量会让人误以为加密网格就能逼近它（不能，
    见 D-2）；
-3. **对账需要**：`test_estimate_portfolio_mm_returns_floor_when_floor_dominates`
-   构造 floor 严格主导的组合（K=10.5k 贴近 S_min：shock 仅 0.05，floor 1.05），
-   钉死 `estimate_portfolio_mm` 的 max 确实含 floor 分量——独立函数让「三者
-   各自多少、max 取了谁」可独立断言。
+3. **对账需要**：`test_estimate_portfolio_mm_wires_delivery_floor`（把 floor
+   替换成远大于 span/shock 的值，返回值必须等于它）与
+   `test_floor_dominates_when_long_put_cannot_pair`（更高行权价 long put：场景网格
+   按净 payoff 给满额对冲、floor 只认低行权价 1:1 配对 → floor 主导）钉死
+   `estimate_portfolio_mm` 的 max 确实含 floor 分量——独立函数让「三者各自多少、
+   max 取了谁」可独立断言。（2026-12 前的版本构造 K=10.5k 贴近固定 −90% 的 S_min；
+   D-6 之后 S_min 随期限变化，改为上述两个不依赖具体深度的构造。）
 
 ### D-4：覆盖配对按 width 降序贪心
 
@@ -117,7 +123,7 @@ span 是逐腿计价，floor 是全局配对。）
 - 场景：wing 0.1 张（tail_contracts=0.1）+ short 95k 目标 1.0 张；
 - floor 关于 short 张数 `q` 是**分段线性**：`q ≤ 0.1` 落在 covered 段
   （斜率 `width/S_min`），`q > 0.1` 后 cover 耗尽、进入 uncovered 段
-  （斜率 `K/S_min`，陡得多）——**kink 在 cover 耗尽处**；
+  （斜率 `(K−S_min)/S_min`〔D-6 前为 `K/S_min`〕，陡得多）——**kink 在 cover 耗尽处**；
 - 旧采样：`unit_shock` 按 `min_contracts`（0.1 张）粒度采样平均斜率，
   `[0, 0.1]` 区间恰好全落在 covered 段 → 只测到平缓斜率 → 放行 0.2 张；
 - 实际：0.2 张里 0.1 张走 covered 斜率、0.1 张走 uncovered 斜率，组合真实
@@ -143,8 +149,60 @@ span 是逐腿计价，floor 是全局配对。）
 钉住 cover 充足时定仓不被 floor 饿死——保守化不能滑向全拒绝。
 
 顺带钉死 `estimate_portfolio_mm` 的接线（`test_sizing_gate_blocks_oversized_short`：
-10% 上限下无 tail 的 90k short put 定仓 ≤ 0.35 张），防止未来重构让 floor
-从 max 里掉队。
+默认 35% 压力预算下无 tail 的 21 天 90k short put 定仓 ≤ 0.35 张；D-6 之后 kink
+用例断言「越过 cover 拐点、开仓后 ≤ 上限、再加一档即越界」），防止未来重构让
+floor 从 max 里掉队。
+
+### D-6（2026-12 硬伤审查 #1）：崩盘深度按持有期缩放，本地风险数字是「压力损失预算」
+
+**问题。** 固定 −90% 计价点对任何期限一视同仁：7 天 25Δ 周 Put（K≈0.93S）按
+`K/S_min` 计 ~9.4 BTC/张，而 `new_risk_limit_calm` 只有 0.10 × 1 BTC。90 天合成
+回测 0 笔交易；尾部只能用权利金池买、而没有尾部就卖不出 Put——鸡生蛋死锁。
+系统在默认配置下是惰性的，而全部测试都把预算覆盖成 ≥1.0，从未发现。
+
+**决策。**
+
+1. **深度 = 持有期 k-sigma 下跌**：`d = clamp(1 − exp(−k·σ·√T), crash_min_shock,
+   crash_max_shock)`，`k = stress_sigmas = 5`、`σ = max(stress_vol_floor = 80%, 腿 mark_iv)`、
+   `T` = 该短腿剩余期限（≥1 天）；组合取各腿最深者（所有腿在同一 spot 情景下
+   联合计价）。7 天 ≈ −42.5%（≈ 2020-03 / 2021-05 的周度最大跌幅）、30 天 ≈ −67%、
+   1–3 天落在 −30% 跳空下限、长期限封顶 −90%。无短期权（纯 perp / 纯 wing）时
+   按 `stress_horizon_days = 7`。场景网格 `stress_spot_shocks` 以 `(−d, −0.75d,
+   −0.5d, −0.25d, 0, +0.25r, +0.5r, +r)` 生成，最深点与 floor 的 `S_min` 对齐。
+2. **floor 未覆盖腿按真实负债** `qty×(K − S_min)/S_min`：旧 `K/S_min` 恒多 1 BTC/张；
+   −90% 时只高估 ~11%，持有期深度（−30%~−60%）下高估 100%~200%。D-3 的「不加
+   equity 截断」与「force-reduce 边际差分」论证不变。
+3. **预算是风险偏好，不是保证金率**：`new_risk_limit_calm 0.35` /
+   `volatile 0.20` / `emergency_reduce_limit 0.75` 读作「持仓期内一次 5σ 级崩盘
+   最多亏 X% 权益」。交易所保证金可行性**另行**校验：实盘闸门用 Deribit
+   `simulate_portfolio` 的维持保证金对 `exchange_mm_limit = 0.50`（见
+   live-execution-path.md D-5）。旧闸门把两者按「分歧 > `pm_divergence_tolerance`
+   取 max」合成一个数——量纲不同，分歧恒超容差，交易所数字从未参与决策；
+   该键降为 legacy。
+4. **每腿目标名义随权益缩放**：`leg_notional_pct`（default.yaml 1.0）× 定仓权益；
+   旧绝对 `contracts_per_leg` 让 100 BTC 账户也只卖 1 张。定仓权益在研究路径
+   由 NavTracker 写入 `dynamic_equity_btc`（硬伤 #9）。
+
+**对抗推理。** 「深度变浅 = 放松风控」？不是：旧 −90% 对 7 天腿是把 1 年一遇的
+尾部压在 1 周的持仓上，结果不是「更安全」而是「不交易」，风控在这里退化成
+关机开关；而真正的尾部仍由三处兜住——(a) 30 天以上的腿/翼自动加深到 −67%~−90%；
+(b) 高 IV（σ>80%）时深度随 IV 加深；(c) emergency 线 + D-7 的止损在持仓期内
+价格继续走坏时把压力拉回线内。想回到旧口径：`crash_min_shock = crash_max_shock = 0.9`
+（`tests/test_theory_fixes.py::DeepCrashMarginFloorTest::test_legacy_fixed_depth_is_reproducible`）。
+
+### D-7（2026-12 硬伤审查 #2）：perp-only 组合超紧急线时缩减 perp
+
+默认运行点端到端测试（`tests/test_default_operating_point.py`）发现：Put 被行权
+转为多头 perp 后，小额尾部翼到期、溢价池为负无法滚动，裸 perp 在续跌中压力
+损失升到 ~100% 权益；而 force-reduce 只会买回短期权，对 perp-only 组合什么都
+不做——`emergency_reduce_limit` 形同虚设。
+
+决策：strict 模式下短腿全部买回后若仍超紧急线，`_force_reduce_perp` 二分出
+「保留张数上限」、只平超出部分（不一刀清仓），lot 合成敞口按 BTC 名义同步缩减
+（复用 ITM Call 平 perp 的 `reduce_lots_on_itm_call` 口径），perp 归零时关闭全部 lot。
+动作为 `PERP_REBALANCE`（`is_opening_risk = False`，RiskManager 放行）。这是止损：
+它在下跌中兑现亏损——代价已知，但不兑现意味着风险预算对 Wheel 被行权后的
+主要风险（多头 BTC 敞口）不设上限。
 
 ## Consequences
 
@@ -157,8 +215,11 @@ span 是逐腿计价，floor 是全局配对。）
 
 代价与已知限制：
 
-- floor 按 `K/S_min` 计价在「spot 已深崩后的再决策」场景会给出极大的
-  MM——这是特性（负债真的发散）但会让 force-reduce 倾向于优先砍 put 腿；
+- floor 在「spot 已深崩后的再决策」场景仍会给出很大的压力损失——这是特性
+  （负债真的随 1/S 放大）但会让 force-reduce 倾向于优先砍 put 腿；
+- 持有期深度（D-6）依赖 `stress_sigmas` / `stress_vol_floor` 两个风险偏好常数：
+  它们不是「被证明正确」的数字，而是显式、可调、有历史锚点（BTC 周度最大
+  跌幅）的选择；D-7 的 perp 止损在趋势性下跌中会兑现亏损；
 - 贪心配对假设 long put 之间可互换（同 (strike, expiry) 聚合），跨 expiry
   的组合配对由到期守卫保证合法性，但未对「保留更远到期 long 应对后续
   rollover」做组合优化；
@@ -197,6 +258,8 @@ span 是逐腿计价，floor 是全局配对。）
   消费者）
 - `2369580` / `a603f6c` — span 压力乘数分母改 |δ|（put/call 对称），
   floor 之外的另一条低估修复
+- 2026-12 硬伤审查 #1/#2（HANDOFF §0.22）：D-6 持有期崩盘深度 / 真实负债 floor /
+  预算语义 / 权益缩放定仓，D-7 perp 紧急缩减
 - 相关 ADR：`live-execution-path.md`（MM 闸门 fail-closed）、
   `phase-b-barrier.md`
 - 回归测试：`tests/test_theory_fixes.py`（DeepCrashMarginFloorTest 9 例 +

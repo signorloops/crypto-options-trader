@@ -9,27 +9,78 @@ backtest.research.factors，walk_forward 又依赖 strategy.tail_engine）。
 from __future__ import annotations
 
 import logging
+from itertools import pairwise
+from math import sqrt
 
 import pandas as pd
 
+from config.schema import DEFAULTS
+from models.option_math import expiry_timestamp_utc
 from models.symbols import OptionChainSnapshot
 from strategy.regime import detect_regime
 
 logger = logging.getLogger(__name__)
 
 
-def atm_iv_from_snapshot(snap: OptionChainSnapshot, spot: float) -> float | None:
+def _expiry_atm_ivs(snap: OptionChainSnapshot, spot: float) -> list[tuple[float, float]]:
+    """每个未到期 expiry 的 (年化期限 T, ATM IV)：最近行权价上 C/P mark_iv 的均值。"""
+    as_of = pd.Timestamp(snap.timestamp)
+    if as_of.tzinfo is None:
+        as_of = as_of.tz_localize("UTC")
+    by_expiry: dict[str, list] = {}
+    for q in snap.quotes:
+        if q.mark_iv is not None and q.mark_iv > 0:
+            by_expiry.setdefault(q.expiry_str, []).append(q)
+    out: list[tuple[float, float]] = []
+    for expiry, quotes in by_expiry.items():
+        years = (pd.Timestamp(expiry_timestamp_utc(expiry)) - as_of).total_seconds() / (365.0 * 86400.0)
+        if years <= 0:
+            continue
+        atm_strike = min(quotes, key=lambda q: abs(q.strike - spot)).strike
+        ivs = [float(q.mark_iv) for q in quotes if q.strike == atm_strike]
+        out.append((years, sum(ivs) / len(ivs)))
+    return sorted(out)
+
+
+def atm_iv_from_snapshot(
+    snap: OptionChainSnapshot,
+    spot: float,
+    tenor_days: float | None = 30.0,
+) -> float | None:
+    """常数期限 ATM IV（硬伤审查 #7）。
+
+    旧实现取「最近到期」的 ATM call IV：最近到期常是 1 天日权，其 IV 受当日事件
+    与 gamma 供需主导、逐日跳动 ±20 vol，IV rank / regime 判断被噪声驱动；且期限
+    每天在 1 天 ↔ 7 天之间跳。现按总方差 σ²T 在相邻两个到期间线性插值到
+    tenor_days（默认 30 天，与 DVOL 同口径）；超出可用期限范围时取最近端点。
+    tenor_days 为 None/0 时保留旧「最近到期」口径。
+    """
     if not snap.quotes:
         return None
-    calls = [q for q in snap.quotes if q.option_type == "C" and q.mark_iv is not None]
-    if not calls:
+    points = _expiry_atm_ivs(snap, spot)
+    if not points:
         return None
-    nearest_exp = min(q.expiry_str for q in calls)
-    atm_calls = [q for q in calls if q.expiry_str == nearest_exp]
-    return min(atm_calls, key=lambda q: abs(q.strike - spot)).mark_iv
+    if not tenor_days:
+        return points[0][1]
+    target = float(tenor_days) / 365.0
+    if target <= points[0][0]:
+        return points[0][1]
+    if target >= points[-1][0]:
+        return points[-1][1]
+    for (t0, v0), (t1, v1) in pairwise(points):
+        if t0 <= target <= t1:
+            w0, w1 = v0 * v0 * t0, v1 * v1 * t1
+            w = w0 + (w1 - w0) * (target - t0) / (t1 - t0)
+            return sqrt(max(w, 0.0) / target)
+    return points[-1][1]
 
 
-def compute_iv_series(snapshots: list[OptionChainSnapshot], underlying_close: pd.DataFrame) -> pd.Series:
+def compute_iv_series(
+    snapshots: list[OptionChainSnapshot],
+    underlying_close: pd.DataFrame,
+    *,
+    tenor_days: float | None = 30.0,
+) -> pd.Series:
     underlying = underlying_close.columns[0]
     iv_values, dates = [], []
     for snap in snapshots:
@@ -48,7 +99,7 @@ def compute_iv_series(snapshots: list[OptionChainSnapshot], underlying_close: pd
                 "快照 %s 不在价格索引，回退到最近收盘价 %s",
                 date.date(), underlying_close.index[idx].date(),
             )
-        iv = atm_iv_from_snapshot(snap, spot)
+        iv = atm_iv_from_snapshot(snap, spot, tenor_days)
         if iv is not None:
             iv_values.append(iv)
             dates.append(date)
@@ -76,21 +127,60 @@ def sell_gate(iv_rank: pd.Series, min_rank: float) -> pd.Series:
     return (iv_rank >= min_rank).astype(int)
 
 
+def _rank_iv_series(
+    snapshot_iv: pd.Series,
+    iv_history: pd.Series | None,
+    index: pd.DatetimeIndex,
+    source: str,
+) -> tuple[pd.Series, str]:
+    """IV rank / regime 用的 IV 序列与实际来源。
+
+    dvol：Deribit DVOL 日收盘（cache["iv_history"]，实盘 step1 回填）。与 30 天常数
+    期限 ATM IV 同期限，但含翼部（VIX 式），水平略高——故**整条**序列只用一个来源，
+    不在同一 rank 窗口里拼接两种口径。auto：DVOL 覆盖最新交易日则用 DVOL，否则快照。
+    """
+    hist = None
+    if isinstance(iv_history, pd.Series) and len(iv_history):
+        hist = iv_history.copy()
+        hist.index = pd.DatetimeIndex(hist.index).tz_localize(None).normalize()
+        hist = hist[~hist.index.duplicated(keep="last")].sort_index()
+    use_dvol = source == "dvol" or (
+        source == "auto" and hist is not None and len(index) and index[-1] in hist.index
+    )
+    if use_dvol and hist is not None:
+        # 返回完整历史（含早于价格索引的回填段），rank 在全历史上滚动后再对齐
+        full_index = hist.index.union(index)
+        return hist.reindex(full_index).ffill(), "dvol"
+    if source == "dvol":
+        logger.warning("factor.iv_rank_source=dvol 但 cache 无 DVOL 历史，回落快照 ATM IV")
+    return snapshot_iv.reindex(index).ffill(), "snapshot"
+
+
 def build_factor_frame(cache: dict, cfg: dict) -> pd.DataFrame:
     """Build the canonical factor frame consumed by research and strategy."""
     factor_cfg = cfg["factor"]
     underlying_close = cache["underlying_close"]
     snapshots = cache["snapshots"]
-    iv_series = compute_iv_series(snapshots, underlying_close)
-    aligned_iv = iv_series.reindex(underlying_close.index).ffill()
-    iv_rank = iv_rank_factor(
-        aligned_iv,
-        factor_cfg.get("iv_rank_window", 20),
+    iv_series = compute_iv_series(
+        snapshots, underlying_close,
+        tenor_days=factor_cfg.get("iv_tenor_days", DEFAULTS["factor"]["iv_tenor_days"]),
     )
+    aligned_iv = iv_series.reindex(underlying_close.index).ffill()
+    rank_iv, _rank_source = _rank_iv_series(
+        iv_series,
+        cache.get("iv_history"),
+        underlying_close.index,
+        str(factor_cfg.get("iv_rank_source", DEFAULTS["factor"]["iv_rank_source"])),
+    )
+    iv_rank = iv_rank_factor(
+        rank_iv,
+        factor_cfg.get("iv_rank_window", 20),
+    ).reindex(underlying_close.index)
+    rank_iv = rank_iv.reindex(underlying_close.index)
     gate = sell_gate(iv_rank, factor_cfg.get("iv_rank_min", 0.30))
     regime = detect_regime(
         underlying_close.iloc[:, 0],
-        aligned_iv,
+        rank_iv,
         iv_rank,
         iv_rank_spike=factor_cfg.get("volatile_iv_rank", 0.65),
         iv_jump_pct=factor_cfg.get("volatile_iv_jump", 0.12),

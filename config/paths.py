@@ -15,6 +15,10 @@ OUTPUT_DIR = Path(os.environ.get("CRYPTO_OPTIONS_OUTPUT_DIR", PROJECT_DIR / "out
 
 CACHE_PATH = OUTPUT_DIR / "cache" / "option_chain.pkl"
 UNDERLYING_PATH = OUTPUT_DIR / "cache" / "underlying_close.csv"
+# 实盘（data.source=deribit）专用 cache（硬伤审查 #7）：此前实盘 run_step1 与研究
+# 流水线共用 CACHE_PATH——一次 --plan 就把研究用的 synthetic/historical 数据换成
+# 1 日 Deribit 快照，研究结果静默改变；反之研究重跑也会冲掉实盘的 IV 历史。
+LIVE_CACHE_PATH = OUTPUT_DIR / "live" / "option_chain.pkl"
 WEIGHTS_PATH = OUTPUT_DIR / "substrat" / "positions.csv"
 WHEEL_JOURNAL_PATH = OUTPUT_DIR / "substrat" / "wheel_journal.json"
 STRATEGY_LEDGER_PATH = OUTPUT_DIR / "substrat" / "strategy_ledger.csv"
@@ -30,6 +34,7 @@ def ensure_output_dirs() -> None:
     for path in [
         CACHE_PATH,
         UNDERLYING_PATH,
+        LIVE_CACHE_PATH,
         WEIGHTS_PATH,
         WHEEL_JOURNAL_PATH,
         STRATEGY_LEDGER_PATH,
@@ -40,3 +45,9 @@ def ensure_output_dirs() -> None:
         LEDGER_PATH,
     ]:
         path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def cache_path_for(cfg: dict | None) -> Path:
+    """按数据源选择 cache：deribit（实盘拉数）→ LIVE_CACHE_PATH，其余 → CACHE_PATH。"""
+    source = str(((cfg or {}).get("data") or {}).get("source", "synthetic")).lower()
+    return LIVE_CACHE_PATH if source == "deribit" else CACHE_PATH

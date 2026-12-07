@@ -12,7 +12,14 @@ if TYPE_CHECKING:
     from strategy.wheel import ShortLeg, WheelConfig, WheelState
 
 from models.instruments import PERP_COL
-from models.option_math import coerce_date, expiry_date, is_settled, option_payoff_btc
+from models.option_math import (
+    SettlementPrices,
+    coerce_date,
+    expiry_date,
+    is_settled,
+    option_payoff_btc,
+    resolve_settlement_price,
+)
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, contracts_for_btc_exposure
 from models.symbols import OptionChainSnapshot
 from strategy.actions import StrategyAction, StrategyActionType
@@ -51,6 +58,7 @@ def _cash_settle_expired_legs(
     spot: float,
     ds: str,
     actions: list[StrategyAction],
+    delivery: SettlementPrices = None,
 ) -> tuple[list[str], SettlementIntents]:
     """Phase 1：逐腿现金结算到期 short，并收集 perp 转移意图（不触碰 perp/lots）。
 
@@ -64,13 +72,15 @@ def _cash_settle_expired_legs(
 
     intents = SettlementIntents(pre_perp=st.perp_contracts)
     for leg in expired:
-        if expiry_date(leg.quote.expiry_str) < coerce_date(date):
-            # 数据缺口/周末导致晚于到期日才结算：按运行日 spot 近似，可能偏离真实到期结算价。
+        # 逐腿按自身到期日取交易所交割价（硬伤审查 #6）；缺失时回落 spot。
+        price, exact = resolve_settlement_price(leg.quote.expiry_str, delivery, spot)
+        if not exact and expiry_date(leg.quote.expiry_str) < coerce_date(date):
+            # 数据缺口/周末导致晚于到期日才结算且无该到期日交割价：按运行日价近似。
             logger.warning(
-                "腿 %s 到期日 %s 迟至 %s 才结算，按当日 spot 近似 payoff",
+                "腿 %s 到期日 %s 迟至 %s 才结算且无交割价，按当日价近似 payoff",
                 leg.quote.raw_symbol, leg.quote.expiry_str, ds,
             )
-        payoff = option_payoff_btc(spot, leg.quote.strike, leg.option_type)
+        payoff = option_payoff_btc(price, leg.quote.strike, leg.option_type)
         settlement = payoff * leg.contracts
         if settlement > 0:
             st.premium.force_debit(settlement, f"到期结算 {leg.quote.raw_symbol}", ds)
@@ -89,6 +99,8 @@ def _cash_settle_expired_legs(
                 "tenor": leg.tenor,
                 "strike": leg.quote.strike,
                 "settlement_event_id": settlement_event_id,
+                "settlement_price": price,
+                "delivery_price_exact": exact,
             },
         ))
 
@@ -248,11 +260,12 @@ def _settle_expired_legs(
     spec: InversePerpSpec,
     ds: str,
     actions: list[StrategyAction],
+    delivery: SettlementPrices = None,
 ) -> list[str]:
-    """到期结算入口（保持既有签名）：Phase 1 现金结算 → Phase 2 perp 转移。"""
+    """到期结算入口：Phase 1 现金结算（逐腿交割价）→ Phase 2 perp 转移（spot=当日结算价）。"""
     # Put takeover 定仓不读任何固定配置（数量由到期 Put 合约数决定；perp_size_btc 已删除）。
     _ = cfg
-    logs, intents = _cash_settle_expired_legs(st, date, spot, ds, actions)
+    logs, intents = _cash_settle_expired_legs(st, date, spot, ds, actions, delivery)
     logs.extend(_apply_perp_transfers(st, spot, spec, ds, intents, actions))
     return logs
 

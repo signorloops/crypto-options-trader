@@ -43,6 +43,10 @@ SCHEMA: dict[str, dict[str, str]] = {
         # 人工审计产物开关：true 时 step2 落盘 output/factor/factor_detail.csv
         #（无程序化读者，默认关闭避免每次全量重跑都写盘）。
         "write_detail_csv": "bool",
+        # ATM IV 的常数期限（天，总方差插值）；0 = 旧「最近到期」口径
+        "iv_tenor_days": "nonnegative",
+        # IV rank 序列来源：auto（DVOL 覆盖最新日则用之）/ snapshot / dvol
+        "iv_rank_source": "choice:auto,snapshot,dvol",
     },
     "account": {
         "equity_btc": "positive",
@@ -61,10 +65,23 @@ SCHEMA: dict[str, dict[str, str]] = {
         "tail_mm_offset": "bounded",
         "perp_mm_rate": "nonnegative",
         "itm_put_mm_factor": "bounded",
+        # 压力损失预算（持有期崩盘情景损失 / 权益，ADR D-6），非交易所保证金率
         "new_risk_limit_calm": "bounded",
         "new_risk_limit_volatile": "bounded",
         "emergency_reduce_limit": "bounded",
+        # legacy：旧闸门「本地 vs 交易所分歧超容差取保守上界」（两者量纲不同，
+        # 分歧恒超容差）；现闸门分别校验，见 exchange_mm_limit。仅外部旧 yaml 兼容。
         "pm_divergence_tolerance": "bounded",
+        # 交易所 simulate_portfolio 维持保证金 / 权益上限（保证金可行性）
+        "exchange_mm_limit": "bounded",
+        # 每腿目标名义 = 权益 × 此值（BTC）；0 = 用绝对张数 contracts_per_leg
+        "leg_notional_pct": "nonnegative",
+        # 持有期崩盘情景：深度 = clamp(1 − exp(−k·σ·√T), min, max)
+        "stress_sigmas": "positive",
+        "stress_vol_floor": "positive",
+        "crash_min_shock": "pct_lt1",
+        "crash_max_shock": "pct_lt1",
+        "stress_horizon_days": "positive",
     },
     "risk": {
         "strict": "bool",
@@ -141,6 +158,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         "max_history_days": "positive_int",
         "historical_path": "str",
         "fetch_funding_history": "bool",
+        # deribit 源：回填多少天交割价（价格历史 + 结算价）与 DVOL（IV rank 历史）；0 = 不回填
+        "history_backfill_days": "nonnegative",
     },
     "walk_forward": {
         "train_days": "positive_int",
@@ -178,15 +197,18 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "volatile_iv_jump": 0.12,
         "volatile_daily_move": 0.03,
         "write_detail_csv": False,
+        "iv_tenor_days": 30,
+        "iv_rank_source": "auto",
     },
     "account": {
         "equity_btc": 1.0,
     },
     "margin": {
-        "new_risk_limit_calm": 0.10,
-        "new_risk_limit_volatile": 0.05,
-        "emergency_reduce_limit": 1.0,
-        "pm_divergence_tolerance": 0.50,
+        "new_risk_limit_calm": 0.35,
+        "new_risk_limit_volatile": 0.20,
+        "emergency_reduce_limit": 0.75,
+        "exchange_mm_limit": 0.50,
+        "leg_notional_pct": 1.0,
         "contracts_per_leg": 1.0,
         "min_contracts": 0.1,
         "contingency_btc": 0.01,
@@ -195,6 +217,11 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "perp_mm_rate": 0.01,
         "tail_mm_offset": 0.35,
         "itm_put_mm_factor": 0.45,
+        "stress_sigmas": 5.0,
+        "stress_vol_floor": 0.80,
+        "crash_min_shock": 0.30,
+        "crash_max_shock": 0.90,
+        "stress_horizon_days": 7.0,
     },
     "risk": {
         "strict": True,
@@ -263,6 +290,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "max_history_days": 252,
         "historical_path": "",
         "fetch_funding_history": False,
+        "history_backfill_days": 120,
     },
     "walk_forward": {
         "train_days": 60,
@@ -377,6 +405,10 @@ def validate(cfg: dict[str, Any]) -> None:
                 _check_constraint(f"{section}.{key}", section_cfg[key], kind)
 
     # Cross-field relationship.
+    crash_min = cfg["margin"].get("crash_min_shock")
+    crash_max = cfg["margin"].get("crash_max_shock")
+    if crash_min is not None and crash_max is not None and crash_min > crash_max:
+        raise ConfigError("margin.crash_min_shock 不能大于 margin.crash_max_shock")
     rollover = _as_number("tail.rollover_dte", cfg["tail"]["rollover_dte"])
     far = _as_number("tail.far_dte", cfg["tail"]["far_dte"])
     if rollover >= far:

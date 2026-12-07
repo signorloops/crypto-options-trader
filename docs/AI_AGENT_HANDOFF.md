@@ -4,7 +4,7 @@
 > 项目目录：`/Users/linus/Documents/crypto-options-trader`（历史小节中的 `/home/linus/Documents/crypto_options_trader` 为原 Linux 检出路径，已失效，以本行为准）<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层）+ 第三批结构性 7 项（paper 迁出/因子层迁移/common 归位/微模块合并/同名改名/Rebalancer 拆分/测试行为重组）——40 项发现全部处置，359 passed / ruff clean**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层）+ 第三批结构性 7 项（paper 迁出/因子层迁移/common 归位/微模块合并/同名改名/Rebalancer 拆分/测试行为重组）——40 项发现全部处置，359 passed / ruff clean** + 第二十四轮（2026-10-17，§0.21）实盘执行路径 4 项 + **第二十五轮（2026-12-07，§0.22）：全项目硬伤审查 10 项全部修复（风险模型致策略空转→持有期压力预算 + perp 紧急缩减；默认运行点端到端测试；合成数据/walk-forward warm-up；HTTP 400 错误码分类；撤单-成交竞态；运行时刻守卫 + 逐腿交割价；30 天常数期限 IV + DVOL/交割价回填 + 实盘 cache 分离；冷启动改真实仓位单日决策；研究定仓跟随 NAV；主网确认 + --monitor），429 passed / coverage 89.25% / ruff clean，未 commit**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 >
 > **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/session.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
@@ -1979,4 +1979,34 @@ _manage_tail: sell_tail credit +0.004, buy_tail debit -0.003 → pool=0.051, 策
 uv run ruff check .                                          # All checks passed!
 uv run python scripts/check_docs_test_refs.py                # docs/ 中的测试文件引用全部有效
 uv run python -m pytest -q --cov=. --cov-fail-under=86       # 376 passed（基线 359 + 新增 17）, 87.95%
+```
+
+### 0.22 第二十五轮（2026-12-07）：全项目硬伤审查 10 项修复
+
+> 起因：用户要求「看看整个项目有什么硬伤」→ 报告 10 项 → 「请全部都修复」。每项先定位根因再改；行为变更均配回归测试，测试改写处保留旧语义的复现开关（如 `crash_min_shock = crash_max_shock = 0.9`）。**改动了 `config/default.yaml` 的风险预算数值**（见 #1），未 commit。
+
+- **#1（致命）风险模型使策略在默认配置下零交易**（`models/margin.py`）：固定 −90% 计价点 + 未覆盖 floor `K/S_min` 让 1 张 7 天 25Δ 裸卖 Put 计 ~9.4 BTC，对 10% 预算永远开不出仓（90 天合成回测 0 笔）。改为**持有期崩盘深度** `clamp(1−exp(−k·σ·√T), 0.30, 0.90)`（`k=5`、`σ=max(80%, 腿 IV)`、`T`=短腿剩余期限；7 天 ≈ −42.5%），新增 `crash_shock_pct` / `rally_shock_pct` / `stress_spot_shocks` / `crash_floor_spot`，删除 `DEFAULT_SPOT_SHOCKS`；floor 未覆盖腿改真实负债 `(K−S_min)/S_min`；`leg_notional_pct`（每腿名义 = 权益 × 1.0）取代绝对张数；预算改为**压力损失预算** calm 0.35 / volatile 0.20 / emergency 0.75。实盘闸门（`run_trade/margin_gate.py`）拆成两道独立检查：压力损失 ≤ max(new_risk, emergency)，交易所 `simulate_portfolio` MM ≤ 新键 `exchange_mm_limit`（0.50）；`portfolio_mm_btc` 被 `portfolio_risk_btc → PortfolioRisk(stress_btc, exchange_mm_btc)` 取代（旧版按分歧取 max 合成两个不同量纲的数，交易所数字从未参与决策），`pm_divergence_tolerance` 降为 legacy（parity 测试 INTENTIONALLY_ABSENT）。ADR：`docs/design/deep-crash-margin-floor.md` D-6、`live-execution-path.md` D-5。
+  测试：`tests/test_theory_fixes.py::DeepCrashMarginFloorTest`（重写：深度随期限/IV 单调、旧口径可复现、kink 定仓为最大可行张数、floor 接线）、`tests/test_margin_floor_decomposed.py`（真实负债、OTM 计价点为 0）、`tests/test_margin_gate_divergence.py::MarginGateTwoChecksTest`、`tests/test_margin_model_invariants.py::PMSemanticsTest`。
+- **#2 测试从不覆盖默认运行点**：新增 `tests/test_default_operating_point.py`——不覆盖任何风控参数，3 条合成路径上断言卖出短腿、买入尾部、收到权利金、每日压力 ≤ 紧急线、定仓权益随 NAV 变化。该测试**发现了新缺陷**：Put 行权后的裸 perp 在续跌中压力升到 ~100% 权益，而 force-reduce 只会买回短期权。修复：`strategy/tail_engine/manager.py::_force_reduce_perp`（strict 下短腿买光仍超线 → 二分保留张数，只平超出部分，lot 同步缩减；`PERP_REBALANCE` 非开仓风险）。ADR D-7。测试：`tests/test_short_vol_risk_invariants.py::ForceReducePerpTest`；`tests/test_call_cover_capacity.py::AuditResidualA2Test` 断言改为「容量 == 剩余 perp 全部敞口」（1% 紧急线下 perp 也会被缩减）。
+- **#3 无 edge 证据**：合成生成器（`step1_data.py`）改 Student-t + 负跳跃（漂移补偿为鞅）、显式 `vrp` 参数、Put 偏斜 + 期限结构、按到期分档的 ±3σ√T 行权价网格（seed 42 平均 198 → 568 合约/日）；walk-forward（`backtest/walk_forward.py`）用 train+test 历史算因子与趋势回看、只在 test 段决策（`simulate_wheel_with_tail(price_history=...)`）；README 明确合成结果是 smoke test、收益结论只能来自历史期权链数据包。测试：`tests/test_historical_and_walk_forward.py::WalkForwardTest::test_fold_factors_are_warmed_up_by_train_window`。
+- **#4 REST 错误分类是死代码**（`deribit/rest.py`）：实测 Deribit 对 JSON-RPC 业务错误返回 HTTP 400 + body，旧代码只看状态码 → 鉴权/限流/资金不足全部丢成 "HTTP 400"。新增 `_rpc_error_from_response` / `_rpc_exception`，4xx 先解析 body 错误码；10028/10040/10041/10047 归 `TransientError`。测试：`tests/test_p1_execution_path.py::Http400RpcErrorTest`。
+- **#5 撤单-成交竞态丢成交**（`execution/orders.py`）：超时撤单恰逢成交时 cancel 报错，旧代码按硬失败抛出、成交不入账。`_try_cancel` 撤单失败先 `get_order_state` 复查，终态按成交/终态处理。测试：`tests/test_deribit_execution.py::CancelFillRaceTest`。
+- **#6 无运行时刻守卫 + 实盘按 spot 结算**（`run_trade/executor.py`）：`decision_time_check` 让早于「决策日 + decision_hour_utc」的 `--execute` 拒绝执行；step1 拉 `public/get_delivery_prices`，`models/option_math.py::resolve_settlement_price` 支持 `{到期日: 交割价}` 映射并**逐腿按自身到期日**取价（wheel 短腿与 tail 翼）；已到期腿缺价时 `--execute` fail-closed。测试：`tests/test_live_state_reconciliation.py::DecisionTimeAndDeliveryTest`。ADR D-6。
+- **#7 IV 噪声 / 历史不足 / cache 共用**：`data/factors.py::atm_iv_from_snapshot` 改 30 天常数期限（总方差插值，`factor.iv_tenor_days`）；deribit 源回填 `data.history_backfill_days`（120）天交割价（价格历史）与 DVOL（`data/deribit_history.py::fetch_dvol_history`），`factor.iv_rank_source: auto` 时整条 rank 序列用 DVOL（不拼接两种口径）；实盘 cache 改 `config/paths.py::LIVE_CACHE_PATH`（`cache_path_for(cfg)`）。公共接口响应形状 2026-12 实测。测试：`tests/test_iv_history.py`。
+- **#8 冷启动执行假想历史终态**：`_resolve_cold_start` 以交易所实际仓位为起点（空仓 → 空状态；adopt 后 → `execution/strategy_state.py::strategy_from_positions` 重建），与 committed 路径共用 `_propose_single_day`；不可表示的仓位直接拒绝；执行路径不再 import `run_step3`。测试：`tests/test_live_state_reconciliation.py` 的 `test_cold_start_*`。ADR D-7。
+- **#9 `dynamic_equity_btc` 从未写入**：`backtest/engine.py::NavTracker` 复用引擎四阶段与 step3 同步记账，`simulate_wheel_with_tail(track_nav=True)` 每日把决策前 NAV 作为 `propose_live_day(sizing_equity_btc=...)`；mark 计算抽为 `backtest/research/backtest.py::snapshot_marks` 两遍共用。测试：`tests/test_nav_tracker.py`（step3 定仓权益与 step4 调仓前 NAV 逐日一致到 1e-9）。
+- **#10 实盘无监控、主网无确认**：`run_trade/cli.py::confirm_mainnet`（交互须键入 MAINNET，非交互须 `--yes-mainnet`）；`--monitor`（`run_trade/monitor.py::evaluate_monitor` 纯函数 + `run_monitor`），告警退出码 2；README 给出 cron 示例。测试：`tests/test_live_ops_guards.py`。ADR D-8。
+
+默认配置合成 smoke（`run_all.py`，输出重定向到临时目录，未动 `output/`）：修复前 0 笔交易；修复后有卖 Put、买尾部、行权转 perp 全流程。seed 42 / 90 天路径 BTC 95,000 → 83,563（−12.0%），策略累计 BTC 计 −3.58%、USD 计 −15.18%，最大回撤 BTC −6.92%（买入持有 USD CAGR −40.9% 为年化值）——仅为 smoke，不作收益结论。
+
+遗留 / 有意未做：
+- 告警后自动减仓（`--monitor` 只告警，处置留给人，理由见 live-execution-path.md D-8）；
+- `stress_sigmas` / `stress_vol_floor` 是有历史锚点的风险偏好常数而非被证明的数字，需在真实历史期权链上做敏感性分析；
+- 收益结论仍缺真实数据：需 Deribit 历史期权链（如 Tardis.dev 导出）→ `data.historical_path` → `run_walk_forward.py --bundle`；
+- 尾部预算仍只来自权利金池（`tail.max_negative_premium_btc: 0.0`）——被行权后保护常因池为负而断档，现由 D-7 止损兜底而非保护兜底，是否允许有限透支需用户决策。
+
+```text
+uv run ruff check .                                          # All checks passed!
+uv run python scripts/check_docs_test_refs.py                # docs/ 中的测试文件引用全部有效
+uv run python -m pytest -q --cov=. --cov-fail-under=86       # 429 passed（基线 376 + 新增/改写 53）, 89.25%
 ```

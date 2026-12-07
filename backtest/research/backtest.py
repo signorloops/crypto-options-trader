@@ -44,6 +44,32 @@ def _infer_iv(snap, symbol: str, spot: float, date: pd.Timestamp) -> float:
     return float(min(iv_quotes, key=lambda q: abs(q.strike - spot)).mark_iv)
 
 
+def snapshot_marks(
+    snap,
+    symbols: list[str],
+    *,
+    date: pd.Timestamp,
+    spot: float | None,
+) -> list[float]:
+    """单个快照上 symbols 的 mark（BTC）：快照有报价取 mark，否则按邻近 IV 理论价。
+
+    step4 的 build_mark_matrix 与 step3 的 NavTracker 共用此函数——两遍对同一
+    合约同一天的估值必须一致（硬伤审查 #9 一致性测试）。
+    """
+    price_map = {q.raw_symbol: q.mark for q in snap.quotes}
+    snap_spot = spot if spot is not None and spot > 0 else _snapshot_spot(snap)
+    row: list[float] = []
+    for sym in symbols:
+        if sym in price_map:
+            row.append(price_map[sym])
+        elif snap_spot is not None and snap_spot > 0:
+            iv = _infer_iv(snap, sym, snap_spot, date)
+            row.append(theoretical_mark_btc(sym, snap_spot, date, iv))
+        else:
+            row.append(0.0)
+    return row
+
+
 def build_mark_matrix(
     snapshots: list,
     symbols: list[str],
@@ -53,23 +79,12 @@ def build_mark_matrix(
     for snap in snapshots:
         date = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
         dates.append(date)
-        price_map = {q.raw_symbol: q.mark for q in snap.quotes}
         snap_spot = (
             float(spot.loc[date])
             if spot is not None and date in spot.index and pd.notna(spot.loc[date])
-            else _snapshot_spot(snap)
+            else None
         )
-
-        row = []
-        for sym in symbols:
-            if sym in price_map:
-                row.append(price_map[sym])
-            elif snap_spot is not None and snap_spot > 0:
-                iv = _infer_iv(snap, sym, snap_spot, date)
-                row.append(theoretical_mark_btc(sym, snap_spot, date, iv))
-            else:
-                row.append(0.0)
-        rows.append(row)
+        rows.append(snapshot_marks(snap, symbols, date=date, spot=snap_spot))
     return pd.DataFrame(rows, index=dates, columns=symbols)
 
 

@@ -9,10 +9,14 @@ import pandas as pd
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary, sync_pool_from_summary
+from models.instruments import PERP_COL
+from models.option_math import SettlementPrices
+from models.perp import PERP_INSTRUMENT, btc_exposure_from_contracts, get_perp_spec
 from models.symbols import OptionQuote
 from risk.limits import RiskManager
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.intents import intents_from_target_positions
+from strategy.lots import close_lots_when_perp_flat, reduce_lots_on_itm_call
 from strategy.tail import TailConfig, choose_tail_side, normalize_tail_sides
 from strategy.tail_engine.helpers import (
     _action_maps,
@@ -50,7 +54,7 @@ def _manage_tail(
     opt_size: float,
     tcfg: TailConfig,
     cfg: dict,
-    delivery_price: float | None = None,
+    delivery_price: SettlementPrices = None,
 ) -> TailDayResult:
     context = _TailContext(st, snap, spot, date, ds, opt_size, tcfg, cfg)
     transition = _TailTransition(wings=dict(wings))
@@ -334,9 +338,93 @@ def _force_reduce_margin(
             st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
             extra_longs=extra_longs, limit_kind="reduce",
         )
+    if mm_pct > mm_limit and st.perp_contracts > 0:
+        perp_actions, perp_logs = _force_reduce_perp(
+            st, spot, ds, tail, opt_size if tail else 0.0, wcfg, regime,
+            extra_longs=extra_longs, mm_pct=mm_pct, mm_limit=mm_limit,
+        )
+        actions.extend(perp_actions)
+        logs.extend(perp_logs)
     # 返回给 RiskManager 的仍是 new_risk 上限
     mm_btc, mm_pct, new_risk_limit = portfolio_margin_btc(
         st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
         extra_longs=extra_longs, limit_kind="new_risk",
     )
     return actions, logs, mm_btc, mm_pct, new_risk_limit
+
+
+def _force_reduce_perp(
+    st: WheelState,
+    spot: float,
+    ds: str,
+    tail: OptionQuote | None,
+    tail_contracts: float,
+    wcfg,
+    regime: str,
+    *,
+    extra_longs: list[tuple[OptionQuote, float]] | None,
+    mm_pct: float,
+    mm_limit: float,
+) -> tuple[list[StrategyAction], list[str]]:
+    """短腿已全部买回、压力损失仍超紧急线 → 缩减多头 perp 至恰好不超线（止损）。
+
+    硬伤审查 #2 的默认运行点端到端测试发现：Put 被行权转成多头 perp 后，尾部翼
+    到期且溢价池为负无法滚动，裸 perp 在续跌中压力损失升到 ~100% 权益——而旧
+    force-reduce 只会买回短期权，对 perp-only 组合什么都不做，emergency_reduce_limit
+    形同虚设。现按二分找「保留张数上限」，只平超出部分；lot 合成敞口同步按 BTC
+    名义缩减（复用 ITM Call 平 perp 的 lot 口径），全平时关闭所有 lot。
+    """
+    spec = wcfg.perp_spec or get_perp_spec(PERP_INSTRUMENT)
+    original = st.perp_contracts
+
+    def stress_pct(contracts: float) -> float:
+        st.perp_contracts = contracts
+        try:
+            _, pct, _ = portfolio_margin_btc(
+                st, spot, tail, tail_contracts, wcfg, regime,
+                extra_longs=extra_longs, limit_kind="reduce",
+            )
+        finally:
+            st.perp_contracts = original
+        return pct
+
+    if stress_pct(0.0) > mm_limit:
+        kept = 0.0
+    else:
+        lo, hi = 0.0, original
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            if stress_pct(mid) <= mm_limit:
+                lo = mid
+            else:
+                hi = mid
+        kept = lo
+    cut = original - kept
+    if cut <= 1e-9:
+        return [], []
+    cut_btc = btc_exposure_from_contracts(cut, spot, spec)
+    if st.lots:
+        reduce_lots_on_itm_call(st.lots, cut_btc)
+    st.perp_contracts = kept
+    if st.perp_contracts <= 1e-9:
+        st.perp_contracts = 0.0
+        st.basis_strike = 0.0
+        close_lots_when_perp_flat(st.lots)
+    sync_phase(st)
+    reason = "压力损失超紧急线强制缩减 perp"
+    action = StrategyAction(
+        date=ds,
+        action_type=StrategyActionType.PERP_REBALANCE,
+        symbol=PERP_COL,
+        quantity_delta=-cut,
+        target_quantity=st.perp_contracts,
+        reason=reason,
+        metadata={
+            "risk_control": "force_reduce_margin",
+            "mm_pct_before": mm_pct,
+            "mm_limit_pct": mm_limit,
+            "spot": spot,
+            "closed_synthetic_btc": cut_btc,
+        },
+    )
+    return [action], [f"{reason} {cut:.0f} 张（≈{cut_btc:.4f} BTC），压力 {mm_pct:.1%} > {mm_limit:.0%}"]

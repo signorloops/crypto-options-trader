@@ -60,6 +60,30 @@ class FundingSeriesBacktestTest(unittest.TestCase):
 
 
 class WalkForwardTest(unittest.TestCase):
+    def test_fold_factors_are_warmed_up_by_train_window(self) -> None:
+        """硬伤审查 #3：每折 test 段首日起 IV rank 即可用（train 段作 warm-up 历史）。"""
+        from unittest.mock import patch
+
+        from backtest import walk_forward as wf
+        from config.loader import load_config
+
+        bundle = _tiny_bundle(60)
+        fold = next(iter_walk_forward_folds(bundle.underlying_close.index, train_days=40, test_days=20))
+        cfg = load_config()
+        seen: list[pd.Series] = []
+        real = wf.simulate_wheel_with_tail
+
+        def spy(snapshots, close, iv_rank, *args, **kwargs):
+            seen.append(iv_rank)
+            self.assertIsNotNone(kwargs.get("price_history"))
+            self.assertLess(kwargs["price_history"].index[0], close.index[0])
+            return real(snapshots, close, iv_rank, *args, **kwargs)
+
+        with patch.object(wf, "simulate_wheel_with_tail", side_effect=spy):
+            wf._run_fold_backtest(bundle, fold, cfg)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(seen[0].isna().any(), "test 段 IV rank 不得因冷启动出现 NaN")
+
     def test_fold_generator_counts(self) -> None:
         dates = pd.date_range("2026-01-01", periods=100, freq="D")
         folds = list(iter_walk_forward_folds(dates, train_days=60, test_days=20, step_days=20))

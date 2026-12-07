@@ -711,3 +711,113 @@ class BacktestEngine:
         if contracts and prev_spot and prev_spot > 0:
             gross += btc_exposure_from_contracts(contracts, prev_spot, self.spec)
         return gross
+
+
+class NavTracker:
+    """与策略模拟逐日同步推进的 NAV（硬伤审查 #9）。
+
+    研究路径是两遍式：step3 先产出目标仓位，step4 再回放记账。旧实现 step3 定仓
+    只看静态 ``account.equity_btc``——亏损路径上仍按「满血权益」开仓，而实盘每轮
+    读 API 实时 equity，两者行为分叉（P1-13 留下的 ``dynamic_equity_btc`` 从未被
+    写入）。本类复用 BacktestEngine 的四个阶段（结算 → MTM → 调仓 → 快照），
+    每日在决策前给出 NAV、决策后按目标调仓，使 step3 的定仓权益与 step4 回放的
+    NAV 是同一套记账。
+
+    用法（每个决策日）::
+
+        nav = tracker.mark_to_market(date, snap, spot)   # 结算 + MTM，返回决策前 NAV
+        ...策略按 nav 定仓，得到 target...
+        tracker.apply_target(target)                      # 调仓 + 快照
+
+    这是定仓用的估计：交割价缺失时允许回落当日 spot（step4 默认禁止，
+    synthetic 入口另行开启），不作为收益结论。
+    """
+
+    def __init__(
+        self,
+        cfg: dict[str, Any] | None = None,
+        *,
+        raw_spot: pd.Series | None = None,
+        delivery_prices: dict[str, float] | pd.Series | None = None,
+        funding_rates_8h: pd.Series | None = None,
+        snapshots: list | None = None,
+    ) -> None:
+        self.engine = BacktestEngine(cfg)
+        self.engine.allow_delivery_price_proxy = True
+        self.engine._creation_dates = self.engine._collect_creation_dates(snapshots)
+        self.ledger = Ledger(initial_equity_btc=self.engine.initial_equity_btc)
+        self.book = PositionBook()
+        self.settled_ids: set[str] = set()
+        self.state = _RunState(prev_nav=self.engine.initial_equity_btc)
+        self.raw_spot = raw_spot
+        self.delivery_prices = delivery_prices
+        self.funding = self.engine._normalize_funding_series(funding_rates_8h)
+        self._pending: tuple[_DayContext, _MTMResult, Any] | None = None
+        self.nav_history: list[tuple[pd.Timestamp, float]] = []
+
+    @property
+    def initial_equity_btc(self) -> float:
+        return self.engine.initial_equity_btc
+
+    def _held_options(self) -> list[str]:
+        return [s for s, q in self.book.to_dict().items() if s != self.engine.perp_col and q != 0]
+
+    def _day(self, date: pd.Timestamp, snap: Any, spot: float, symbols: list[str]) -> _DayContext:
+        from backtest.research.backtest import snapshot_marks
+
+        row_ts = pd.Timestamp(date)
+        if row_ts.tzinfo is not None:
+            row_ts = row_ts.tz_localize(None)
+        decision_ts = (
+            row_ts if row_ts != row_ts.normalize()
+            else row_ts + pd.Timedelta(hours=self.engine.decision_hour_utc)
+        )
+        values = snapshot_marks(snap, symbols, date=row_ts.normalize(), spot=spot) if symbols else []
+        return _DayContext(
+            date=row_ts,
+            date_str=str(row_ts.date()),
+            marks=pd.Series(values, index=symbols, dtype=float),
+            spot=float(spot),
+            decision_ts=decision_ts,
+        )
+
+    def mark_to_market(self, date: pd.Timestamp, snap: Any, spot: float) -> float:
+        """结算已到期期权 + 记 MTM/funding，返回决策前 NAV。"""
+        if self._pending is not None:
+            raise RuntimeError("NavTracker: 上一日 mark_to_market 之后未调用 apply_target")
+        held = sorted(set(self._held_options()) | set(self.state.prev_marks.index if self.state.prev_marks is not None else []))
+        day = self._day(date, snap, spot, held)
+        self.engine._settle_expired(
+            self.ledger, self.book, day, self.delivery_prices, self.raw_spot, self.settled_ids,
+        )
+        mtm = self.engine._record_mtm(self.ledger, self.book, day, self.state, self.funding)
+        self._pending = (day, mtm, snap)
+        return self.engine._nav(self.ledger, self.book, day.marks)
+
+    def apply_target(self, target: dict[str, float]) -> float:
+        """按当日目标调仓并快照，返回调仓后 NAV。"""
+        if self._pending is None:
+            raise RuntimeError("NavTracker: apply_target 前必须先 mark_to_market")
+        day, mtm, snap = self._pending
+        self._pending = None
+        opt_cols = sorted(
+            set(self._held_options()) | {s for s in target if s != self.engine.perp_col}
+        )
+        missing = [s for s in opt_cols if s not in day.marks.index]
+        if missing:
+            extra = self._day(day.date, snap, day.spot, missing).marks
+            day = _DayContext(
+                date=day.date, date_str=day.date_str,
+                marks=pd.concat([day.marks, extra]),
+                spot=day.spot, decision_ts=day.decision_ts,
+            )
+        target_series = pd.Series(target, dtype=float)
+        nav_before = self.engine._rebalance(
+            self.ledger, self.book, day, target_series, opt_cols, self.settled_ids,
+        )
+        rows: list[dict[str, float]] = []
+        nav = self.engine._snapshot(
+            self.ledger, self.book, day, mtm, self.state, rows, nav_before_rebalance=nav_before,
+        )
+        self.nav_history.append((day.date, nav))
+        return nav

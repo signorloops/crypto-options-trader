@@ -14,7 +14,7 @@ from backtest.metrics import attach_usd_nav, build_performance_report
 from backtest.research.backtest import build_mark_matrix, run_wheel_backtest
 from config.loader import load_config
 from config.logging_setup import log_setup
-from config.paths import CACHE_PATH, LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, ensure_output_dirs
+from config.paths import LEDGER_PATH, PNL_PATH, WEIGHTS_PATH, cache_path_for, ensure_output_dirs
 from data.cache import load_cache
 from models.instruments import PERP_COL
 from models.perp import get_perp_spec, get_perp_symbol
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) -> pd.DataFrame:
     cfg = cfg or load_config()
-    cache = load_cache(CACHE_PATH)
+    cache = load_cache(cache_path_for(cfg))
     snapshots = cache["snapshots"]
     spot = cache["underlying_close"].iloc[:, 0]
     funding = cache.get("funding_8h")

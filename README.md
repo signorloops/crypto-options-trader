@@ -35,25 +35,26 @@ Default and preferred is buying **puts**: a long far-dated put hedges the downsi
 3. `LONG_PERP` → sell covered calls
 4. `SHORT_CALL` → weekly call expires ITM, cash-settled → close perp → back to `CASH`
 
-## Position sizing & margin
+## Position sizing & risk budget
 
 | Parameter | Default | Meaning |
 |-----------|---------|---------|
-| `account.equity_btc` | 1.0 | Account equity (backtest); live reads the Deribit API |
-| `margin.contracts_per_leg` | 1.0 | Target contracts per leg |
-| `margin.new_risk_limit_calm` | **10%** | New-position MM / equity cap (normal) |
-| `margin.new_risk_limit_volatile` | **5%** | New-position MM / equity cap (volatile — tighter) |
+| `account.equity_btc` | 1.0 | Account equity (backtest start); live reads the Deribit API; research sizing follows the simulated NAV |
+| `margin.leg_notional_pct` | 1.0 | Target notional per leg = equity × this (BTC; 1 contract = 1 BTC). `0` = use absolute `contracts_per_leg` |
+| `margin.new_risk_limit_calm` | **35%** | Stress-loss budget for new risk (normal regime) |
+| `margin.new_risk_limit_volatile` | **20%** | Stress-loss budget for new risk (volatile — tighter) |
+| `margin.emergency_reduce_limit` | **75%** | Above this, strict mode buys back shorts and then cuts the perp |
+| `margin.exchange_mm_limit` | **50%** | Live gate: Deribit `simulate_portfolio` maintenance margin / equity |
 
-> `max_mm_pct_calm/volatile` are legacy keys: runtime gating uses `new_risk_limit_*`
-> (they only feed defaults when `new_risk_limit_*` is absent).
-> MM = max(span_lite, scenario_shock, delivery_risk_floor) — see `docs/design/deep-crash-margin-floor.md`.
+**What the budget measures.** The local risk number is a *stress loss*: how many BTC the portfolio loses in a crash scenario whose depth scales with the holding period — `1 − exp(−k·σ·√T)` with `k=5`, `σ = max(80%, leg IV)`, `T` = the short leg's remaining life, clamped to `[30%, 90%]`. A 7-day put is priced at a ≈ −42.5% crash (about the worst weekly BTC moves of 2020-03 / 2021-05), a 30-day leg at ≈ −67%. `new_risk_limit_calm: 0.35` therefore reads "a 5-sigma crash over the life of the position may cost at most 35% of equity". This is a risk-appetite knob, **not** an exchange margin rate; margin feasibility is checked separately against Deribit's own number (`exchange_mm_limit`). Reproduce the old fixed −90% model with `crash_min_shock = crash_max_shock = 0.9` (the strategy then barely trades — that was the 2026-12 hard-flaw #1). Details: `docs/design/deep-crash-margin-floor.md` (D-6/D-7).
 
-Before opening a position, estimate Portfolio Margin (PM approximation). If the post-add MM% exceeds the current regime's cap, the system automatically reduces the size or skips the leg.
+> `max_mm_pct_calm/volatile` and `pm_divergence_tolerance` are legacy keys.
+> Stress = max(span_lite, scenario_shock, delivery_risk_floor).
 
 - **Far-dated long put** hedge → short-put MM discounted by `tail_mm_offset` (default 35%)
-- Live: `python run_trade.py --account` shows the real `maintenance_margin` from the API
+- Live: `python run_trade.py --account` shows the exchange `maintenance_margin` and the committed target's stress loss side by side
 
-> In backtests the option `mark_price` is quoted in BTC; `contracts_per_leg` is a per-leg quantity multiplier. Before live orders, respect the Deribit instrument's `contract_size`, minimum order size, and current `mark_price`.
+> In backtests the option `mark_price` is quoted in BTC. Before live orders, respect the Deribit instrument's `contract_size`, minimum order size, and current `mark_price`.
 
 ## Contract selection for sells (your habit)
 
@@ -82,9 +83,11 @@ account:
   equity_btc: 1.0
 
 margin:
-  new_risk_limit_calm: 0.10
-  new_risk_limit_volatile: 0.05
-  contracts_per_leg: 1.0
+  new_risk_limit_calm: 0.35      # stress-loss budget, see "Position sizing & risk budget"
+  new_risk_limit_volatile: 0.20
+  emergency_reduce_limit: 0.75
+  exchange_mm_limit: 0.50
+  leg_notional_pct: 1.0
   min_contracts: 0.1
 
 risk:
@@ -135,14 +138,32 @@ ruff check .
 ```bash
 python run_trade.py --plan          # Query real equity and generate a plan, no orders
 python run_trade.py --adopt-state   # Only for the first-time takeover of an existing account
-python run_trade.py --execute       # PM pre-check, per-leg fill confirmation, final position reconciliation
+python run_trade.py --execute       # Mainnet asks you to type MAINNET (or pass --yes-mainnet)
+python run_trade.py --monitor       # Read-only risk check; exit code 2 on any alert
 ```
 
-`--execute` is fail-closed: any failure to query account / positions / open orders / instrument specs / target-portfolio PM stops the run. The option execution order is close shorts, buy protection legs, sell old long legs, open new shorts; limit orders must reach `filled`, on timeout a cancel is attempted, and if cancel fails the leg explicitly enters a partial state. Actual positions, target, average fill prices, order IDs, and the cumulative option fill cash flow (immune to fill-audit truncation) are stored in `output/live/execution_state.json`. By default a strategy target is generated only once per UTC date; a process lock prevents concurrent execution or state adoption under the same output directory.
+`--execute` is fail-closed: any failure to query account / positions / open orders / instrument specs / target-portfolio PM stops the run. It also refuses to run before `wheel.decision_hour_utc` (default 09:00 UTC, after Deribit's 08:00 delivery), and refuses to settle an expired leg without Deribit's delivery price for *that leg's* expiry date. The pre-trade gate checks two numbers separately: the target's stress loss against the risk budget, and Deribit's simulated maintenance margin against `exchange_mm_limit`. The option execution order is close shorts, buy protection legs, sell old long legs, open new shorts; limit orders must reach `filled`, on timeout a cancel is attempted (a cancel that loses the race to a fill is resolved by re-querying the order), and if cancel fails the leg explicitly enters a partial state. Actual positions, target, average fill prices, order IDs, and the cumulative option fill cash flow are stored in `output/live/execution_state.json`; live market data goes to its own cache (`output/live/option_chain.pkl`) and never overwrites the research cache. By default a strategy target is generated only once per UTC date; a process lock prevents concurrent execution or state adoption under the same output directory.
+
+**First run.** Without committed strategy state the system starts from the account's *actual* positions (flat → empty state; after `--adopt-state` → positions are rebuilt into strategy legs/wings/perp) and makes a single-day decision. It never replays history to derive a target. Positions the strategy cannot represent (short perp, two long options on the same side, contracts missing from the chain) are rejected instead of being silently closed.
+
+**History.** On the Deribit source, step 1 backfills `data.history_backfill_days` (default 120) of daily delivery prices (price history + settlement prices) and the DVOL index (IV-rank history), so IV rank and trend work from the first live run.
+
+**Scheduling (cron, UTC):**
+
+```cron
+# daily decision a few minutes after the 09:00 UTC decision hour
+5 9 * * *    cd /path/to/repo && .venv/bin/python run_trade.py --execute --yes-mainnet >> output/live/cron.log 2>&1
+# risk check every 15 minutes; non-zero exit → alert (e.g. MAILTO or a wrapper that pages you)
+*/15 * * * * cd /path/to/repo && .venv/bin/python run_trade.py --monitor >> output/live/monitor.log 2>&1 || echo "crypto-options monitor alert" 
+```
+
+`--monitor` never trades. It alerts (exit 2) when exchange MM exceeds `exchange_mm_limit`, the stress loss recomputed at the current index price exceeds `emergency_reduce_limit`, local state and exchange positions disagree, the last run ended `partial`, orders are left open, or today's decision has not happened an hour after the decision time. What to do about an alert is left to a human.
 
 When installed as a wheel, use `CRYPTO_OPTIONS_CONFIG_DIR` to point to a directory containing `default.yaml`/`account.yaml`, and `CRYPTO_OPTIONS_OUTPUT_DIR` for a writable output directory. The wheel installs a `cot` console entry point (`run_trade.py` itself is not packaged — it shares its name with the `run_trade/` package); `python -m run_trade` also works.
 
-The strategy stage emits `output/substrat/strategy_ledger.csv`, recording strategy actions, premium cashflows, trade intents, risk decisions, and paper fills; Step3's cash summary is based on `premium_cashflow`, with `paper_fill` used only for fill auditing. Under strict risk control, if MM exceeds the cap, short options are force-bought back to reduce risk. Backtest outputs include `output/backtest/pnl.csv` and an auditable event ledger `output/backtest/ledger.csv`; the ledger records option trades, option MTM, perp MTM, perp funding, perp rebalance, and NAV snapshots.
+The strategy stage emits `output/substrat/strategy_ledger.csv`, recording strategy actions, premium cashflows, trade intents, risk decisions, and paper fills; Step3's cash summary is based on `premium_cashflow`, with `paper_fill` used only for fill auditing. Under strict risk control, if the stress loss exceeds `emergency_reduce_limit`, short options are force-bought back first, and if that is not enough the long perp is cut to the line (stop-loss). Research sizing follows the simulated NAV (a `NavTracker` runs the backtest ledger in lockstep with the strategy), so losses shrink later positions exactly as they would live. Backtest outputs include `output/backtest/pnl.csv` and an auditable event ledger `output/backtest/ledger.csv`; the ledger records option trades, option MTM, perp MTM, perp funding, perp rebalance, and NAV snapshots.
+
+> **About results.** Synthetic data (`data.source: synthetic`) is a smoke test: fat-tailed returns with jumps, an explicit volatility-risk-premium parameter (`vrp`, default 10%), put skew, and a Deribit-like strike grid. Any edge it shows is an input to the generator, not evidence. The only data that can support a performance claim is historical Deribit option chains (e.g. a Tardis.dev `options_chain` export converted into a `data.historical_path` bundle) run through `run_walk_forward.py --bundle`.
 
 ## Inverse Perp
 

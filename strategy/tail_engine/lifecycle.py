@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pandas as pd
 
-from models.option_math import is_settled, option_payoff_btc
+from models.option_math import SettlementPrices, is_settled, option_payoff_btc, resolve_settlement_price
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from models.symbols import OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
@@ -47,22 +47,19 @@ def _sell_tail(
 def _settle_expired_wings(
     context: _TailContext,
     transition: _TailTransition,
-    delivery_price: float | None = None,
+    delivery_price: SettlementPrices = None,
 ) -> None:
     # 结算时刻判定统一走 is_settled（审计 #8）：context.date 是裸日期（午夜），
     # 加 decision_hour_utc 后与 wheel/backtest 的 timestamp 规则一致——
     # decision_hour < 8 时不再出现「wing 已删、同到期 short 还挂着」的分叉。
     decision_ts = context.date + pd.Timedelta(hours=_decision_hour(context.raw_config))
     # 结算价优先用交易所交割价；缺省回落当日决策 spot（与 run_wheel_day 对齐，P1-11）
-    settle_spot = (
-        float(delivery_price)
-        if delivery_price is not None and delivery_price > 0
-        else context.spot
-    )
     for side in list(transition.wings):
         tail, qty = transition.wings[side]
         if not is_settled(tail.expiry_str, decision_ts):
             continue
+        # 逐 wing 按自身到期日取交割价（硬伤审查 #6），缺省回落当日决策 spot
+        settle_spot, _exact = resolve_settlement_price(tail.expiry_str, delivery_price, context.spot)
         settlement = option_payoff_btc(settle_spot, tail.strike, tail.option_type) * qty
         reason = f"尾部到期结算 {tail.raw_symbol}"
         if settlement > 0:

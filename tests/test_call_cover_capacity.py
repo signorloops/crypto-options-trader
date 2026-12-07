@@ -21,7 +21,7 @@ from execution.strategy_state import (
 )
 from models.instruments import PERP_COL
 from models.margin import MarginConfig
-from models.perp import InversePerpSpec, contracts_for_btc_exposure
+from models.perp import InversePerpSpec, btc_exposure_from_contracts, contracts_for_btc_exposure
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.lots import (
     SyntheticExposureLot,
@@ -286,7 +286,11 @@ class AuditResidualA2Test(unittest.TestCase):
         self.assertEqual(state.shorts, [])
         self.assertAlmostEqual(lot.matched_short_call_btc, 0.0)
         cap = call_cover_capacity_btc(state.lots, state.shorts, state.perp_contracts, spot, SPEC)
-        self.assertGreater(cap, 0.5)
+        # 1% 紧急线下 perp 也会被缩减（硬伤审查 #2：perp-only 超线止损）；A2 的不变量是
+        # 「买回的 Call 不再占 cover」——容量 == 剩余 perp 的全部 BTC 敞口，一点不少。
+        remaining_btc = btc_exposure_from_contracts(state.perp_contracts, spot, SPEC)
+        self.assertGreater(remaining_btc, 0.0)
+        self.assertAlmostEqual(cap, remaining_btc, places=6)
 
 
 if __name__ == "__main__":

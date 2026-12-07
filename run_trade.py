@@ -4,7 +4,8 @@
 
 用法：
   python run_trade.py --plan       # 生成调仓计划
-  python run_trade.py --execute    # 真实下单
+  python run_trade.py --execute    # 真实下单（主网需键入 MAINNET 或 --yes-mainnet）
+  python run_trade.py --monitor    # 只读风控巡检（告警退出码 2）
   python run_trade.py --account    # 查看账户
   python run_trade.py --chain      # 期权链摘要
   python run_trade.py --status     # Wheel 当前阶段

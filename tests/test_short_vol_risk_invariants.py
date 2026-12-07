@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
+from config.schema import DEFAULTS
 from models.margin import (
     MarginConfig,
     ShortLegRef,
@@ -41,12 +42,12 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
             timestamp=datetime(2026, 7, 18, 9, 0, tzinfo=UTC),
         )
         base = {"account": {"equity_btc": 1.0}, "wheel": {}}
+        default_volatile = DEFAULTS["margin"]["new_risk_limit_volatile"]
 
         default_mc = margin_config_from_dict({**base, "margin": {}})
-        self.assertAlmostEqual(default_mc.new_risk_limit_volatile, 0.05)
-        self.assertEqual(size_short_leg(put, 100_000, [], mc=default_mc, regime="volatile"), 0.0)
+        self.assertAlmostEqual(default_mc.new_risk_limit_volatile, default_volatile)
 
-        for ceiling in (0.25, 0.40):
+        for ceiling in (0.25, 0.40):  # 均高于出厂 volatile 预算
             with_explicit = margin_config_from_dict({
                 **base,
                 "margin": {
@@ -62,17 +63,20 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
                 max_mm_pct_volatile=ceiling,
                 new_risk_limit_volatile=0.05,
             )
-            for mc in (with_explicit, omitted, direct):
+            for mc, expected in ((with_explicit, 0.05), (omitted, default_volatile), (direct, 0.05)):
                 self.assertAlmostEqual(
                     mc.new_risk_limit_volatile,
-                    0.05,
-                    msg=f"ceiling={ceiling}: gate 应保持 0.05，实际 {mc.new_risk_limit_volatile}",
+                    expected,
+                    msg=f"ceiling={ceiling}: gate 不得被抬到 ceiling，实际 {mc.new_risk_limit_volatile}",
                 )
-                self.assertEqual(
-                    size_short_leg(put, 100_000, [], mc=mc, regime="volatile"),
-                    0.0,
-                    msg=f"ceiling={ceiling}: volatile 定仓应被 5% gate 挡住",
+                size = size_short_leg(put, 100_000, [], mc=mc, regime="volatile")
+                stress = estimate_portfolio_mm([ShortLegRef(put, size)], spot=100_000, mc=mc) if size else 0.0
+                self.assertLessEqual(
+                    stress, mc.equity_btc * mc.new_risk_limit_volatile + 1e-9,
+                    msg=f"ceiling={ceiling}: volatile 定仓后压力损失须 ≤ volatile gate",
                 )
+            # 5% gate 下该 13 天 90k put（崩盘负债 ≈0.9 BTC/张）一张也开不出
+            self.assertEqual(size_short_leg(put, 100_000, [], mc=direct, regime="volatile"), 0.0)
 
     def test_short_put_crash_payoff_enters_shock_loss(self) -> None:
         quote = OptionQuote(
@@ -176,3 +180,49 @@ class ShortVolRiskInvariantTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- 硬伤审查 #2：perp-only 组合超紧急线时缩减 perp ----
+
+
+class ForceReducePerpTest(unittest.TestCase):
+    def _state(self, contracts: float):
+        from strategy.lots import open_synthetic_lot
+
+        lot = open_synthetic_lot(
+            source_put_symbol="BTC-260927-77500-P", settlement_event_id="s1",
+            option_contracts=1.0, perp_instrument="BTC-PERPETUAL",
+            perp_contracts=contracts, perp_reference_price=77_500.0, basis_strike_usd=77_500.0,
+        )
+        return WheelState(perp_contracts=contracts, basis_strike=77_500.0, lots=[lot])
+
+    def test_naked_perp_over_emergency_is_cut_to_the_line(self) -> None:
+        from strategy.tail_engine.manager import _force_reduce_margin
+        from strategy.wheel import portfolio_margin_btc, sync_phase
+
+        cfg = WheelConfig(margin=MarginConfig(equity_btc=0.66, emergency_reduce_limit=0.75))
+        st = self._state(4_150.0)  # ≈0.88 BTC 敞口 @47k：压力 ≈ 99% 权益
+        sync_phase(st)
+        _, before, limit = portfolio_margin_btc(st, 47_000.0, cfg=cfg, limit_kind="reduce")
+        self.assertGreater(before, limit)
+
+        actions, logs, *_ = _force_reduce_margin(st, None, 47_000.0, pd.Timestamp("2026-12-01"), "2026-12-01", None, 0.0, cfg, "normal")
+
+        _, after, _ = portfolio_margin_btc(st, 47_000.0, cfg=cfg, limit_kind="reduce")
+        self.assertLessEqual(after, limit + 1e-9)
+        self.assertGreater(after, limit - 0.01, "只平超出部分，不应一刀清仓")
+        self.assertTrue(0 < st.perp_contracts < 4_150.0)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].metadata["risk_control"], "force_reduce_margin")
+        self.assertAlmostEqual(actions[0].quantity_delta, st.perp_contracts - 4_150.0)
+        self.assertLess(st.lots[0].remaining_synthetic_btc, 1.0, "lot 合成敞口须同步缩减")
+        self.assertTrue(logs)
+
+    def test_perp_within_limit_is_untouched(self) -> None:
+        from strategy.tail_engine.manager import _force_reduce_margin
+
+        cfg = WheelConfig(margin=MarginConfig(equity_btc=5.0, emergency_reduce_limit=0.75))
+        st = self._state(4_150.0)
+        actions, *_ = _force_reduce_margin(st, None, 47_000.0, pd.Timestamp("2026-12-01"), "2026-12-01", None, 0.0, cfg, "normal")
+        self.assertEqual(actions, [])
+        self.assertEqual(st.perp_contracts, 4_150.0)

@@ -34,25 +34,26 @@
 3. `LONG_PERP` → 卖 Covered Call
 4. `SHORT_CALL` → 周期 Call 到期 ITM 现金结算 → 平 Perp → 回 `CASH`
 
-## 仓位与保证金
+## 仓位与风险预算
 
 | 参数 | 默认 | 含义 |
 |------|------|------|
-| `account.equity_btc` | 1.0 | 账户权益（回测）；实盘读 Deribit API |
-| `margin.contracts_per_leg` | 1.0 | 每腿**目标**张数 |
-| `margin.new_risk_limit_calm` | **10%** | 平时新开仓 MM / 权益 上限 |
-| `margin.new_risk_limit_volatile` | **5%** | 急剧波动时新开仓上限（更紧） |
+| `account.equity_btc` | 1.0 | 账户权益（回测起点）；实盘读 Deribit API；研究定仓跟随模拟 NAV |
+| `margin.leg_notional_pct` | 1.0 | 每腿目标名义 = 权益 × 此值（BTC，1 张 = 1 BTC）；`0` = 用绝对张数 `contracts_per_leg` |
+| `margin.new_risk_limit_calm` | **35%** | 平时新开风险的压力损失预算 |
+| `margin.new_risk_limit_volatile` | **20%** | 急剧波动时新开风险预算（更紧） |
+| `margin.emergency_reduce_limit` | **75%** | 超此线 strict 模式先买回短腿、不够再缩减 perp |
+| `margin.exchange_mm_limit` | **50%** | 实盘闸门：Deribit `simulate_portfolio` 维持保证金 / 权益 上限 |
 
-> `max_mm_pct_calm/volatile` 为 legacy 键：运行时门控走 `new_risk_limit_*`
-> （仅在 `new_risk_limit_*` 缺省时充当默认值来源）。
-> MM = max(span_lite, scenario_shock, delivery_risk_floor)——见 `docs/design/deep-crash-margin-floor.md`。
+**预算量的是什么。** 本地风险数字是**压力损失**：组合在一个与持有期挂钩的崩盘情景下会亏多少 BTC——深度 `1 − exp(−k·σ·√T)`，`k=5`、`σ = max(80%, 该腿 IV)`、`T` = 短腿剩余期限，夹在 `[30%, 90%]`。7 天周权按 ≈ −42.5% 计价（约等于 2020-03 / 2021-05 的周度最大跌幅），30 天按 ≈ −67%。所以 `new_risk_limit_calm: 0.35` 读作「持仓期内一次 5σ 级崩盘最多亏 35% 权益」。这是风险偏好旋钮，**不是**交易所保证金率；保证金可行性另用 Deribit 自己的数字校验（`exchange_mm_limit`）。想复现旧「固定 −90%」口径：`crash_min_shock = crash_max_shock = 0.9`（届时策略几乎不开仓——这正是 2026-12 硬伤 #1）。详见 `docs/design/deep-crash-margin-floor.md`（D-6/D-7）。
 
-开仓前估算 Portfolio Margin（PM 近似）。若加仓后 MM% 超过当前 regime 的上限，自动缩减张数或跳过该腿。
+> `max_mm_pct_calm/volatile`、`pm_divergence_tolerance` 为 legacy 键。
+> 压力损失 = max(span_lite, scenario_shock, delivery_risk_floor)。
 
 - **远期长 Put** 套保 → 卖 Put 的 MM 按 `tail_mm_offset` 折扣（默认 35%）
-- 实盘 `python run_trade.py --account` 可看 API 返回的真实 `maintenance_margin`
+- 实盘 `python run_trade.py --account` 并列展示交易所 `maintenance_margin` 与已提交目标的压力损失
 
-> 回测里期权 `mark_price` 统一按 BTC 计价；`contracts_per_leg` 是每腿数量乘数。实盘下单前以 Deribit instrument 的 `contract_size`、最小下单量和当前 `mark_price` 为准。
+> 回测里期权 `mark_price` 统一按 BTC 计价。实盘下单前以 Deribit instrument 的 `contract_size`、最小下单量和当前 `mark_price` 为准。
 
 ## 卖单选合约（你的习惯）
 
@@ -81,9 +82,11 @@ account:
   equity_btc: 1.0
 
 margin:
-  new_risk_limit_calm: 0.10
-  new_risk_limit_volatile: 0.05
-  contracts_per_leg: 1.0
+  new_risk_limit_calm: 0.35      # 压力损失预算，见「仓位与风险预算」
+  new_risk_limit_volatile: 0.20
+  emergency_reduce_limit: 0.75
+  exchange_mm_limit: 0.50
+  leg_notional_pct: 1.0
   min_contracts: 0.1
 
 risk:
@@ -134,14 +137,32 @@ ruff check .
 ```bash
 python run_trade.py --plan          # 查询真实权益并生成计划，不下单
 python run_trade.py --adopt-state   # 仅首次接管已有账户仓位时使用
-python run_trade.py --execute       # PM 预检、逐腿确认成交、最终仓位核对
+python run_trade.py --execute       # 主网需键入 MAINNET 确认（或传 --yes-mainnet）
+python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 ```
 
-`--execute` 采用 fail-closed：账户/持仓/挂单/合约规格/目标组合 PM 任一查询失败都会停止。期权执行顺序为平空头、买保护腿、卖旧长腿、开新空头；限价单必须达到 `filled`，超时会尝试取消，取消失败会明确进入 partial 状态。实际持仓、目标、成交均价、订单号和不受成交审计条数截断影响的累计期权成交现金流保存在 `output/live/execution_state.json`，默认同一 UTC 日期只生成一次策略目标；进程锁阻止同一输出目录下并发执行或并发采纳状态。
+`--execute` 采用 fail-closed：账户/持仓/挂单/合约规格/目标组合 PM 任一查询失败都会停止。早于 `wheel.decision_hour_utc`（默认 09:00 UTC，Deribit 08:00 交割之后）拒绝执行；已到期腿缺少**其自身到期日**的 Deribit 交割价时拒绝结算。下单前闸门分别校验两个数：目标组合压力损失 vs 风险预算、Deribit 模拟维持保证金 vs `exchange_mm_limit`。期权执行顺序为平空头、买保护腿、卖旧长腿、开新空头；限价单必须达到 `filled`，超时会尝试取消（撤单输给成交的竞态会复查订单状态按成交入账），取消失败会明确进入 partial 状态。实际持仓、目标、成交均价、订单号和累计期权成交现金流保存在 `output/live/execution_state.json`；实盘行情写独立 cache（`output/live/option_chain.pkl`），不再覆盖研究 cache。默认同一 UTC 日期只生成一次策略目标；进程锁阻止同一输出目录下并发执行或并发采纳状态。
+
+**首次运行。** 没有 committed strategy 时，以账户**真实仓位**为起点（空仓 → 空状态；`--adopt-state` 之后 → 仓位重建为策略短腿/翼/perp）做单日决策，不再重放历史取终态。策略无法表示的仓位（空头 perp、同向多条多头期权、期权链里找不到的合约）直接拒绝，而不是被 diff 静默平掉。
+
+**历史数据。** deribit 源的 step1 回填 `data.history_backfill_days`（默认 120）天的交割价（价格历史 + 结算价）与 DVOL 指数（IV rank 历史），首次实盘即可计算 IV rank 与趋势。
+
+**定时运行（cron，UTC）：**
+
+```cron
+# 每日决策：09:00 UTC 决策时刻之后几分钟
+5 9 * * *    cd /path/to/repo && .venv/bin/python run_trade.py --execute --yes-mainnet >> output/live/cron.log 2>&1
+# 每 15 分钟巡检；非零退出 → 告警（MAILTO 或自备的通知包装脚本）
+*/15 * * * * cd /path/to/repo && .venv/bin/python run_trade.py --monitor >> output/live/monitor.log 2>&1 || echo "crypto-options monitor alert"
+```
+
+`--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策。告警后如何处置留给人。
 
 安装为 wheel 后，可用 `CRYPTO_OPTIONS_CONFIG_DIR` 指向包含 `default.yaml`/`account.yaml` 的配置目录，用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指向可写输出目录。wheel 提供 `cot` 控制台入口（`run_trade.py` 本身不进 wheel——与 `run_trade/` 包同名冲突）；`python -m run_trade` 同样可用。
 
-策略阶段输出 `output/substrat/strategy_ledger.csv`，记录 strategy action、premium cashflow、trade intent、risk decision 和 paper fill；Step3 现金汇总以 `premium_cashflow` 为准，`paper_fill` 只做成交审计。strict 风控下若 MM 超限，会强制买回 short option 降风险。回测输出包括 `output/backtest/pnl.csv` 和可审计事件账本 `output/backtest/ledger.csv`；账本记录 option trade、option MTM、perp MTM、perp funding、perp rebalance 与 NAV snapshot。
+策略阶段输出 `output/substrat/strategy_ledger.csv`，记录 strategy action、premium cashflow、trade intent、risk decision 和 paper fill；Step3 现金汇总以 `premium_cashflow` 为准，`paper_fill` 只做成交审计。strict 风控下若压力损失超 `emergency_reduce_limit`，先强制买回 short option，仍不够则把多头 perp 缩减到线内（止损）。研究定仓跟随模拟 NAV（`NavTracker` 与策略同步记账），亏损之后的仓位会像实盘一样缩小。回测输出包括 `output/backtest/pnl.csv` 和可审计事件账本 `output/backtest/ledger.csv`；账本记录 option trade、option MTM、perp MTM、perp funding、perp rebalance 与 NAV snapshot。
+
+> **关于结果。** 合成数据（`data.source: synthetic`）只是 smoke test：肥尾 + 跳跃收益、显式的波动率风险溢价参数（`vrp`，默认 10%）、Put 偏斜、类 Deribit 行权价网格。它显示的任何 edge 都是生成器的输入，不是证据。唯一能支撑收益结论的是 Deribit 历史期权链（如 Tardis.dev `options_chain` 导出后转成 `data.historical_path` 数据包），经 `run_walk_forward.py --bundle` 样本外评估。
 
 ## Inverse Perp
 

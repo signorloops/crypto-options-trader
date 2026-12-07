@@ -19,8 +19,11 @@ accepted
 ```
 live_execution_lock                       # 进程互斥（flock 非阻塞）
 _prepare_live_context(execute=True)       # 时钟/规格/权益/持仓查询，任一失败即停
-_resolve_strategy_target                  # 本地状态 vs 交易所仓位对账，不一致即停
-_projected_margin_allowed                 # simulate_portfolio MM 闸门
+confirm_mainnet                           # 主网：键入 MAINNET 或 --yes-mainnet（D-8）
+decision_time_check                       # 早于决策时刻（08:00 交割之后）即停（D-6）
+_resolve_strategy_target                  # 本地状态 vs 交易所仓位对账，不一致即停；
+                                          # 无 committed strategy → 由实际仓位重建（D-7）
+_projected_margin_allowed                 # 压力损失预算 + 交易所 MM 双闸门（D-5）
 rebalancer.execute_rebalance(...)         # 先期权（Phase A→B→C→D 屏障）
 perp.execute_plan(...)                    # 后 Perp
 positions_match(target, confirmed)        # 最终核对；失败落 partial 状态
@@ -115,6 +118,50 @@ Perp 流动性最好、成交最快。但攻击者只问一句：**如果保护�
 - **目录 fsync**：保证 rename 本身持久化（不支持目录 fsync 的文件系统静默跳过，
   文件级 fsync 已兜底）。
 
+### D-5（2026-12 硬伤审查 #1）：闸门分别校验「压力损失」与「交易所维持保证金」
+
+旧闸门把本地模型与 `simulate_portfolio` 按「|api−local|/max > `pm_divergence_tolerance`
+取 max」合成一个数，再与 `new_risk_limit` 比较。两个数字量纲不同——本地是持有期
+崩盘压力损失，交易所是维持保证金——前者常是后者数倍，分歧恒超容差，交易所
+数字从未参与决策；合成值与 new_risk 比较语义也错。现 `PortfolioRisk` 分别给出
+`stress_btc` 与 `exchange_mm_btc`：前者对 `max(new_risk, emergency)` × 权益（与
+`size_short_leg` 的 cap 一致——策略自身负责 new_risk 门控，闸门是对模型/状态
+漂移的兜底），后者对 `exchange_mm_limit` × 权益（保证金可行性）。任一不过仅净减仓
+放行；D5 的 `<=0` fail-closed 保留。
+
+### D-6（2026-12 硬伤审查 #6）：运行时刻守卫 + 逐腿交易所交割价
+
+策略把「决策日 + `wheel.decision_hour_utc`」当作决策时刻、当日到期腿视为已在
+08:00 UTC 交割。cron 早于交割运行时，仍在交易的腿被移出状态、按 spot 估结算额，
+同日再开新腿——状态与交易所永久分叉。`decision_time_check` 在 `--execute` 下拒绝
+早于决策时刻的运行（`--plan` 告警）。
+
+结算价：旧实盘路径从不传 `delivery_price`，到期腿一律按决策时 spot 结算；漏跑
+数日后补结算时所有腿还共用「当日」价。现 step1 拉 `public/get_delivery_prices`，
+`delivery_price` 可为 `{到期日: 交割价}` 映射，`resolve_settlement_price` 按**各腿
+自己的到期日**取价；已到期腿缺价时 `--execute` fail-closed。
+
+### D-7（2026-12 硬伤审查 #8）：冷启动 = 以真实仓位为起点的单日决策
+
+旧冷启动对整段 cache 做 mark 重放、取「假想历史终态」作目标：空账户首次
+`--execute` 会建出一组历史上某天开的仓位；`--adopt-state` 之后的账户会被 diff
+调向与其真实仓位无关的目标。现 `_resolve_cold_start`：空仓 → `WheelState()`；
+有仓位 → `strategy_from_positions` 重建（空头期权 → ShortLeg，entry_mark 取当前
+mark；多头期权 → 同向 wing；多头 perp → perp + 合成敞口 lot），然后与 committed
+路径共用 `_propose_single_day`。无法表示的仓位（空头 perp、同向两条多头期权、
+链外合约）直接拒绝——否则策略不认识的仓位会在 diff 中被静默平掉。执行路径已
+不再 import `run_step3`。
+
+### D-8（2026-12 硬伤审查 #10）：主网显式确认 + 只读巡检
+
+主网 `--execute` 旧行为是打印横幅后直接下单。现 `confirm_mainnet`：交互终端须键入
+`MAINNET`；非交互（cron）须显式 `--yes-mainnet`，否则拒绝。testnet 不需确认。
+
+`--monitor`（`run_trade/monitor.py`）不下单，读账户与本地状态，以下任一即退出码 2：
+交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 emergency 线、
+状态与交易所不一致、上次 `partial`、残留挂单、决策时刻 +1h 后今日仍未成功决策。
+告警后的处置留给人：自动减仓需与日频决策共享锁与状态推进，误触发代价高。
+
 ### 历史 bug 的对抗推理（D 系列 + P1 系列）
 
 | 编号 | 攻击场景 | 为什么现有防线接不住 | 修复 |
@@ -135,7 +182,8 @@ Perp 流动性最好、成交最快。但攻击者只问一句：**如果保护�
   不会出现「半执行且状态未知」；
 - partial 状态（`status="partial"`）+ 下次运行前的 `positions_match` 对账，
   使任何残差在下一轮开头就被发现，而不是在平仓时才发现账本不平；
-- MAINNET 横幅 + dry_run 钉死消除了一整类运维事故。
+- MAINNET 显式确认（D-8）+ dry_run 钉死消除了一整类运维事故；
+- `--monitor` 让两次日频运行之间的风险状态可观测（D-8）。
 
 代价与已知限制：
 
@@ -173,6 +221,9 @@ Perp 流动性最好、成交最快。但攻击者只问一句：**如果保护�
 - `38bee9b` — B2：期权先于 Perp；P0-5 committed strategy MVP
 - `323aec8` — D1/D2/D3/D4/D5 本体（runs on master；孪生提交 `d29ff3d`）
 - `47919ba` — P1-6/P1-7/P1-9、P0-2（张数步长量化）、P0-3（真实费用）、P0-4（fsync/.bak）
+- 2026-12 硬伤审查（HANDOFF §0.22）— D-5 双闸门、D-6 时刻守卫 + 逐腿交割价、
+  D-7 冷启动重建、D-8 主网确认 + 巡检；另：HTTP 400 JSON-RPC 错误码分类、
+  撤单/成交竞态复查（`execution/orders.py::_try_cancel`）
 - `0197481` — 删除测试注入用的 ghost 复数属性；executor 只保留单数配置名
 - 相关 ADR：`phase-b-barrier.md`（Phase B 屏障细节）、`deep-crash-margin-floor.md`
   （MM 闸门背后的保证金模型）

@@ -18,6 +18,7 @@ from strategy.lots import (
     OPTION_CONTRACT_SIZE_BTC,
     SyntheticExposureLot,
     close_lots_when_perp_flat,
+    open_synthetic_lot,
     release_call_cover,
 )
 from strategy.premium_pool import PremiumPool
@@ -368,5 +369,77 @@ def reconcile_strategy_to_actual(
             expected_cashflow,
         )
 
+    sync_phase(st)
+    return st, wings
+
+
+def strategy_from_positions(
+    actual: dict[str, float],
+    *,
+    snap,
+    spot: float,
+    decision_date: str,
+    daily_max_dte: int = 3,
+    perp_spec=None,
+) -> tuple[WheelState, dict[str, tuple[OptionQuote, float]]]:
+    """由交易所实际仓位重建策略状态（冷启动 / --adopt-state 之后首跑，硬伤审查 #8）。
+
+    旧冷启动对全部历史做 mark 重放、取「假想历史的终态」作目标——与账户真实
+    仓位毫无关系，diff 之后会把真实仓位调成一段从未发生过的历史的终点。现以
+    真实仓位为起点、只做单日决策。
+
+    重建口径（历史不可知的部分取中性值）：
+    - 空头期权 → ShortLeg，entry_mark = 当前 mark（止盈阈值从今天起算），
+      tenor 按剩余期限（≤ daily_max_dte 天为 daily，否则 weekly）；
+    - 多头期权 → 同向 wing（每个方向至多一条，策略只跟踪一条）；
+    - 多头 perp → perp_contracts + 一个以当前 spot 为基准的合成敞口 lot（供备兑 Call 容量）；
+    - premium 池从零开始。
+    无法表示的仓位（同向多条多头期权、空头 perp、快照里找不到的合约）直接拒绝，
+    否则策略不认识的仓位会在 diff 里被静默平掉。
+    """
+    from models.option_math import dte_at
+    from models.perp import PERP_INSTRUMENT, btc_exposure_from_contracts, get_perp_spec
+
+    quotes = {q.raw_symbol: q for q in getattr(snap, "quotes", [])}
+    st = WheelState()
+    wings: dict[str, tuple[OptionQuote, float]] = {}
+    problems: list[str] = []
+    for symbol, qty in sorted(actual.items()):
+        qty = float(qty)
+        if abs(qty) < 1e-9:
+            continue
+        if symbol == PERP_COL:
+            if qty < 0:
+                problems.append(f"空头 perp {qty:g} 张（策略只持有多头 perp）")
+                continue
+            spec = perp_spec or get_perp_spec(PERP_INSTRUMENT)
+            st.perp_contracts = qty
+            exposure = btc_exposure_from_contracts(qty, spot, spec)
+            st.lots.append(open_synthetic_lot(
+                source_put_symbol="adopted",
+                settlement_event_id=f"adopt:{decision_date}",
+                option_contracts=exposure / OPTION_CONTRACT_SIZE_BTC,
+                perp_instrument=spec.symbol,
+                perp_contracts=qty,
+                perp_reference_price=spot,
+                basis_strike_usd=spot,
+            ))
+            st.basis_strike = spot
+            continue
+        quote = quotes.get(symbol)
+        if quote is None:
+            problems.append(f"{symbol} 不在当前期权链快照中")
+            continue
+        if qty < 0:
+            tenor = "daily" if dte_at(quote.expiry_str, decision_date) <= daily_max_dte else "weekly"
+            st.shorts.append(ShortLeg(quote, float(quote.mark), tenor, quote.option_type, abs(qty)))
+            continue
+        side = quote.option_type
+        if side in wings:
+            problems.append(f"同向多头期权不止一条（{wings[side][0].raw_symbol} 与 {symbol}）")
+            continue
+        wings[side] = (quote, qty)
+    if problems:
+        raise RuntimeError("无法由实际仓位重建策略状态: " + "; ".join(problems))
     sync_phase(st)
     return st, wings

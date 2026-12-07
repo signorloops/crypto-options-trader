@@ -317,8 +317,8 @@ crypto_options_trader/
 
 | 列名 | 计算方式 | 策略用途 |
 |------|----------|----------|
-| `atm_iv` | 最近到期 ATM Call 的 mark IV | IV 档位乘数 (`iv_sizing`) |
-| `iv_rank` | ATM IV 在 20 日滚动窗口的分位数 | **卖单门控**：≥ 30% 才开新卖单 |
+| `atm_iv` | 30 天常数期限 ATM IV（相邻到期按总方差 σ²T 插值，`factor.iv_tenor_days`；0 = 旧「最近到期」口径） | IV 档位乘数 (`iv_sizing`) |
+| `iv_rank` | rank 序列在 20 日滚动窗口的分位数；rank 序列 = DVOL（实盘 cache 有覆盖最新日的 DVOL 回填时，`factor.iv_rank_source: auto`）否则快照 ATM IV——整条序列只用一个来源 | **卖单门控**：≥ 30% 才开新卖单 |
 | `sell_gate` | `iv_rank >= iv_rank_min` → 0/1 | 信号摘要 |
 | `regime` | `normal` 或 `volatile` | 卖周权 vs 双边日权；MM 上限 |
 
@@ -482,10 +482,14 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 ### 9.5 张数 `size_short_leg`（`models/margin.py`）
 
 ```
-target = contracts_per_leg × iv_multiplier
-max_by_margin = MM_headroom / unit_MM
-size = min(target, max_by_margin)
+target = leg_target_contracts() × iv_multiplier
+       = 定仓权益 × leg_notional_pct × iv_multiplier   （leg_notional_pct=0 时 = contracts_per_leg × iv_multiplier）
+max_by_margin = stress_headroom / unit_stress
+size = min(target, max_by_margin)，再二分收缩到「开仓后压力损失 ≤ cap」
 ```
+
+定仓权益：实盘 = API 实时 equity；研究 = `NavTracker` 给出的当日决策前 NAV
+（`MarginConfig.dynamic_equity_btc`，与 step4 回放同一套账，`tests/test_nav_tracker.py`）。
 
 `iv_multiplier` 来自 `iv_sizing.iv_contract_multiplier`：
 
@@ -575,16 +579,25 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 > 历史：曾有 `covered_put_spread_factor`（价差备兑打折）一项，因两个 short put
 > 同为 +delta 不互为对冲、会把保证金低估约 18x 而废弃移除。
 
-### 11.3 MM 上限（new_risk_limit 门控）
+### 11.3 风险预算（压力损失 / 权益，ADR D-6）
+
+本地「MM」的语义是**持有期崩盘情景下的压力损失**，不是交易所维持保证金：
+崩盘深度 = `clamp(1 − exp(−k·σ·√T), crash_min_shock, crash_max_shock)`，
+`k = stress_sigmas`（5）、`σ = max(stress_vol_floor 80%, 腿 mark_iv)`、
+`T` = 短腿剩余期限（无短期权时用 `stress_horizon_days` 7 天）。7 天周权 ≈ −42.5%，
+30 天 ≈ −67%，上限 −90%。场景网格与 delivery floor 都在这个深度上计价；
+floor 的未覆盖腿按真实负债 `(K − S_min)/S_min`（旧 `K/S_min` 恒多计 1 BTC/张）。
 
 ```python
-normal   → new_risk_limit_calm     = 10%
-volatile → new_risk_limit_volatile = 5%
+normal   → new_risk_limit_calm     = 35%   # 新开风险预算
+volatile → new_risk_limit_volatile = 20%
+emergency_reduce_limit             = 75%   # strict：先买回短腿，不够再缩减 perp（D-7）
+exchange_mm_limit                  = 50%   # 实盘闸门：Deribit simulate MM / 权益（另一道独立检查）
 ```
 
-开仓前估算加仓后 MM%；超限则缩张数或跳过。`max_mm_pct_calm/volatile` 为
-legacy 键（仅在 `new_risk_limit_*` 缺省时充当默认值来源），紧急减仓走
-`emergency_reduce_limit`（默认 100%，减仓通道不受 new_risk 卡住）。
+开仓前估算加仓后压力损失；超预算则缩张数或跳过。`max_mm_pct_calm/volatile`、
+`pm_divergence_tolerance` 为 legacy 键。复现旧固定 −90% 口径：
+`crash_min_shock = crash_max_shock = 0.9`。
 
 ---
 
@@ -662,22 +675,24 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 | 命令 | 作用 |
 |------|------|
 | `--status` | 读 `wheel_journal.json` 最后一笔，打印阶段与持仓 |
-| `--account` | Deribit 账户摘要 + `simulate_portfolio` MM |
+| `--account` | Deribit 账户摘要 + 已提交目标的压力损失与交易所 MM（分列，不合成） |
 | `--chain` | 期权链合约数、到期范围 |
 | `--plan` | Step1(deribit)→2→3，生成调仓计划（不下单） |
-| `--execute` | 真实权益 sizing、目标 PM 预检、逐腿成交确认与最终仓位核对 |
+| `--execute` | 真实权益 sizing、目标双闸门预检、逐腿成交确认与最终仓位核对；主网须键入 `MAINNET` 或传 `--yes-mainnet` |
 | `--adopt-state` | 首次接管已有账户仓位，写入本地实盘状态基线 |
+| `--monitor` | 只读风控巡检（`run_trade/monitor.py`）：有告警退出码 2，供 cron 每 15 分钟运行 |
 
 ### 14.2 执行流程 `run_strategy`
 
 1. 获取 `output/live/execution.lock` 非阻塞进程锁；已有实盘进程时立即停止
 2. 查询永续合约规格、账户权益、期权与永续实际持仓；失败时真实执行直接停止
-3. 将真实 `equity` 注入配置，再执行 Step1(deribit) → Step2 → Step3
-4. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`
-5. 调用 `simulate_portfolio(add_positions=false, simulated_positions=target)`，检查 `projected_maintenance_margin`
-6. 先成交期权（保护腿 / 短腿屏障必须先确认），再成交永续；减少永续时最后执行
-7. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；取消失败同样判定为未完成
-8. 最后重新查询完整仓位，保存 confirmed/partial 状态、成交明细与累计期权成交现金流；默认同一 UTC 日期不重复生成目标
+3. 将真实 `equity` 注入配置，再执行 Step1(deribit，写独立的 `output/live/option_chain.pkl`，并回填交割价 + DVOL 历史) → Step2
+4. 运行时刻守卫：早于「决策日 + `wheel.decision_hour_utc`」（默认 09:00 UTC，08:00 交割之后）`--execute` 拒绝执行
+5. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`。有 committed strategy → 单日 propose；无 → 以交易所实际仓位重建策略状态（`strategy_from_positions`）后单日 propose（不做历史重放）。已到期腿按其自身到期日的 Deribit 交割价结算，缺价时 `--execute` fail-closed
+6. 下单前双闸门（`run_trade/margin_gate.py`）：目标压力损失 ≤ max(new_risk, emergency) × 权益，且 `simulate_portfolio(add_positions=false)` 维持保证金 ≤ `exchange_mm_limit` × 权益；任一不过仅净减仓放行
+7. 先成交期权（保护腿 / 短腿屏障必须先确认），再成交永续；减少永续时最后执行
+8. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；撤单失败先复查订单状态（成交竞态按成交入账），仍挂着才判定为未完成
+9. 最后重新查询完整仓位，保存 confirmed/partial 状态、成交明细与累计期权成交现金流；默认同一 UTC 日期不重复生成目标
 
 ### 14.3 OptionsRebalancer
 
@@ -712,16 +727,18 @@ account:
   equity_btc: 1.0              # 回测权益；实盘读 API
 
 margin:
-  new_risk_limit_calm: 0.10     # 平时新开仓 MM 上限
-  new_risk_limit_volatile: 0.05 # 波动时新开仓上限（更紧）
-  emergency_reduce_limit: 1.0   # 减仓通道不受 new_risk 卡住
-  contracts_per_leg: 1.0
+  new_risk_limit_calm: 0.35     # 平时新开风险的压力损失预算（§11.3）
+  new_risk_limit_volatile: 0.20 # 波动时（更紧）
+  emergency_reduce_limit: 0.75  # strict：超此线强制买回短腿 / 缩减 perp
+  exchange_mm_limit: 0.50       # 实盘闸门：交易所维持保证金 / 权益
+  leg_notional_pct: 1.0         # 每腿目标名义 = 权益 × 此值
+  contracts_per_leg: 1.0        # leg_notional_pct=0 时的绝对张数
   min_contracts: 0.1            # 支持 0.25x / 0.5x IV sizing
   tail_mm_offset: 0.35         # 有远期 Put 时卖 Put MM 折扣
   itm_put_mm_factor: 0.45
 
 risk:
-  strict: true                  # 超 MM 时阻止新增卖权，并强制减 short option
+  strict: true                  # 超预算时阻止新增卖权；超紧急线强制买回短腿、再缩减 perp
 ```
 
 ### 15.2 因子
@@ -803,7 +820,8 @@ backtest:
 
 | 路径 | 说明 |
 |------|------|
-| `output/cache/option_chain.pkl` | Step1 主缓存 |
+| `output/cache/option_chain.pkl` | Step1 研究缓存（synthetic / historical） |
+| `output/live/option_chain.pkl` | 实盘（deribit 源）缓存：快照 + 交割价 + DVOL 历史，与研究缓存分离 |
 | `output/cache/underlying_close.csv` | 标的收盘价 |
 | `output/factor/factor_detail.csv` | atm_iv, iv_rank, regime（默认不落盘；需人工检查时设 `factor.write_detail_csv: true`） |
 | `output/substrat/positions.csv` | 每日目标持仓矩阵 |
@@ -860,10 +878,14 @@ python run_trade.py --status
 
 ```bash
 python run_trade.py --plan
-python run_trade.py --account   # 查看真实 MM
+python run_trade.py --account   # 查看真实 MM 与压力损失
 # 确认无误后：
-python run_trade.py --execute   # --execute 钉死 dry_run=False，无需改任何配置
+python run_trade.py --execute   # 主网须键入 MAINNET；--execute 钉死 dry_run=False
+python run_trade.py --monitor   # 只读巡检，告警退出码 2
 ```
+
+cron（UTC）：每日 `5 9 * * *` 跑 `--execute --yes-mainnet`，每 15 分钟跑 `--monitor`
+并按非零退出码告警——完整示例见 README「Live safety workflow / 实盘安全流程」。
 
 ---
 
@@ -920,7 +942,7 @@ python run_trade.py --execute   # --execute 钉死 dry_run=False，无需改任�
 | 接实时 index | `step1_data.fetch_deribit_chain` 内已封装 `public/get_index_price`，扩展时复用 |
 | 手续费 | 将固定费率升级为按 Deribit fee schedule / maker-taker 档位动态计算 |
 | 多账户 | `account.yaml` 多 profile + `load_config` 参数化 |
-| 定时日终 | cron 调 `run_trade.py --plan`，人工确认后 `--execute` |
+| 定时日终 | cron 09:05 UTC 调 `--execute --yes-mainnet`（或 `--plan` + 人工确认），另每 15 分钟 `--monitor` |
 | 告警 | 参考 `us_equity_trader/utils/feishu.py` 推送 journal |
 | 更真回测 | Deribit 历史 tick 或 Tardis 数据替换 synthetic |
 
@@ -956,7 +978,9 @@ iv_rank = 0.42, regime = normal, phase = CASH
 | `wheel.weekly_dte` | `weekly_dte` | 周权目标 DTE |
 | `wheel.daily_max_dte` | `daily_max_dte` | 日权上限 DTE |
 | `wheel.volatile_daily_take_profit_pct` | 日权止盈线 |
-| `margin.new_risk_limit_*` | `MarginConfig` | 新开仓 MM 上限（`max_mm_pct_*` 为 legacy 默认值来源） |
+| `margin.new_risk_limit_*` | `MarginConfig` | 新开风险的压力损失预算（`max_mm_pct_*` 为 legacy 默认值来源） |
+| `margin.leg_notional_pct` | `MarginConfig.leg_target_contracts()` | 每腿目标名义随权益缩放 |
+| `margin.stress_*` / `crash_*_shock` | `models.margin.crash_shock_pct` | 持有期崩盘深度 |
 | `tail.*` | `TailConfig` | 尾部套保 |
 
 ---

@@ -22,6 +22,7 @@ from models.margin import (
     mm_utilization,
     size_short_leg,
 )
+from models.option_math import SettlementPrices, resolve_settlement_price
 from models.perp import (
     PERP_INSTRUMENT,
     InversePerpSpec,
@@ -616,7 +617,7 @@ def run_wheel_day(
     price_history: pd.Series | None = None,
     atm_iv: float | None = None,
     return_actions: bool = False,
-    delivery_price: float | None = None,
+    delivery_price: SettlementPrices = None,
 ) -> (
     tuple[WheelState, dict[str, float], list[str]]
     | tuple[WheelState, dict[str, float], list[str], list[StrategyAction]]
@@ -642,8 +643,9 @@ def run_wheel_day(
 
     # 结算价优先用交易所交割价（delivery_price）；缺省回落当日决策 spot。
     # 两条路径（回测 engine 用 delivery，wheel 曾用 spot）价差可翻转 ITM/OTM（P1-11）。
-    settle_spot = float(delivery_price) if delivery_price is not None and delivery_price > 0 else spot
-    logs.extend(_settle_expired_legs(st, date, settle_spot, cfg, spec, ds, actions))
+    # Mapping 形态（实盘交割价表）按各腿到期日逐腿取价（硬伤审查 #6）。
+    settle_spot, _exact = resolve_settlement_price(ds.replace("-", ""), delivery_price, spot)
+    logs.extend(_settle_expired_legs(st, date, settle_spot, cfg, spec, ds, actions, delivery_price))
     sync_phase(st)
 
     logs.extend(_check_daily_take_profit(st, snap, cfg, regime, ds, carcass, actions))
