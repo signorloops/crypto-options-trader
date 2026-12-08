@@ -104,7 +104,8 @@ class DualWingTest(unittest.TestCase):
         ])
         state.premium.credit(1.0, "seed", "2026-01-01")
         snap = OptionChainSnapshot("test", "BTC", now, [far_put, far_call])
-        sides = choose_tail_side(PortfolioExposure(has_short_put=True, has_short_call=True))
+        # BTC 本位：无 USD 的 Put 是裸 Put（下跌无界）+ 卖 Call（上涨）→ 双边 wing
+        sides = choose_tail_side(PortfolioExposure(has_short_put=True, has_naked_put=True, has_short_call=True))
         self.assertEqual(set(sides), {"P", "C"})
 
         result = _manage_tail(

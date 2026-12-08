@@ -23,6 +23,9 @@ DEFAULT_YAML = Path(__file__).resolve().parent.parent / "config" / "default.yaml
 # - backtest.decision_hour_utc：唯一事实源在 wheel 段（schema 跨段一致性校验）
 # - backtest.option_fee_btc_per_contract / perp_funding_rate_daily：legacy 别名
 # - margin.max_mm_pct* / wheel.contracts：legacy，仅缺省 feeder
+# - margin.pm_divergence_tolerance：legacy（实盘闸门改为分别校验压力损失与交易所 MM）
+# - margin.itm_put_mm_factor：legacy（价内 Put 折扣方向反了，理论审查 #7 删除）
+# - factor.volatile_daily_move：legacy 绝对涨跌阈值（理论审查 #3 改为 volatile_move_sigmas）
 INTENTIONALLY_ABSENT = {
     ("execution", "dry_run"),
     ("backtest", "decision_hour_utc"),
@@ -31,6 +34,9 @@ INTENTIONALLY_ABSENT = {
     ("margin", "max_mm_pct"),
     ("margin", "max_mm_pct_calm"),
     ("margin", "max_mm_pct_volatile"),
+    ("margin", "pm_divergence_tolerance"),
+    ("margin", "itm_put_mm_factor"),
+    ("factor", "volatile_daily_move"),
     ("wheel", "contracts"),
 }
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from models.instruments import PERP_COL
@@ -70,40 +71,44 @@ def simulate_portfolio_mm(
     return None
 
 
-def portfolio_mm_btc(
+@dataclass(frozen=True)
+class PortfolioRisk:
+    """目标组合的两类风险数字——量纲不同，分别校验，绝不互相替代。
+
+    stress_btc：本地持有期崩盘情景下的压力损失（ADR D-6），对应风险预算
+      new_risk_limit_* / emergency_reduce_limit。
+    exchange_mm_btc：Deribit simulate_portfolio 的维持保证金，对应保证金可行性
+      exchange_mm_limit；None = API 不可用。
+
+    硬伤审查 #1：旧 portfolio_mm_btc 把两者按「|api−local|/max > 容差取 max」
+    合成一个数——压力损失通常是交易所 MM 的数倍，分歧恒超容差，交易所数字实际
+    从未参与决策，而合成值再与 new_risk 比较，语义也错了。
+    """
+
+    stress_btc: float
+    exchange_mm_btc: float | None
+
+
+def portfolio_risk_btc(
     shorts: list[ShortLegRef],
     positions: dict[str, float],
     *,
     spot: float,
     tail: OptionQuote | None = None,
     tail_contracts: float = 0.0,
+    extra_longs: list[tuple[OptionQuote, float]] | None = None,
     spec: InversePerpSpec | None = None,
     mc: MarginConfig | None = None,
     rest: DeribitRest | None = None,
     currency: str = "BTC",
-) -> tuple[float, str]:
-    """返回 (mm_btc, source) source=deribit_api|scenario_span|pm_divergence_conservative。"""
+) -> PortfolioRisk:
+    """本地压力损失 + （rest 可用时）交易所维持保证金。"""
     mc = mc or MarginConfig()
-    perp = positions.get(PERP_COL, 0.0)
-    local_mm = estimate_portfolio_mm(
-        shorts, spot=spot, perp_contracts=perp,
-        tail=tail, tail_contracts=tail_contracts,
-        spec=spec or get_perp_spec(PERP_INSTRUMENT), mc=mc,
-    )
-
-    if rest and positions:
-        api_mm = simulate_portfolio_mm(
-            rest,
-            currency,
-            positions,
-            spec=spec,
-        )
-        if api_mm is not None:
-            scale = max(abs(api_mm), abs(local_mm), 1e-9)
-            divergence = abs(api_mm - local_mm) / scale
-            if divergence > mc.pm_divergence_tolerance:
-                # 偏差超限：fail closed，取更保守（更大）的 MM，阻止低估风险开仓
-                return max(api_mm, local_mm), "pm_divergence_conservative"
-            return api_mm, "deribit_api"
-
-    return local_mm, "scenario_span"
+    spec = spec or get_perp_spec(PERP_INSTRUMENT)
+    stress = estimate_portfolio_mm(
+        shorts, spot=spot, perp_contracts=positions.get(PERP_COL, 0.0),
+        tail=tail, tail_contracts=tail_contracts, extra_longs=extra_longs,
+        spec=spec, mc=mc,
+    ) if spot > 0 else 0.0
+    exchange = simulate_portfolio_mm(rest, currency, positions, spec=spec) if rest is not None else None
+    return PortfolioRisk(stress_btc=stress, exchange_mm_btc=exchange)

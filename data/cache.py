@@ -22,6 +22,7 @@ def save_cache(
     *,
     funding_8h: pd.Series | None = None,
     delivery_prices: pd.Series | None = None,
+    iv_history: pd.Series | None = None,
     data_source: str | None = None,
 ) -> Path:
     ensure_output_dirs()
@@ -30,12 +31,15 @@ def save_cache(
         cache["funding_8h"] = funding_8h
     if delivery_prices is not None and len(delivery_prices) > 0:
         cache["delivery_prices"] = delivery_prices
+    if iv_history is not None and len(iv_history) > 0:
+        cache["iv_history"] = iv_history
     if data_source:
         cache["data_source"] = data_source
     # 原子写协议（tmp + fsync + .bak 轮转 + 目录 fsync）见 io_durability.atomic_replace，
     # 与 execution/live_state.py 共用同一骨架（审计：此前两份手写逐行等价靠人肉比对）。
     atomic_replace(path, lambda fh: pickle.dump(cache, fh))
-    underlying_close.to_csv(UNDERLYING_PATH)
+    # 人工检查用的 close CSV 与 pickle 同目录（研究 cache → UNDERLYING_PATH；实盘 cache 各自一份）
+    underlying_close.to_csv(UNDERLYING_PATH if Path(path) == CACHE_PATH else Path(path).with_name("underlying_close.csv"))
     return path
 
 

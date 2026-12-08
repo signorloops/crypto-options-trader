@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from math import erf, log, sqrt
@@ -172,6 +173,31 @@ def hours_to_expiry(expiration_ts: Any, now: Any) -> float:
 
 def norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+
+
+# 结算价来源：标量 = 当日交割价（研究路径逐日传入）；Mapping = 按到期日查的交易所
+# 交割价表（键 "YYYY-MM-DD"，实盘 public/get_delivery_prices）；None = 无交易所价。
+SettlementPrices = float | Mapping[str, float] | None
+
+
+def resolve_settlement_price(
+    expiry_str: str,
+    delivery: SettlementPrices,
+    fallback: float,
+) -> tuple[float, bool]:
+    """返回 (结算价, 是否交易所交割价)。
+
+    Mapping 按该腿自己的到期日查价（硬伤审查 #6）：漏跑数日后补结算时，旧实现
+    对所有已到期腿统一用「当日」价，早到期的腿用错价，可翻转 ITM/OTM。
+    """
+    if isinstance(delivery, Mapping):
+        value = delivery.get(expiry_date(expiry_str).isoformat())
+        if value is not None and float(value) > 0:
+            return float(value), True
+        return float(fallback), False
+    if delivery is not None and float(delivery) > 0:
+        return float(delivery), True
+    return float(fallback), False
 
 
 def option_payoff_btc(spot: float, strike: float, option_type: str) -> float:

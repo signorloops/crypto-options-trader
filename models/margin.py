@@ -1,8 +1,20 @@
 """
-Deribit 保证金估算（Portfolio Margin 近似）
+组合风险度量：压力损失预算（stress budget）+ Portfolio Margin 近似
 
-离线模型 = max(span_lite 标记压力, 全组合 spot 场景冲击损失)。
-短 inverse Put 的崩盘 BTC payoff 必须进入 shock loss，不能被小额 mark multiplier 掩盖。
+本地「MM」= max(span_lite 标记压力, 场景冲击损失, delivery-risk floor)，语义是
+**压力损失**（在一个与持有期挂钩的崩盘/暴涨情景下组合会亏多少 BTC），不是交易所
+维持保证金。交易所保证金可行性由实盘闸门单独用 Deribit simulate_portfolio 校验
+（margin.exchange_mm_limit，见 run_trade/margin_gate.py）。
+
+崩盘深度按持有期缩放（2026-12 硬伤审查 #1，ADR D-6）：每条短腿在其剩余期限内
+的 k-sigma 下跌 ``1 − exp(−k·σ·√T)``，σ = max(stress_vol_floor, 该腿 mark_iv)，
+深度夹在 [crash_min_shock, crash_max_shock]。旧模型对 7 天周权也按固定 −90% 到期
+情景计价，1 张裸卖 Put 计 ~9.4 BTC，10% 预算下 1 BTC 账户永远开不出仓——系统空转。
+
+BTC 本位（ADR btc-base-wheel）：场景损失与 delivery floor 都计入 perp 盈亏——空
+perp（持有的 USD）在崩盘中的盈利覆盖同名义 Put，在暴涨中的亏损（有界，≤ USD/S₀）
+进入上涨情景；定仓 size_short_leg 按组合总压力直接二分，允许「不增加最坏损失」
+的有覆盖腿在预算已被 USD 占满时仍可开出。
 """
 
 from __future__ import annotations
@@ -10,7 +22,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+from math import exp, sqrt
 
+from config.schema import DEFAULTS, section_default
 from models.option_math import expiry_date, option_payoff_btc
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, perp_pnl_btc
 from models.symbols import OptionQuote
@@ -27,13 +41,14 @@ def _warn_legacy_key(legacy_path: str, new_path: str) -> None:
         _WARNED_LEGACY_KEYS.add(legacy_path)
         logger.warning("配置键 %s 已弃用，请改用 %s（本进程仅提示一次）", legacy_path, new_path)
 
-# 交接文档 §9 Phase 4 场景集（spot 维）；vol/time/skew 后续可扩展。
-# -0.75/-0.90 两档必须保留：inverse 短 Put 的 BTC 负债按 (K−S)/S 随 1/S 发散，
-# 最深只到 -60% 时（short 90k + long 50k tail @100k）估算 1.0 BTC，而 -80% 真实
-# 净负债 2.0 BTC —— 深崩场景 MM 被低估 ≥2 倍，定仓与 force-reduce 门控全部超配。
-DEFAULT_SPOT_SHOCKS: tuple[float, ...] = (
-    -0.90, -0.75, -0.60, -0.40, -0.25, -0.15, 0.0, 0.15, 0.30, 0.60,
-)
+# 场景网格的形状（相对崩盘深度 d / 暴涨幅度 r 的分位）：最深点恰为 −d，保证
+# delivery floor 与场景网格在同一 S_min 上对齐；中间档覆盖 short call / perp 的
+# 非单调损失。绝对深度由 crash_shock_pct 按持有期与波动率决定。
+_CRASH_GRID_FRACTIONS: tuple[float, ...] = (1.0, 0.75, 0.5, 0.25)
+_RALLY_GRID_FRACTIONS: tuple[float, ...] = (0.25, 0.5, 1.0)
+# 暴涨幅度上限：short call 的 BTC 负债 (S−K)/S 有界（≤1 BTC/张），+300% 之后
+# 边际为零，再加深只浪费场景点。
+_MAX_RALLY_SHOCK = 3.0
 
 
 @dataclass
@@ -46,18 +61,37 @@ class MarginConfig:
     max_mm_pct_calm: float = 0.10
     max_mm_pct_volatile: float = 0.30
     # Phase 4：新开风险与紧急减仓上限分离；volatile 降低新风险而非放大。
-    new_risk_limit_calm: float = 0.10
-    new_risk_limit_volatile: float = 0.05
-    emergency_reduce_limit: float = 1.0
-    pm_divergence_tolerance: float = 0.50  # |api-local|/max > 此值则取保守上界
+    # 预算语义（硬伤审查 #1）：持有期崩盘情景下的压力损失 / 权益。默认值与
+    # config/schema.DEFAULTS 一致——它们是风险偏好旋钮，不是交易所保证金率。
+    new_risk_limit_calm: float = 0.35
+    new_risk_limit_volatile: float = 0.20
+    emergency_reduce_limit: float = 0.75
+    # legacy：旧闸门「本地 vs 交易所分歧超容差取保守上界」——两者是不同量纲
+    # （压力损失 vs 维持保证金），分歧恒超容差，闸门实际从未用到交易所数字。
+    # 现闸门分别校验两者（exchange_mm_limit），此字段仅为旧配置兼容保留。
+    pm_divergence_tolerance: float = 0.50
+    # 交易所 simulate_portfolio 维持保证金 / 权益上限（保证金可行性，远离强平）。
+    exchange_mm_limit: float = 0.50
     contracts_per_leg: float = 1.0
+    # 每腿目标名义 = 权益 × leg_notional_pct（BTC，1 张 = 1 BTC 名义）。>0 时覆盖
+    # 绝对张数 contracts_per_leg，使定仓随权益缩放（硬伤审查 #1：100 BTC 账户
+    # 也只卖 1 张）；0 = 旧绝对张数语义（外部手写 cfg 兼容，default.yaml 开 1.0）。
+    leg_notional_pct: float = 0.0
     min_contracts: float = 0.1
     contingency_btc: float = 0.01
     price_shock: float = 0.175
     vol_shock_up: float = 0.45
     tail_mm_offset: float = 0.35
     perp_mm_rate: float = 0.01
-    itm_put_mm_factor: float = 0.45          # ITM 卖 Put ≈ +F（多头远期），MM 折价近似
+    # 持有期崩盘情景（ADR D-6）：深度 = clamp(1 − exp(−k·σ·√T), min, max)。
+    # 默认 k=5、σ≥80%：7 天 ≈ −42.5%（≈ 2020-03 / 2021-05 的周度最大跌幅），
+    # 1–3 天按 −30% 跳空下限，30 天 ≈ −67%，上限保留旧 −90%。
+    stress_sigmas: float = 5.0
+    stress_vol_floor: float = 0.80
+    crash_min_shock: float = 0.30
+    crash_max_shock: float = 0.90
+    # 无短期权（纯 perp / 纯 wing）组合的压力持有期（天）：调仓间隔 + 处置延迟。
+    stress_horizon_days: float = 7.0
 
     def max_mm_pct_for(self, regime: str = "normal") -> float:
         """开仓/新风险门控：使用 new_risk_limit（volatile 更紧）。"""
@@ -77,6 +111,18 @@ class MarginConfig:
         """
         return max(self.max_mm_pct_for(regime), self.emergency_reduce_limit)
 
+    @property
+    def sizing_equity_btc(self) -> float:
+        """定仓/门控用权益：回测循环写入的当日 NAV 优先，否则静态 equity_btc。"""
+        return self.dynamic_equity_btc if self.dynamic_equity_btc is not None else self.equity_btc
+
+    def leg_target_contracts(self) -> float:
+        """每腿目标张数：leg_notional_pct>0 时随权益缩放，否则绝对 contracts_per_leg。"""
+        if self.leg_notional_pct > 0:
+            return max(self.sizing_equity_btc, 0.0) * self.leg_notional_pct
+        return self.contracts_per_leg
+
+
 def margin_config_from_dict(cfg: dict) -> MarginConfig:
     m = cfg.get("margin", {})
     a = cfg.get("account", {})
@@ -85,32 +131,127 @@ def margin_config_from_dict(cfg: dict) -> MarginConfig:
     # 外部配置仍可跑）；仓库内 default.yaml / account.example.yaml 均未提供这些键。
     if "max_mm_pct" in m:
         _warn_legacy_key("margin.max_mm_pct", "margin.max_mm_pct_calm")
-    calm = m.get("max_mm_pct_calm", m.get("max_mm_pct", 0.10))
-    volatile = m.get("max_mm_pct_volatile", 0.30)
+    if "pm_divergence_tolerance" in m:
+        _warn_legacy_key("margin.pm_divergence_tolerance", "margin.exchange_mm_limit")
+    if "itm_put_mm_factor" in m:
+        # 理论审查 #7：价内卖 Put 风险更大，旧 0.45 折扣方向反了，已删除（键被忽略）
+        _warn_legacy_key("margin.itm_put_mm_factor", "（已删除，价内 Put 不再打折）")
+
+    def _d(key: str):
+        return section_default("margin", key, m)
+
+    # legacy max_mm_pct_*：仅在 new_risk_limit_* 缺省时充当默认值来源；volatile
+    # 新风险永不被静默抬到 ceiling（B1）——取 min(legacy ceiling, 出厂默认)。
+    default_calm = DEFAULTS["margin"]["new_risk_limit_calm"]
+    default_volatile = DEFAULTS["margin"]["new_risk_limit_volatile"]
+    calm = m.get("max_mm_pct_calm", m.get("max_mm_pct", default_calm))
+    volatile = m.get("max_mm_pct_volatile", default_volatile)
     if "contracts" in w and "contracts_per_leg" not in m:
         _warn_legacy_key("wheel.contracts", "margin.contracts_per_leg")
     return MarginConfig(
-        equity_btc=a.get("equity_btc", 1.0),
+        equity_btc=a.get("equity_btc", DEFAULTS["account"]["equity_btc"]),
         max_mm_pct_calm=calm,
         max_mm_pct_volatile=volatile,
         new_risk_limit_calm=m.get("new_risk_limit_calm", calm),
-        # 默认 volatile 新风险低于 calm；若配置显式给出则尊重配置。
-        new_risk_limit_volatile=m.get("new_risk_limit_volatile", min(float(volatile), 0.05)),
-        emergency_reduce_limit=m.get("emergency_reduce_limit", 1.0),
+        new_risk_limit_volatile=m.get(
+            "new_risk_limit_volatile", min(float(volatile), float(default_volatile)),
+        ),
+        emergency_reduce_limit=_d("emergency_reduce_limit"),
         pm_divergence_tolerance=m.get("pm_divergence_tolerance", 0.50),
-        contracts_per_leg=m.get("contracts_per_leg", w.get("contracts", 1.0)),
-        min_contracts=m.get("min_contracts", 0.1),
-        contingency_btc=m.get("contingency_btc", 0.01),
-        price_shock=m.get("price_shock", 0.175),
-        vol_shock_up=m.get("vol_shock_up", 0.45),
-        tail_mm_offset=m.get("tail_mm_offset", 0.35),
-        perp_mm_rate=m.get("perp_mm_rate", 0.01),
-        itm_put_mm_factor=m.get("itm_put_mm_factor", 0.45),
+        exchange_mm_limit=_d("exchange_mm_limit"),
+        contracts_per_leg=m.get("contracts_per_leg", w.get("contracts", DEFAULTS["margin"]["contracts_per_leg"])),
+        # 手写 cfg 缺省走旧绝对张数语义（0.0）；default.yaml 显式开启按权益缩放。
+        leg_notional_pct=m.get("leg_notional_pct", 0.0),
+        min_contracts=_d("min_contracts"),
+        contingency_btc=_d("contingency_btc"),
+        price_shock=_d("price_shock"),
+        vol_shock_up=_d("vol_shock_up"),
+        tail_mm_offset=_d("tail_mm_offset"),
+        perp_mm_rate=_d("perp_mm_rate"),
+        stress_sigmas=_d("stress_sigmas"),
+        stress_vol_floor=_d("stress_vol_floor"),
+        crash_min_shock=_d("crash_min_shock"),
+        crash_max_shock=_d("crash_max_shock"),
+        stress_horizon_days=_d("stress_horizon_days"),
     )
 
 
-def _is_itm_put(quote: OptionQuote, spot: float) -> bool:
-    return quote.option_type == "P" and spot < quote.strike
+# ---------------------------------------------------------------------------
+# 持有期崩盘情景（ADR D-6）
+# ---------------------------------------------------------------------------
+
+
+def _leg_move(dte_days: float, iv: float | None, mc: MarginConfig) -> float:
+    """k·σ·√T（对数收益幅度）；T 至少 1 天，σ 至少 stress_vol_floor。"""
+    sigma = max(mc.stress_vol_floor, float(iv or 0.0))
+    years = max(float(dte_days), 1.0) / 365.0
+    return mc.stress_sigmas * sigma * sqrt(years)
+
+
+def _stress_moves(shorts: list[ShortLegRef], mc: MarginConfig, *, include_perp: bool) -> list[float]:
+    moves = [_leg_move(leg.quote.dte, leg.quote.mark_iv, mc) for leg in shorts if leg.contracts > 0]
+    if include_perp or not moves:
+        # 无短期权（纯 perp / 纯 wing）或含 perp：按 stress_horizon_days 的地板波动率计
+        moves.append(_leg_move(mc.stress_horizon_days, None, mc))
+    return moves
+
+
+def crash_shock_pct(
+    shorts: list[ShortLegRef],
+    mc: MarginConfig | None = None,
+    *,
+    include_perp: bool = False,
+) -> float:
+    """组合崩盘深度（正数，0.425 = 现价下跌 42.5%）。
+
+    逐腿取「该腿剩余期限 × 该腿波动率」的 k-sigma 下跌，组合取最深者（所有腿在
+    同一 spot 情景下联合计价，保守）；夹在 [crash_min_shock, crash_max_shock]。
+    """
+    mc = mc or MarginConfig()
+    move = max(_stress_moves(shorts, mc, include_perp=include_perp))
+    depth = 1.0 - exp(-move)
+    return min(max(depth, mc.crash_min_shock), mc.crash_max_shock)
+
+
+def rally_shock_pct(
+    shorts: list[ShortLegRef],
+    mc: MarginConfig | None = None,
+    *,
+    include_perp: bool = False,
+) -> float:
+    """组合暴涨幅度（正数，对称的 k-sigma 上行）；下限 crash_min_shock，上限 +300%。"""
+    mc = mc or MarginConfig()
+    move = max(_stress_moves(shorts, mc, include_perp=include_perp))
+    return min(max(exp(move) - 1.0, mc.crash_min_shock), _MAX_RALLY_SHOCK)
+
+
+def stress_spot_shocks(
+    shorts: list[ShortLegRef],
+    mc: MarginConfig | None = None,
+    *,
+    include_perp: bool = False,
+) -> tuple[float, ...]:
+    """持有期情景网格：(−d, −0.75d, −0.5d, −0.25d, 0, +0.25r, +0.5r, +r)。"""
+    d = crash_shock_pct(shorts, mc, include_perp=include_perp)
+    r = rally_shock_pct(shorts, mc, include_perp=include_perp)
+    downs = tuple(-d * f for f in _CRASH_GRID_FRACTIONS)
+    ups = tuple(r * f for f in _RALLY_GRID_FRACTIONS)
+    return (*downs, 0.0, *ups)
+
+
+def crash_floor_spot(
+    shorts: list[ShortLegRef],
+    spot: float,
+    mc: MarginConfig | None = None,
+    *,
+    include_perp: bool = False,
+) -> float:
+    """delivery floor 的计价点 S_min = spot × (1 − 崩盘深度)。
+
+    include_perp 与场景网格同口径（含 perp 时深度按 stress_horizon_days 取更深者），
+    保证 floor 的 S_min 恰是场景网格的最深点。
+    """
+    return spot * (1.0 - crash_shock_pct(shorts, mc, include_perp=include_perp))
 
 
 def _short_option_stress_mm(
@@ -120,14 +261,13 @@ def _short_option_stress_mm(
     mc: MarginConfig,
     shorts: list[ShortLegRef] | None = None,
 ) -> float:
-    mark = quote.mark
-    if mark <= 0 or contracts <= 0:
+    """单腿 mark 压力（span_lite 分量）。
+
+    理论审查 #7：旧实现对价内卖 Put 乘 itm_put_mm_factor=0.45——价内风险更大，
+    折扣方向反了（只是恰被 max() 里的 floor 盖住才未生效）。已删除，价内价外同口径。
+    """
+    if quote.mark <= 0 or contracts <= 0:
         return 0.0
-
-    if quote.option_type == "P" and _is_itm_put(quote, spot):
-        base = _stress_core(quote, spot, contracts, mc)
-        return base * mc.itm_put_mm_factor
-
     return _stress_core(quote, spot, contracts, mc)
 
 
@@ -184,15 +324,6 @@ def _tail_hedged_short_put_mm(
     discount_floor = covered_core * (1.0 - mc.tail_mm_offset)
     covered_mm = min(covered_core, max(spread_cap, discount_floor))
     return uncovered_mm + covered_mm
-
-
-def _tail_contracts_used(shorts: list[ShortLegRef], tail: OptionQuote | None) -> float:
-    if tail is None:
-        return 0.0
-    return sum(
-        leg.contracts for leg in shorts
-        if _tail_covers_short_put(leg.quote, tail)
-    )
 
 
 def _perp_mm(contracts: float, spot: float, spec: InversePerpSpec, mc: MarginConfig) -> float:
@@ -253,12 +384,21 @@ def scenario_shock_loss_btc(
     tail: OptionQuote | None = None,
     tail_contracts: float = 0.0,
     spec: InversePerpSpec | None = None,
-    spot_shocks: tuple[float, ...] = DEFAULT_SPOT_SHOCKS,
+    spot_shocks: tuple[float, ...] | None = None,
     extra_longs: list[tuple[OptionQuote, float]] | None = None,
+    mc: MarginConfig | None = None,
 ) -> float:
-    """全组合在 spot 场景下的最大 BTC 冲击损失（短腿 payoff − 长翼 − Perp PnL）。"""
+    """全组合在 spot 场景下的最大 BTC 冲击损失（短腿 payoff − 长翼 − Perp PnL）。
+
+    spot_shocks 缺省时用持有期情景网格（stress_spot_shocks，ADR D-6）；显式传入
+    则按给定网格计价（单元测试 / 自定义压力集）。
+    """
     if spot <= 0:
         return 0.0
+    if spot_shocks is None:
+        spot_shocks = stress_spot_shocks(
+            shorts, mc, include_perp=spec is not None and perp_contracts != 0.0,
+        )
 
     # 审计 F2：保护翼须不早于所覆盖短腿到期，否则已结算/无法覆盖仍被全额扣减，
     # 崩盘损失低估并绕过 new_risk / force-reduce。与 span 路径 `_tail_covers_short_put`
@@ -389,17 +529,26 @@ def _pair_covers(
 
 
 def _floor_from_pairs(pairs: list[tuple[float, float]], s_min: float) -> float:
-    """被覆盖部分的交割风险：净负债 covered×(K_s−S)/S − covered×(K_l−S)/S
-    = covered×(K_s−K_l)/S 关于 S 递减，上确界在场景最深点 S_min 取得。"""
+    """被覆盖部分的交割风险：S ≤ K_l 时净负债 covered×(K_s−S)/S − covered×(K_l−S)/S
+    = covered×(K_s−K_l)/S 关于 S 递减，在崩盘计价点 S_min 取 covered×width/S_min；
+    S_min 落在 (K_l, K_s) 之间时真实负债 (K_s−S_min)/S_min 更小，width/S_min 是其
+    保守上界。"""
     return sum(covered * width / s_min for covered, width in pairs)
 
 
 def _floor_uncovered(short_remaining: dict[_LegKey, float], s_min: float) -> float:
-    """未覆盖 short put：sup_{S→0} K/S 无界，按该腿在场景最深点 S_min 的发散
-    负债 qty×K/S_min 计入（不加 equity 截断——截断会让已超仓组合与贴边组合
-    算出同一 floor，force-reduce 的边际差分失效，仓位减不下去；equity 量级
-    由定仓/门控在 headroom 侧控制）。"""
-    return sum(qty * strike / s_min for (strike, _expiry), qty in short_remaining.items() if qty > 0)
+    """未覆盖 short put：按该腿在崩盘计价点 S_min 的真实 BTC 负债
+    qty×max(K−S_min, 0)/S_min 计入（不加 equity 截断——截断会让已超仓组合与
+    贴边组合算出同一 floor，force-reduce 的边际差分失效，仓位减不下去；equity
+    量级由定仓/门控在 headroom 侧控制）。
+
+    硬伤审查 #1：旧式 qty×K/S_min 比真实负债恒多 1 BTC/张（K/S − (K−S)/S = 1）。
+    −90% 深度下只高估 ~11%，持有期深度（−30%~−60%）下会高估 100%~200%。"""
+    return sum(
+        qty * max(strike - s_min, 0.0) / s_min
+        for (strike, _expiry), qty in short_remaining.items()
+        if qty > 0
+    )
 
 
 def delivery_risk_floor_btc(
@@ -410,20 +559,32 @@ def delivery_risk_floor_btc(
     tail_contracts: float = 0.0,
     extra_longs: list[tuple[OptionQuote, float]] | None = None,
     mc: MarginConfig | None = None,
+    perp_contracts: float = 0.0,
+    spec: InversePerpSpec | None = None,
 ) -> float:
-    """inverse 短 Put 的交割风险下限：S→0 时 BTC 负债按 (K−S)/S 发散，
-    任何有限 spot 场景网格都截断这个上确界——必须闭式兜底（Deribit PM 的
-    Minimum Delivery Risk 同样独立于场景网格存在）。
+    """inverse 短 Put 的交割风险下限：BTC 负债按 (K−S)/S 随 S 下跌加速放大，
+    在持有期崩盘计价点 S_min（crash_floor_spot，ADR D-6）上闭式计价。
+
+    与场景网格的区别：只按 long put 与 short put 1:1 配对给对冲额度（多出来的
+    long / 更高行权价的 long 不抵扣），是结构性保守下界。
 
     编排（D 24 拆分）：收集 long put → `_pair_covers` 贪心配对 →
     `_floor_from_pairs`（covered×width/S_min）+ `_floor_uncovered`
-    （qty×K/S_min）。覆盖判定与 scenario 路径一致：long 须不早于 short 到期。
+    （qty×(K−S_min)/S_min）。覆盖判定与 scenario 路径一致：long 须不早于 short 到期。
+
+    perp 在 S_min 的盈亏一并计入（BTC 本位 ADR）：空 perp（持有的 USD）在崩盘中
+    赚 N(1/S_min − 1/S)，恰好覆盖同名义 Put 的 (K−S)/S 发散——不计入会把「有 USD
+    覆盖的 Put」当裸 Put，USD 阶段永远卖不出 Put；多头 perp 的亏损同理加重 floor。
     """
     if spot <= 0:
         return 0.0
-    s_min = spot * (1.0 + min(DEFAULT_SPOT_SHOCKS))
+    include_perp = spec is not None and perp_contracts != 0.0
+    s_min = crash_floor_spot(shorts, spot, mc, include_perp=include_perp)
     pairs, uncovered = _pair_covers(shorts, _collect_long_puts(tail, tail_contracts, extra_longs))
-    return _floor_from_pairs(pairs, s_min) + _floor_uncovered(uncovered, s_min)
+    floor = _floor_from_pairs(pairs, s_min) + _floor_uncovered(uncovered, s_min)
+    if include_perp:
+        floor -= perp_pnl_btc(perp_contracts, spot, s_min, spec)
+    return max(floor, 0.0)
 
 
 def estimate_portfolio_mm(
@@ -461,6 +622,7 @@ def estimate_portfolio_mm(
         tail_contracts=tail_contracts,
         spec=spec,
         extra_longs=extra_longs,
+        mc=mc,
     )
     floor = delivery_risk_floor_btc(
         shorts,
@@ -469,14 +631,15 @@ def estimate_portfolio_mm(
         tail_contracts=tail_contracts,
         extra_longs=extra_longs,
         mc=mc,
+        perp_contracts=perp_contracts,
+        spec=spec,
     )
     return max(span, shock, floor)
 
 
 def mm_headroom_btc(mc: MarginConfig, current_mm: float, regime: str = "normal") -> float:
     cap = mc.max_mm_pct_for(regime)
-    equity = mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc
-    return max(equity * cap - current_mm, 0.0)
+    return max(mc.sizing_equity_btc * cap - current_mm, 0.0)
 
 
 def mm_utilization(current_mm: float, mc: MarginConfig, regime: str = "normal") -> float:
@@ -485,7 +648,7 @@ def mm_utilization(current_mm: float, mc: MarginConfig, regime: str = "normal") 
     regime 参数当前未使用（保留以备将来按 cap 归一化）；wheel 实际门控用的是
     mm_headroom_btc（正确），此函数仅用于日志展示——注意分母是权益而非 cap。
     """
-    equity = mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc
+    equity = mc.sizing_equity_btc
     if equity <= 0:
         return 1.0
     return current_mm / equity
@@ -504,69 +667,59 @@ def size_short_leg(
     regime: str = "normal",
     iv_multiplier: float = 1.0,
 ) -> float:
+    """新短腿的最大可开张数：开仓后组合压力损失不超过上限（直接二分）。
+
+    上限 L：
+    - 当前压力 ≤ new_risk 上限 → L = new_risk 上限；
+    - 当前已超 new_risk 但未超紧急线 → L = 当前压力，只允许「不增加压力」的腿
+      （BTC 本位 USD 阶段：空 perp 的上涨情景常已占满预算，有 USD 覆盖的 Put 不增
+      加组合最坏损失，必须允许卖出，否则 Wheel 卡在 USD 阶段无法换回币）；
+    - 已超紧急线 → 0（交给 force-reduce）。
+
+    压力 MM(s) = max(span, 场景, floor) 对新增张数 s 是凸函数（线性 / 线性函数的
+    max / 分段线性凸），MM(0) = 当前压力 ≤ L，所以 {s : MM(s) ≤ L} 是含 0 的区间，
+    二分得到的是精确最大可行张数——取代旧「headroom / 平均斜率」近似（旧近似对
+    span 分量按单腿相加，会把不增加组合最坏损失的有覆盖腿误判为占满预算）。
+    """
     mc = mc or MarginConfig()
-    current_mm = estimate_portfolio_mm(
-        shorts, spot=spot, perp_contracts=perp_contracts,
-        tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
-    )
-    headroom = mm_headroom_btc(mc, current_mm, regime)
 
-    trial = list(shorts)
-    available_tail_contracts = max(tail_contracts - _tail_contracts_used(trial, tail), 0.0)
-    if quote.option_type == "P":
-        unit_span = _tail_hedged_short_put_mm(
-            quote, spot, 1.0, mc, trial, tail, available_tail_contracts,
+    def stress(extra: float) -> float:
+        legs = list(shorts)
+        if extra > 0:
+            legs.append(ShortLegRef(quote, extra))
+        return estimate_portfolio_mm(
+            legs, spot=spot, perp_contracts=perp_contracts,
+            tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
         )
+
+    equity = mc.sizing_equity_btc
+    cap_new = equity * mc.max_mm_pct_for(regime)
+    cap_emergency = equity * mc.effective_mm_cap_for(regime)
+    current = stress(0.0)
+    if current <= cap_new + 1e-12:
+        limit = cap_new
+    elif current <= cap_emergency + 1e-12:
+        limit = current
     else:
-        unit_span = _short_option_stress_mm(quote, spot, 1.0, mc, shorts=trial)
+        return 0.0
+    if limit <= 0:
+        return 0.0
 
-    # 边际风险 = span 线性 + shock/floor 在「当前 → 目标张数」区间上的平均斜率。
-    # 探测点必须取 target 而非 min_contracts：floor 分段线性、kink 在 cover 耗尽处，
-    # 细粒度采样会漏掉拐点后的 uncovered 陡段（对抗复审 P0-1，复现数字见
-    # docs/design/deep-crash-margin-floor.md §D-5）。
-    target = mc.contracts_per_leg * iv_multiplier
-    probe = max(target, max(mc.min_contracts, 1e-9))
-    unit_shock = max(
-        0.0,
-        (
-            estimate_portfolio_mm(
-                [*trial, ShortLegRef(quote, probe)],
-                spot=spot, perp_contracts=perp_contracts,
-                tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
-            )
-            - current_mm
-        )
-        / probe,
-    )
-    unit_mm = max(unit_span, unit_shock)
-    if unit_mm <= 0:
+    target = mc.leg_target_contracts() * iv_multiplier
+    if target < mc.min_contracts:
         return 0.0
-    max_by_margin = headroom / unit_mm
-    size = min(target, max_by_margin)
-    # 凸性校准：shock/floor 斜率沿加仓路径递增，平均斜率仍可能高估可开数量——
-    # 二分收缩到「开仓后总 MM ≤ cap」的最大可行张数（上限含 emergency，防
-    # 「允许开仓但立即强平」，设计审查 finding #3）。论证与回归用例见
-    # docs/design/deep-crash-margin-floor.md §D-5。
-    cap = (mc.dynamic_equity_btc if mc.dynamic_equity_btc is not None else mc.equity_btc) * mc.effective_mm_cap_for(regime)
-    if size > 0 and cap > 0:
-        lo, hi = 0.0, size
-        # 终态精度对齐 min_contracts 的百分之一：0.1 张门槛附近，过粗的 1/32
-        # 步进会把「恰好可行」的 size 截到 0（test_risk_rejection 用例）。
-        precision = max(mc.min_contracts, 1e-9) * 0.01
-        for _ in range(64):
-            mid = (lo + hi) / 2
-            if hi - lo < precision:
-                break
-            trial_mm = estimate_portfolio_mm(
-                [*trial, ShortLegRef(quote, mid)],
-                spot=spot, perp_contracts=perp_contracts,
-                tail=tail, tail_contracts=tail_contracts, spec=spec, mc=mc,
-            )
-            if trial_mm <= cap + 1e-12:
-                lo = mid
-            else:
-                hi = mid
-        size = min(size, lo)
-    if size < mc.min_contracts:
-        return 0.0
-    return size
+    if stress(target) <= limit + 1e-12:
+        return target
+    lo, hi = 0.0, target
+    # 终态精度对齐 min_contracts 的百分之一：0.1 张门槛附近，过粗的步进会把
+    # 「恰好可行」的 size 截到 0（test_risk_rejection 用例）。
+    precision = max(mc.min_contracts, 1e-9) * 0.01
+    for _ in range(64):
+        if hi - lo < precision:
+            break
+        mid = (lo + hi) / 2
+        if stress(mid) <= limit + 1e-12:
+            lo = mid
+        else:
+            hi = mid
+    return lo if lo >= mc.min_contracts else 0.0

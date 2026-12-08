@@ -1,10 +1,14 @@
 """
 尾部期权选型与建仓
 
-核心思路：
+核心思路（BTC 本位）：
   - 短波动组合收租 → 溢价池
-  - 用溢价买远期 OTM wing 套保 → 压保证金、防尾部
-  - 双边 short 时 Put/Call wings 分别需要（不得只保一边）
+  - 用溢价买远期 OTM wing 套保尾部：
+      * 上涨侧（卖出的 Call、持有的 USD/空 perp）以 BTC 计亏损有界但可观 → Call wing，
+        由溢价池预算拨款；
+      * 下跌侧只有「无 USD 覆盖的裸 Put / 多头 perp」才是无界 BTC 亏损 → Put wing，
+        force_hedge_on_short_put 时可强制（越过预算）买入
+  - 两侧都有风险时 Put/Call wings 分别需要（不得只保一边）
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ class TailConfig:
     # fallback，导致「yaml 改这两键无效、且同一模块两种取配置方式」。
     roll_max_spread_pct: float = 0.12
     rollover_expensive_mult: float = 2.5
+    # force_hedge_on_short_put：有无界下跌风险（裸 Put / 多头 perp）时强制买 Put wing。
     # 强制套保的最大透支额（BTC）：溢价池不足时，force_debit 可透支买保护，
     # 但不得超过此上限——「借钱买保护」必须有边界（设计审查 finding #2）。
     # 0.0 = 禁止透支（严格预算）；>0 允许有限透支。
@@ -40,6 +45,18 @@ class PortfolioExposure:
     has_short_put: bool = False
     has_short_call: bool = False
     has_long_perp: bool = False
+    # BTC 本位：持 USD（空 perp）在上涨中按 BTC 计亏损（有界）
+    has_short_perp: bool = False
+    # 超出 USD 覆盖的 short Put（币本位下 S→0 时 BTC 亏损无界）
+    has_naked_put: bool = False
+
+    @property
+    def unbounded_downside(self) -> bool:
+        return self.has_naked_put or self.has_long_perp
+
+    @property
+    def rally_risk(self) -> bool:
+        return self.has_short_call or self.has_short_perp
 
 
 def normalize_tail_sides(side: str | tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
@@ -52,21 +69,23 @@ def normalize_tail_sides(side: str | tuple[str, ...] | list[str] | None) -> tupl
 
 def choose_tail_side(exp: PortfolioExposure) -> str | tuple[str, ...] | None:
     """
-    决定需要哪些方向的尾部 wing。
+    决定需要哪些方向的尾部 wing（BTC 本位，按「以 BTC 计会亏在哪一侧」）。
 
-    | 持仓状态                    | 尾部      | 原因 |
-    |-----------------------------|-----------|------|
-    | 双边 short Put+Call         | Put+Call  | 两侧尾部均需匹配 |
-    | 卖 Put / 多 Perp            | Put       | 下行尾 + 压卖 Put 保证金 |
-    | 纯裸卖 Call（无 Perp）      | Call      | 对冲无限上行 |
-    | Perp + 卖 Call（无 short Put）| Put      | Call 由 lot 覆盖时仍要保护下行 |
-    | 空仓                        | None      | 不买尾部 |
+    | 持仓状态                              | 尾部      | 原因 |
+    |---------------------------------------|-----------|------|
+    | 裸 Put / 多 perp + 卖 Call / 持 USD    | Put+Call  | 两侧尾部均需匹配 |
+    | 裸 Put（超出 USD 覆盖）/ 多 perp       | Put       | 币本位下跌亏损无界 |
+    | 卖 Call（币覆盖）/ 持 USD（空 perp）   | Call      | 上涨按 BTC 计亏损（有界） |
+    | 有 USD 覆盖的 Put（无 Call/USD 外风险）| —         | 下跌时空 perp 盈利抵消，有界 |
+    | 全币空仓                              | None      | 不买尾部 |
+
+    持 USD 本身即上涨风险，所以 USD 阶段的「有覆盖 Put」通常落在 Call 一行。
     """
-    if exp.has_short_put and exp.has_short_call:
+    if exp.unbounded_downside and exp.rally_risk:
         return ("P", "C")
-    if exp.has_short_put or exp.has_long_perp:
+    if exp.unbounded_downside:
         return "P"
-    if exp.has_short_call:
+    if exp.rally_risk:
         return "C"
     return None
 
@@ -128,12 +147,12 @@ def should_buy_tail(
         and for_side is None
         # 单槽兼容：已有 wing 方向仍覆盖所需时，可暂不滚
         and current_tail.option_type in sides
-        and not (cfg.force_hedge_on_short_put and exp.has_short_put and current_tail.option_type != "P")
+        and not (cfg.force_hedge_on_short_put and exp.unbounded_downside and current_tail.option_type != "P")
     ):
         return False, f"尾部未到期 (DTE={dte})"
 
-    if exp.has_short_put and cfg.force_hedge_on_short_put and (for_side in (None, "P")):
-        return True, "卖 Put 持仓：建/滚远期 Put 套保压保证金"
+    if exp.unbounded_downside and cfg.force_hedge_on_short_put and (for_side in (None, "P")):
+        return True, "无界下跌风险（裸 Put / 多 perp）：建/滚远期 Put 套保"
 
     if premium_balance < cfg.min_premium_btc:
         return False, f"溢价池 {premium_balance:.4f} < 门槛 {cfg.min_premium_btc}"

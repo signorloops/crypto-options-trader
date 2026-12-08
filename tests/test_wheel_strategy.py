@@ -25,37 +25,38 @@ from strategy.wheel import (
 
 
 class WheelStrategyTest(unittest.TestCase):
-    def test_wheel_put_takeover_happens_only_at_expiry(self) -> None:
+    def test_wheel_call_assignment_happens_only_at_expiry(self) -> None:
+        """BTC 本位：周 Call 只在交割时刻 ITM 才「以 K 卖币换 USD」（开空 perp）。"""
         quote = OptionQuote(
-            "BTC-260102-100000-P",
+            "BTC-260102-90000-C",
             "BTC",
             "20260102",
-            100_000,
-            "P",
+            90_000,
+            "C",
             mark_price=0.12,
-            delta=-0.8,
-            index_price=90_000,
+            delta=0.8,
+            index_price=100_000,
             timestamp=datetime(2026, 1, 1, tzinfo=UTC),
         )
         state = WheelState(
-            phase=WheelPhase.SHORT_PUT,
-            shorts=[ShortLeg(quote, 0.12, "weekly", "P", 1.0)],
+            phase=WheelPhase.SHORT_CALL,
+            shorts=[ShortLeg(quote, 0.12, "weekly", "C", 1.0)],
         )
         cfg = WheelConfig(iv_rank_min=1.0, margin=MarginConfig())
 
         snap1 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 1, tzinfo=UTC), [quote])
-        state, positions, _ = run_wheel_day(state, pd.Timestamp("2026-01-01"), snap1, 90_000, 0.0, cfg)
+        state, positions, _ = run_wheel_day(state, pd.Timestamp("2026-01-01"), snap1, 100_000, 0.0, cfg)
         self.assertEqual(state.perp_contracts, 0.0)
         self.assertEqual(positions[quote.raw_symbol], -1.0)
 
         snap2 = OptionChainSnapshot("Synthetic", "BTC", datetime(2026, 1, 2, 9, 0, tzinfo=UTC), [])
         state, positions, logs, actions = run_wheel_day(
-            state, pd.Timestamp("2026-01-02 09:00:00"), snap2, 90_000, 0.0, cfg,
+            state, pd.Timestamp("2026-01-02 09:00:00"), snap2, 100_000, 0.0, cfg,
             return_actions=True,
         )
-        self.assertGreater(state.perp_contracts, 0.0)
+        self.assertLess(state.perp_contracts, 0.0, "Call ITM → 空 perp（持 USD），绝不开多头")
         self.assertIn(PERP_COL, positions)
-        self.assertIn("到期 ITM", logs[0])
+        self.assertTrue(any("到期 ITM" in x for x in logs))
         action_types = [action.action_type for action in actions]
         self.assertIn(StrategyActionType.OPTION_SETTLEMENT, action_types)
         self.assertIn(StrategyActionType.PERP_REBALANCE, action_types)

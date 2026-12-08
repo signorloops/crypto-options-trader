@@ -8,40 +8,25 @@
 from __future__ import annotations
 
 import unittest
-from datetime import UTC, datetime
 
 from conftest import SHARED_NOW as NOW
 
-from deribit.portfolio_margin import portfolio_mm_btc
-from models.margin import MarginConfig, estimate_span_lite_mm, mm_headroom_btc, mm_utilization, scenario_shock_loss_btc
+from deribit.portfolio_margin import portfolio_risk_btc
+from models.margin import (
+    MarginConfig,
+    ShortLegRef,
+    estimate_portfolio_mm,
+    estimate_span_lite_mm,
+    mm_headroom_btc,
+    mm_utilization,
+    scenario_shock_loss_btc,
+)
 from models.option_math import option_payoff_btc
 from models.perp import InversePerpSpec
 from models.symbols import OptionQuote
-from strategy.lots import (
-    SyntheticExposureLot,
-)
 from strategy.wheel import WheelConfig, WheelState, portfolio_margin_btc
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
-
-
-def _open_lot(matched: float = 0.0, remaining: float = 1.0) -> SyntheticExposureLot:
-    return SyntheticExposureLot(
-        lot_id="lot-abc",
-        source_put_symbol="BTC-260717-90000-P",
-        source_settlement_event_id="settle-1",
-        option_contracts=1.0,
-        option_contract_size_btc=1.0,
-        synthetic_btc=1.0,
-        perp_instrument="BTC-PERPETUAL",
-        perp_contracts_opened=10_000.0,
-        perp_reference_price=100_000.0,
-        basis_strike_usd=100_000.0,
-        opened_at=datetime(2026, 7, 17, 8, 0, tzinfo=UTC),
-        remaining_synthetic_btc=remaining,
-        matched_short_call_btc=matched,
-        status="open",
-    )
 
 
 class MarginLongOptionSignTest(unittest.TestCase):
@@ -69,37 +54,47 @@ class MarginLongOptionSignTest(unittest.TestCase):
 
 
 class PMSemanticsTest(unittest.TestCase):
-    """P1-12 的子集用例已并入 test_deribit_execution（wiring 版）；本类保留 P1-14。"""
+    """压力损失与交易所 MM 分别报告，不合成（硬伤审查 #1 取代 P1-14 的 divergence 取 max）。"""
 
-    def test_pm_divergence_tolerance_wired(self) -> None:
-        # P1-14：偏差超 tolerance 时取保守上界
-        class DivergentRest:
+    def test_stress_and_exchange_mm_reported_separately(self) -> None:
+        class ApiRest:
             def private_get(self, method, params):
-                return {"maintenance_margin": 10.0}  # 远超本地模型
+                return {"maintenance_margin": 0.12}
 
-        mc = MarginConfig(pm_divergence_tolerance=0.10)
-        mm, source = portfolio_mm_btc(
-            [],
-            {"BTC-260101-90000-P": -1.0},
+        short = _q("BTC-260731-90000-P", "20260731", 90_000, "P", mark=0.01, delta=-0.25)
+        risk = portfolio_risk_btc(
+            [ShortLegRef(short, 1.0)],
+            {"BTC-260731-90000-P": -1.0},
             spot=100_000,
-            mc=mc,
-            rest=DivergentRest(),
+            mc=MarginConfig(),
+            rest=ApiRest(),
             spec=InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC"),
         )
-        self.assertEqual(source, "pm_divergence_conservative")
-        self.assertEqual(mm, 10.0)
+        self.assertEqual(risk.exchange_mm_btc, 0.12)
+        expected_stress = estimate_portfolio_mm([ShortLegRef(short, 1.0)], spot=100_000, mc=MarginConfig())
+        self.assertAlmostEqual(risk.stress_btc, expected_stress)
+        self.assertGreater(risk.stress_btc, risk.exchange_mm_btc, "量纲不同：压力损失远大于维持保证金")
 
 
 class DynamicEquityTest(unittest.TestCase):
     def test_mm_headroom_uses_dynamic_equity_when_set(self) -> None:
         # P1-13：回测亏损路径下 sizing 应按当日 NAV 而非静态初始权益
-        mc = MarginConfig(equity_btc=1.0, dynamic_equity_btc=0.5, max_mm_pct_calm=0.10)
+        mc = MarginConfig(equity_btc=1.0, dynamic_equity_btc=0.5, new_risk_limit_calm=0.10)
         self.assertAlmostEqual(mm_headroom_btc(mc, 0.0), 0.05)
         self.assertAlmostEqual(mm_utilization(0.05, mc), 0.10)
 
     def test_mm_headroom_falls_back_to_static_equity(self) -> None:
-        mc = MarginConfig(equity_btc=1.0, max_mm_pct_calm=0.10)
+        mc = MarginConfig(equity_btc=1.0, new_risk_limit_calm=0.10)
         self.assertAlmostEqual(mm_headroom_btc(mc, 0.0), 0.10)
+
+    def test_leg_target_scales_with_dynamic_equity(self) -> None:
+        # 硬伤审查 #1：leg_notional_pct>0 时每腿目标名义随（当日）权益缩放
+        mc = MarginConfig(equity_btc=10.0, leg_notional_pct=0.5)
+        self.assertAlmostEqual(mc.leg_target_contracts(), 5.0)
+        mc.dynamic_equity_btc = 4.0
+        self.assertAlmostEqual(mc.leg_target_contracts(), 2.0)
+        # 0 = 旧绝对张数语义
+        self.assertAlmostEqual(MarginConfig(contracts_per_leg=2.0).leg_target_contracts(), 2.0)
 
 
 if __name__ == "__main__":

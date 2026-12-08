@@ -12,7 +12,7 @@ import pandas as pd
 
 from config.loader import load_config
 from config.logging_setup import log_setup
-from config.paths import CACHE_PATH, OUTPUT_DIR
+from config.paths import CACHE_PATH, OUTPUT_DIR, cache_path_for
 from data.cache import load_cache
 from data.factors import build_factor_frame
 
@@ -27,7 +27,7 @@ def run_step2(cfg: dict | None = None) -> pd.DataFrame:
     cfg = cfg or load_config()
     factor_cfg = cfg["factor"]
 
-    cache = load_cache(CACHE_PATH)
+    cache = load_cache(cache_path_for(cfg))
     factor_df = build_factor_frame(cache, cfg)
     iv_rank = factor_df["iv_rank"]
     gate = factor_df["sell_gate"]

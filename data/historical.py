@@ -4,7 +4,9 @@
 
     <bundle>/
       manifest.yaml           # source, currency, notes
-      underlying_close.csv    # date index, spot column
+      underlying_close.csv    # date index, spot column —— 必须是「决策时刻」的指数价：
+                              # 建议用当日 08:00 UTC 交割价（决策在 09:00）。**不能**用
+                              # 日 K 收盘价（当日 24:00 = 决策后 15 小时，前视）
       funding_8h.csv          # date, rate_8h
       delivery_prices.csv     # date, price  （按到期日指数交割价）
       snapshots.parquet       # list[OptionChainSnapshot]（P2-26 从 pickle 迁入）
@@ -70,6 +72,64 @@ class HistoricalMarketBundle:
             source=self.source,
             metadata=dict(self.metadata),
         )
+
+
+class SpotAlignmentError(ValueError):
+    """underlying_close 与快照 index_price 不在同一时刻（潜在前视）。"""
+
+
+def validate_spot_alignment(
+    bundle: HistoricalMarketBundle,
+    *,
+    median_tol: float = 0.01,
+    max_tol: float = 0.08,
+) -> dict[str, float]:
+    """校验 underlying_close 与同日快照的 index_price 是同一时刻的价格（理论审查 #6）。
+
+    决策在 09:00 UTC 用 ``underlying_close.loc[date]`` 定仓、算压力、做 perp MTM；
+    若数据包放的是日 K 收盘价（当日 24:00），等于用 15 小时后的价格决策。BTC 1 小时
+    波动 ~0.6%、15 小时 ~2.4%：逐日相对偏差的中位数超过 median_tol（默认 1%）或
+    任一日超过 max_tol（默认 8%）即判定错位并拒绝。快照无 index_price 的日子跳过。
+    返回 {"days", "median", "max"}；无可比日时 days=0。
+    """
+    close = bundle.underlying_close.iloc[:, 0] if len(bundle.underlying_close.columns) else pd.Series(dtype=float)
+    deviations: dict[pd.Timestamp, float] = {}
+    for snap in bundle.snapshots:
+        day = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
+        if day not in close.index:
+            continue
+        prices = [float(q.index_price) for q in snap.quotes if q.index_price]
+        ref = float(close.loc[day])
+        if not prices or ref <= 0:
+            continue
+        index_price = float(pd.Series(prices).median())
+        deviations[day] = abs(ref / index_price - 1.0)
+    if not deviations:
+        return {"days": 0, "median": 0.0, "max": 0.0}
+    series = pd.Series(deviations)
+    stats = {"days": len(series), "median": float(series.median()), "max": float(series.max())}
+    if stats["median"] > median_tol or stats["max"] > max_tol:
+        worst = series.sort_values(ascending=False).head(3)
+        detail = ", ".join(f"{d.date()} {v:.2%}" for d, v in worst.items())
+        raise SpotAlignmentError(
+            f"underlying_close 与快照 index_price 偏差中位数 {stats['median']:.2%}"
+            f"（容差 {median_tol:.2%}）/ 最大 {stats['max']:.2%}（容差 {max_tol:.2%}），"
+            f"最差: {detail}。underlying_close 必须是决策时刻（建议 08:00 UTC 交割价）的"
+            "指数价，不能用日 K 收盘价（前视）"
+        )
+    return stats
+
+
+def validate_spot_alignment_from_cfg(bundle: HistoricalMarketBundle, cfg: dict) -> dict[str, float]:
+    """按 data.spot_alignment_* 配置校验（step1 historical / walk-forward 入口共用）。"""
+    from config.schema import section_default
+
+    data_cfg = cfg.get("data", {})
+    return validate_spot_alignment(
+        bundle,
+        median_tol=float(section_default("data", "spot_alignment_median_tol", data_cfg)),
+        max_tol=float(section_default("data", "spot_alignment_max_tol", data_cfg)),
+    )
 
 
 def _normalize_series(series: pd.Series) -> pd.Series:

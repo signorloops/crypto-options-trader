@@ -57,7 +57,7 @@ class TransientError(DeribitError):
 
 
 class ApiError(DeribitError):
-    """Deribit JSON-RPC 业务错误（HTTP 200 + error 对象）或意外的 4xx。"""
+    """Deribit JSON-RPC 业务错误（HTTP 400/200 + error 对象）或意外的 4xx。"""
 
 
 class AuthError(ApiError):
@@ -77,6 +77,51 @@ _AUTH_MARKERS = (
     "auth", "signature", "credential", "api key", "login",
     "permission", "authorized", "unauthorized",
 )
+
+# 可重试的 JSON-RPC 业务码：10028=too_many_requests（限流）、10040=retry、
+# 10041=settlement_in_progress、10047=matching_engine_queue_full。这些请求未被
+# 撮合引擎受理，按 TransientError 交给调用方对账/重试；下单路径会按 label 撤掉
+# 可能落地的挂单（reconcile_after_transient），重试安全。
+_TRANSIENT_ERROR_CODES = frozenset({10028, 10040, 10041, 10047})
+
+
+def _rpc_error_from_response(response: Any) -> Any:
+    """从 HTTP 错误响应体里取 JSON-RPC ``error`` 对象；取不到返回 None。
+
+    Deribit HTTP 传输对**所有** JSON-RPC 业务错误（含鉴权 13009、参数 -32602、
+    资金不足 10009）返回 HTTP 400 + JSON body，而不是 HTTP 200——实测
+    （2026-12）。只看状态码会把错误码与原因全部丢成 "HTTP 400 Bad Request"。
+    """
+    if response is None:
+        return None
+    try:
+        body = response.json()
+    except (ValueError, AttributeError):
+        return None
+    if isinstance(body, dict) and "error" in body:
+        return body["error"]
+    return None
+
+
+def _rpc_exception(err: Any, *, http_status: int | None = None) -> DeribitError:
+    """JSON-RPC error 对象 → 分类后的异常（不抛出，由调用方 raise ... from）。
+
+    优先按稳定错误码分类（审计 P1-10）；message 子串匹配仅在 code 缺失时
+    兜底——瞬时错误的 message 恰好含 "unauthorized" 等词不应被误判为
+    AuthError（那会放弃重试、中断整轮调仓）。
+    """
+    message = err.get("message", err) if isinstance(err, dict) else err
+    code = err.get("code") if isinstance(err, dict) else None
+    data = err.get("data") if isinstance(err, dict) else None
+    detail = f"{message}" + (f" {data}" if data else "")
+    where = f"HTTP {http_status}, " if http_status is not None else ""
+    if code in _AUTH_ERROR_CODES:
+        return AuthError(f"Deribit 鉴权错误 ({where}code={code}): {detail}")
+    if code is None and any(marker in str(message).lower() for marker in _AUTH_MARKERS):
+        return AuthError(f"Deribit 鉴权错误 ({where}code={code}): {detail}")
+    if code in _TRANSIENT_ERROR_CODES:
+        return TransientError(f"Deribit 瞬时错误 ({where}code={code}): {detail}")
+    return ApiError(f"Deribit API 错误 ({where}code={code}): {detail}")
 
 
 class DeribitRest:
@@ -191,10 +236,16 @@ class DeribitRest:
             raise TransientError(f"Deribit 连接错误: {exc}") from exc
         except requests.exceptions.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
+            server_side = status is not None and 500 <= status < 600
+            # Deribit 业务错误走 HTTP 400 + JSON-RPC body：先按 body 里的错误码分类，
+            # 否则 AuthError / 限流码 / 拒单原因全部丢失（2026-12 实测，见 _rpc_error_from_response）。
+            rpc_error = None if server_side else _rpc_error_from_response(exc.response)
+            if rpc_error is not None:
+                raise _rpc_exception(rpc_error, http_status=status) from exc
             # 5xx + 可重试的瞬时 4xx（408 请求超时 / 425 Too Early / 429 限流）视为瞬时；
             # 其余 4xx 是客户端请求错误，归为 ApiError（致命）。
             transient_statuses = {408, 425, 429}
-            if status is not None and (500 <= status < 600 or status in transient_statuses):
+            if status is not None and (server_side or status in transient_statuses):
                 raise TransientError(f"Deribit HTTP {status}: {exc}") from exc
             raise ApiError(f"Deribit HTTP {status}: {exc}") from exc
         except (requests.RequestException, ValueError) as exc:
@@ -204,18 +255,8 @@ class DeribitRest:
             raise TransientError("Deribit 响应不是 JSON object")
 
         if "error" in payload:
-            err = payload["error"]
-            message = err.get("message", err) if isinstance(err, dict) else err
-            code = err.get("code") if isinstance(err, dict) else None
-            # Deribit 鉴权/权限错误以 HTTP 200 + JSON-RPC error 返回，需在此识别。
-            # 优先按稳定错误码分类（审计 P1-10）；message 子串匹配仅在 code 缺失时
-            # 兜底——瞬时错误的 message 恰好含 "unauthorized" 等词不应被误判为
-            # AuthError（那会放弃重试、中断整轮调仓）。
-            if code in _AUTH_ERROR_CODES:
-                raise AuthError(f"Deribit 鉴权错误 (code={code}): {message}")
-            if code is None and any(marker in str(message).lower() for marker in _AUTH_MARKERS):
-                raise AuthError(f"Deribit 鉴权错误 (code={code}): {message}")
-            raise ApiError(f"Deribit API 错误 (code={code}): {message}")
+            # HTTP 200 + JSON-RPC error（代理/WebSocket 网关等路径）：与 HTTP 400 同一分类器。
+            raise _rpc_exception(payload["error"])
         # 成功响应必须含 result 键；代理/captive portal 的 {"status":"ok"} 会变成 None，
         # 调用方迭代/点取时抛 TypeError，逃过所有 except RuntimeError 的 fail-closed。
         if "result" not in payload:

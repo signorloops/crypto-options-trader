@@ -7,7 +7,7 @@ wheel.py 模块级 import wheel_lifecycle（生命周期结算/日权止盈）�
     wheel_ops ← wheel_lifecycle ← wheel
     wheel_ops ← tail_engine/helpers
 
-本模块只依赖 models/strategy.lots 等叶子模块，禁止 import strategy.wheel
+本模块只依赖 models 等叶子模块，禁止 import strategy.wheel
 （运行时）；WheelState/ShortLeg 仅在 TYPE_CHECKING 下引用。
 """
 
@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 
 from models.option_math import black_scholes_delta, theoretical_mark_btc, years_to_expiry
 from models.symbols import OptionChainSnapshot, OptionQuote
-from strategy.lots import OPTION_CONTRACT_SIZE_BTC, release_call_cover
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -61,10 +60,9 @@ def _refresh_option_quote(
     )
 
 def _remove_leg(st: WheelState, leg: ShortLeg) -> None:
-    # OTM/主动平仓的 short Call 只释放 lot allocation；ITM 关仓另见 settlement。
-    if leg.option_type == "C" and leg.contracts > 0 and st.lots:
-        release_call_cover(st.lots, leg.contracts * OPTION_CONTRACT_SIZE_BTC)
+    # 覆盖容量由 perp 与现存短腿现场推导（strategy.lots），移除腿即释放覆盖。
     st.shorts = [s for s in st.shorts if s is not leg]
+
 
 def _short_profit_pct(leg: ShortLeg, current_mark: float) -> float:
     if leg.entry_mark <= 0:

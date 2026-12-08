@@ -7,17 +7,21 @@ Phase 3 / P0-5 MVP：风险拒绝不推进 committed state；手续费净入权�
 from __future__ import annotations
 
 import copy
+import tempfile
 import unittest
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
 from conftest import SHARED_NOW as NOW
+from conftest import call_quote
 from conftest import put_quote as _put_quote
 
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from data.historical import HistoricalMarketBundle, bundle_from_cache, cache_from_bundle
+from deribit.orders_common import RebalanceResult
 from execution.live_state import LiveExecutionState
 from execution.strategy_state import (
     _fill_vwap_by_instrument,
@@ -35,27 +39,25 @@ from run_trade.executor import (
     _resolve_strategy_target,
 )
 from run_trade.session import _persist_live_state
-from strategy.lots import SyntheticExposureLot
+from strategy.lots import UsdLot
 from strategy.tail_engine.manager import _execute_strategy_target
 from strategy.tail_engine.paper import PaperBroker
 from strategy.wheel import ShortLeg, WheelConfig, WheelPhase, WheelState, run_wheel_day
 
 
-def _open_lot() -> SyntheticExposureLot:
-    return SyntheticExposureLot(
+def _open_lot() -> UsdLot:
+    """周 Call@90k ITM 卖出 1 BTC 换得的 90,000 USD（空 perp 9000 张）。"""
+    return UsdLot(
         lot_id="lot-abc",
-        source_put_symbol="BTC-260717-90000-P",
+        source_call_symbol="BTC-260717-90000-C",
         source_settlement_event_id="settle-1",
         option_contracts=1.0,
-        option_contract_size_btc=1.0,
-        synthetic_btc=1.0,
+        strike_usd=90_000.0,
+        usd_notional=90_000.0,
         perp_instrument="BTC-PERPETUAL",
-        perp_contracts_opened=10_000.0,
-        perp_reference_price=90_000.0,
-        basis_strike_usd=90_000.0,
+        perp_contracts_opened=-9_000.0,
         opened_at=datetime(2026, 7, 17, 8, 0, tzinfo=UTC),
-        remaining_synthetic_btc=1.0,
-        matched_short_call_btc=0.0,
+        remaining_usd=90_000.0,
         status="open",
     )
 
@@ -63,7 +65,7 @@ def _open_lot() -> SyntheticExposureLot:
 class LiveStateReconciliationTest(unittest.TestCase):
     def test_risk_rejection_leaves_strategy_state_untouched(self) -> None:
         date = pd.Timestamp("2026-07-10 09:00:00")
-        quote = _put_quote()
+        quote = call_quote()  # BTC 本位：全币账户首腿是备兑 Call
         snap = OptionChainSnapshot("test", "BTC", quote.timestamp, [quote])
         state = WheelState()
         cfg = WheelConfig(
@@ -160,8 +162,8 @@ class LiveStateReconciliationTest(unittest.TestCase):
     def test_restart_preserves_open_lot_via_committed_strategy(self) -> None:
         """有 committed strategy 时单日决策，lot 不被空状态重放清掉。"""
         st = WheelState(
-            phase=WheelPhase.LONG_PERP,
-            perp_contracts=10_000.0,
+            phase=WheelPhase.HOLD_USD,
+            perp_contracts=-9_000.0,
             basis_strike=90_000.0,
             lots=[_open_lot()],
         )
@@ -169,9 +171,9 @@ class LiveStateReconciliationTest(unittest.TestCase):
         live = LiveExecutionState(
             decision_date="2026-07-09",
             status="confirmed",
-            actual_positions={PERP_COL: 10_000.0},
+            actual_positions={PERP_COL: -9_000.0},
             strategy=blob,
-            phase="long_perp",
+            phase="hold_usd",
         )
         quote = OptionQuote(
             "BTC-260724-110000-C",
@@ -193,10 +195,11 @@ class LiveStateReconciliationTest(unittest.TestCase):
         )
         cache = {"snapshots": [snap], "underlying_close": uc}
 
+        import run_trade.executor as executor_mod
+
         with (
             patch("run_trade.executor.load_cache", return_value=cache),
             patch("run_trade.executor.run_step2", return_value=factor),
-            patch("run_trade.executor.run_step3") as mock_step3,
         ):
             target, phase, regime, proposed = _resolve_from_committed_strategy(
                 {"wheel": {"decision_hour_utc": 9}, "risk": {"strict": False}, "tail": {"enabled": False}},
@@ -204,11 +207,12 @@ class LiveStateReconciliationTest(unittest.TestCase):
                 decision_date="2026-07-10",
             )
 
-        mock_step3.assert_not_called()
+        # 硬伤审查 #8：执行路径不再有任何全量 mark 重放入口
+        self.assertFalse(hasattr(executor_mod, "run_step3"))
         proposed_st, _ = strategy_from_dict(proposed)
         self.assertEqual(len(proposed_st.lots), 1)
         self.assertEqual(proposed_st.lots[0].lot_id, "lot-abc")
-        self.assertAlmostEqual(proposed_st.lots[0].remaining_synthetic_btc, 1.0)
+        self.assertAlmostEqual(proposed_st.lots[0].remaining_usd, 90_000.0)
         self.assertIsInstance(target, dict)
         self.assertTrue(phase)
         self.assertEqual(regime, "normal")
@@ -350,37 +354,150 @@ class LiveStateReconciliationTest(unittest.TestCase):
         self.assertEqual(captured[0].strategy["lots"][0]["lot_id"], "lot-abc")
         self.assertEqual(captured[0].strategy_committed_at, "old")
 
-    def test_resolve_without_strategy_warns_and_mark_replays(self) -> None:
-        positions = pd.DataFrame(
-            {"BTC-260731-90000-P": [-1.0]},
-            index=pd.DatetimeIndex([pd.Timestamp("2026-07-10")]),
+    def _cold_start_env(self):
+        put = OptionQuote(
+            "BTC-260717-90000-P", "BTC", "20260717", 90_000, "P",
+            mark_price=0.02, mark_iv=0.6, delta=-0.25, index_price=100_000,
+            timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
         )
-        journal = [{"phase": "short_put", "regime": "volatile"}]
-        final_st = WheelState(
-            phase=WheelPhase.SHORT_PUT,
-            shorts=[ShortLeg(_put_quote(), 0.02, "weekly", "P", 1.0)],
+        wing = OptionQuote(
+            "BTC-260925-60000-P", "BTC", "20260925", 60_000, "P",
+            mark_price=0.004, mark_iv=0.7, delta=-0.05, index_price=100_000,
+            timestamp=put.timestamp,
         )
+        snap = OptionChainSnapshot("test", "BTC", put.timestamp, [put, wing])
+        uc = pd.DataFrame({"BTC": [100_000.0]}, index=pd.DatetimeIndex([pd.Timestamp("2026-07-10")]))
+        factor = pd.DataFrame({"iv_rank": [0.1], "atm_iv": [0.5], "regime": ["normal"]}, index=uc.index)
+        cache = {"snapshots": [snap], "underlying_close": uc}
+        cfg = {
+            "execution": {"one_decision_per_day": True},
+            "wheel": {"decision_hour_utc": 9},
+            "risk": {"strict": False},
+            "tail": {"enabled": False},
+        }
+        return put, wing, cache, factor, cfg
+
+    def test_cold_start_flat_account_is_single_day_from_empty_state(self) -> None:
+        """硬伤审查 #8：冷启动不再重放历史终态；空账户从空状态单日决策。"""
+        _put, _wing, cache, factor, cfg = self._cold_start_env()
         with (
             patch.object(LiveExecutionState, "load", return_value=None),
-            patch("run_trade.executor.run_step2"),
-            patch(
-                "run_trade.executor.run_step3",
-                return_value=(positions, journal, final_st, {}),
-            ) as mock_step3,
+            patch("run_trade.executor.load_cache", return_value=cache),
+            patch("run_trade.executor.run_step2", return_value=factor),
+            patch("run_trade.executor.propose_live_day", wraps=__import__(
+                "strategy.tail_engine.orchestrator", fromlist=["propose_live_day"],
+            ).propose_live_day) as propose,
         ):
-            target, phase, regime, proposed = _resolve_strategy_target(
-                {"execution": {"one_decision_per_day": True}},
-                execute=False,
-                actual=None,
-                decision_date="2026-07-10",
+            target, phase, _regime, proposed = _resolve_strategy_target(
+                cfg, execute=False, actual=None, decision_date="2026-07-10",
             )
-        mock_step3.assert_called_once()
-        self.assertEqual(phase, "short_put")
-        self.assertEqual(regime, "volatile")
-        self.assertAlmostEqual(target["BTC-260731-90000-P"], -1.0)
+        propose.assert_called_once()
+        start_state = propose.call_args.args[0]
+        self.assertEqual(start_state.shorts, [])
+        self.assertEqual(start_state.perp_contracts, 0.0)
+        self.assertEqual(target, {})  # iv_rank 0.1 < 门槛：空仓起步当日不开仓
+        self.assertEqual(phase, "cash")
         self.assertIsNotNone(proposed)
-        self.assertEqual(proposed["phase"], "short_put")
 
+    def test_cold_start_after_adopt_reconstructs_actual_positions(self) -> None:
+        """--adopt-state 之后（无 strategy）：以交易所实际仓位为起点，目标保留这些仓位。"""
+        put, wing, cache, factor, cfg = self._cold_start_env()
+        # BTC 本位：0.5 张 90k Put 只有 20,000 USD（空 perp 2000 张）覆盖——剩余部分
+        # 是裸 Put（下跌无界），P wing 仍被需要，因此 target 原样保留它
+        actual = {put.raw_symbol: -0.5, wing.raw_symbol: 0.5, PERP_COL: -2_000.0}
+        adopted = LiveExecutionState(
+            decision_date="2026-07-09", status="confirmed",
+            desired_positions=actual, actual_positions=actual, phase="adopted",
+        )
+        with (
+            patch.object(LiveExecutionState, "load", return_value=adopted),
+            patch("run_trade.executor.load_cache", return_value=cache),
+            patch("run_trade.executor.run_step2", return_value=factor),
+        ):
+            target, _phase, _regime, proposed = _resolve_strategy_target(
+                cfg, execute=False, actual=None, decision_date="2026-07-10",
+            )
+        self.assertAlmostEqual(target[put.raw_symbol], -0.5)
+        self.assertAlmostEqual(target[wing.raw_symbol], 0.5)
+        self.assertAlmostEqual(target[PERP_COL], -2_000.0)
+        st, wings = strategy_from_dict(proposed)
+        self.assertEqual([leg.quote.raw_symbol for leg in st.shorts], [put.raw_symbol])
+        self.assertIn("P", wings)
+        self.assertEqual(len(st.lots), 1, "空 perp 须带一个 USD lot（Put 覆盖来源）")
+        self.assertAlmostEqual(st.lots[0].remaining_usd, 20_000.0)
+
+    def test_cold_start_rejects_unrepresentable_positions(self) -> None:
+        """策略不认识的仓位不得被 diff 静默平掉：多头 perp（BTC 本位从不持有）/ 快照外合约直接拒绝。"""
+        from execution.strategy_state import strategy_from_positions
+
+        _put, _wing, cache, _factor, _cfg = self._cold_start_env()
+        snap = cache["snapshots"][0]
+        for actual in ({PERP_COL: 1_000.0}, {"BTC-261225-50000-P": 1.0}):
+            with self.assertRaises(RuntimeError):
+                strategy_from_positions(actual, snap=snap, spot=100_000.0, decision_date="2026-07-10")
+
+
+class DecisionTimeAndDeliveryTest(unittest.TestCase):
+    """硬伤审查 #6：运行时刻守卫 + 到期腿按交易所交割价结算。"""
+
+    def test_run_before_decision_hour_is_flagged(self) -> None:
+        from run_trade.executor import decision_time_check
+
+        cfg = {"wheel": {"decision_hour_utc": 9}}
+        early = decision_time_check(cfg, "2026-07-10", now=pd.Timestamp("2026-07-10 07:30", tz="UTC"))
+        self.assertIsNotNone(early)
+        self.assertIn("08:00", early)
+        self.assertIsNone(decision_time_check(cfg, "2026-07-10", now=pd.Timestamp("2026-07-10 09:05", tz="UTC")))
+
+    def _committed_with_expired_leg(self):
+        leg_quote = OptionQuote(
+            "BTC-260709-110000-C", "BTC", "20260709", 110_000, "C",
+            mark_price=0.01, delta=0.3, index_price=100_000,
+            timestamp=datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+        )
+        st = WheelState(phase=WheelPhase.SHORT_CALL, shorts=[ShortLeg(leg_quote, 0.01, "weekly", "C", 1.0)])
+        live = LiveExecutionState(
+            decision_date="2026-07-08", status="confirmed",
+            actual_positions={leg_quote.raw_symbol: -1.0}, strategy=strategy_to_dict(st, {}),
+        )
+        snap = OptionChainSnapshot("test", "BTC", datetime(2026, 7, 10, 9, 0, tzinfo=UTC), [_put_quote()])
+        uc = pd.DataFrame({"BTC": [100_000.0]}, index=pd.DatetimeIndex([pd.Timestamp("2026-07-10")]))
+        factor = pd.DataFrame({"iv_rank": [0.1], "atm_iv": [0.5], "regime": ["normal"]}, index=uc.index)
+        cfg = {"wheel": {"decision_hour_utc": 9}, "risk": {"strict": False}, "tail": {"enabled": False}}
+        return live, snap, uc, factor, cfg
+
+    def test_execute_refuses_when_expired_leg_has_no_delivery_price(self) -> None:
+        live, snap, uc, factor, cfg = self._committed_with_expired_leg()
+        cache = {"snapshots": [snap], "underlying_close": uc}  # 无 delivery_prices
+        with (
+            patch("run_trade.executor.load_cache", return_value=cache),
+            patch("run_trade.executor.run_step2", return_value=factor),self.assertRaises(RuntimeError) as ctx
+        ):
+            _resolve_from_committed_strategy(cfg, live_state=live, decision_date="2026-07-10", execute=True)
+        self.assertIn("交割价", str(ctx.exception))
+
+    def test_expired_leg_settles_at_its_own_expiry_delivery_price(self) -> None:
+        """漏跑一天：07-09 到期的腿必须用 07-09 交割价，而非 07-10 的价/spot。"""
+        live, snap, uc, factor, cfg = self._committed_with_expired_leg()
+        delivery = pd.Series(
+            [120_000.0, 80_000.0],
+            index=pd.DatetimeIndex([pd.Timestamp("2026-07-09"), pd.Timestamp("2026-07-10")]),
+        )
+        cache = {"snapshots": [snap], "underlying_close": uc, "delivery_prices": delivery}
+        with (
+            patch("run_trade.executor.load_cache", return_value=cache),
+            patch("run_trade.executor.run_step2", return_value=factor),
+            patch("run_trade.executor.propose_live_day", wraps=__import__(
+                "strategy.tail_engine.orchestrator", fromlist=["propose_live_day"],
+            ).propose_live_day) as propose,
+        ):
+            _target, _phase, _regime, proposed = _resolve_from_committed_strategy(
+                cfg, live_state=live, decision_date="2026-07-10", execute=True,
+            )
+        self.assertEqual(propose.call_args.kwargs["delivery_price"]["2026-07-09"], 120_000.0)
+        st, _ = strategy_from_dict(proposed)
+        # 120k 交割 → 110k call ITM → 卖币换 USD（空 perp）；若误用 07-10 的 80k 则 OTM、无 perp
+        self.assertLess(st.perp_contracts, 0.0)
 
 if __name__ == "__main__":
     unittest.main()
@@ -507,3 +624,170 @@ def _q16(symbol, exp, strike, otype, *, mark=0.02, delta=0.25, spot=100_000.0, t
         mark_price=mark, delta=delta, index_price=spot,
         timestamp=ts or NOW,
     )
+
+
+# ---- 执行各阶段异常的状态落盘（本轮缺陷修复）----
+
+
+_OPTION_FILL = {
+    "instrument": "BTC-260731-90000-P",
+    "action": "sell",
+    "order_id": "f-1",
+    "order_state": "filled",
+    "filled_amount": 1.0,
+    "average_price": 0.10,
+    "fee": 0.0,
+}
+
+
+class ExecutionExceptionDurabilityTest(unittest.TestCase):
+    """下单/成交后各阶段异常都必须落 partial 状态（含已收集 fills）。
+
+    旧实现只 ``except RuntimeError``：下单途中 KeyError/TypeError/ValueError
+    直接崩出、连 partial 状态都不存；reconcile/commit 在 try 之外，订单全部
+    成交后任何异常都让本轮 fills / 权利金现金流全部丢失，下次运行因本地
+    状态与交易所不一致被拒，只能 --adopt-state。
+    """
+
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.state_path = Path(self._dir.name) / "execution_state.json"
+
+    def _run(self, rebalancer, perp, **overrides) -> int:
+        """把 LiveExecutionState.load/save 重定向到 tmp 目录后跑 _execute_live_target。"""
+        kwargs = dict(
+            rebalancer=rebalancer,
+            perp=perp,
+            option_target={"BTC-260731-90000-P": -1.0},
+            perp_plan=None,
+            target={"BTC-260731-90000-P": -1.0},
+            actual={},
+            decision_date="2026-07-10",
+            phase="short_put",
+            regime="normal",
+        )
+        kwargs.update(overrides)
+        real_load, real_save = LiveExecutionState.load, LiveExecutionState.save
+        path = self.state_path
+
+        def _load(*_args, **_kwargs):
+            return real_load(path)
+
+        def _save(state, *_args, **_kwargs):
+            return real_save(state, path)
+
+        with (
+            patch.object(LiveExecutionState, "load", _load),
+            patch.object(LiveExecutionState, "save", _save),
+            patch("run_trade.executor._actual_positions", return_value={"BTC-260731-90000-P": -1.0}),
+        ):
+            return _execute_live_target(
+                {"execution": {"rebalance_threshold": 0.1}}, **kwargs,
+            )
+
+    def _saved(self) -> LiveExecutionState | None:
+        return LiveExecutionState.load(self.state_path)
+
+    def test_order_phase_keyerror_still_persists_partial(self) -> None:
+        class FakePerp:
+            pass
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                raise KeyError("boom")
+
+        result = self._run(FakeRebalancer(), FakePerp())
+
+        self.assertEqual(result, 1)
+        state = self._saved()
+        self.assertIsNotNone(state, "下单途中异常也必须落 partial 状态")
+        self.assertEqual(state.status, "partial")
+
+    def test_mid_rebalance_exception_recovers_fills_from_plan(self) -> None:
+        """execute_rebalance 中途抛出：已成交腿已原地写进传入的 option_plan，须取回落盘。"""
+
+        class FakePerp:
+            pass
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, *, plan, **kwargs):
+                plan.confirmed_order_ids.append("f-1")
+                plan.confirmed_orders.append(dict(_OPTION_FILL))
+                raise KeyError("mid-boom")
+
+        plan = RebalanceResult(
+            currency="BTC", equity_btc=1.0,
+            target_positions={"BTC-260731-90000-P": -1.0}, current_positions={},
+        )
+        result = self._run(FakeRebalancer(), FakePerp(), option_plan=plan)
+
+        self.assertEqual(result, 1)
+        state = self._saved()
+        self.assertEqual(state.status, "partial")
+        self.assertIn("f-1", state.order_ids)
+        self.assertTrue(
+            any(f.get("order_id") == "f-1" for f in state.fills),
+            "execute_rebalance 中途异常不得丢掉 plan 上已记录的期权成交",
+        )
+
+    def test_order_phase_keyerror_keeps_collected_fills(self) -> None:
+        class FakePerp:
+            def execute_plan(self, *args, **kwargs):
+                raise KeyError("perp-boom")
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                return type(
+                    "Result",
+                    (),
+                    {"confirmed_order_ids": ["f-1"], "confirmed_orders": [dict(_OPTION_FILL)],
+                     "executed": True},
+                )()
+
+        result = self._run(FakeRebalancer(), FakePerp(), perp_plan={"target_contracts": 5.0})
+
+        self.assertEqual(result, 1)
+        state = self._saved()
+        self.assertEqual(state.status, "partial")
+        self.assertTrue(
+            any(f.get("order_id") == "f-1" for f in state.fills),
+            "Perp 阶段异常不得丢掉已收集的期权 fills",
+        )
+
+    def test_reconcile_failure_after_match_still_persists_fills(self) -> None:
+        class FakePerp:
+            pass
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                return type(
+                    "Result",
+                    (),
+                    {"confirmed_order_ids": ["f-1"], "confirmed_orders": [dict(_OPTION_FILL)],
+                     "executed": True},
+                )()
+
+        proposed = {
+            "phase": "short_put",
+            "shorts": [],
+            "lots": [],
+            "wings": {},
+            "premium": {},
+            "perp_contracts": 0,
+            "basis_strike": 0,
+        }
+        with patch(
+            "run_trade.executor.reconcile_strategy_to_actual",
+            side_effect=ValueError("boom"),
+        ):
+            result = self._run(FakeRebalancer(), FakePerp(), proposed_strategy=proposed)
+
+        self.assertEqual(result, 1)
+        state = self._saved()
+        self.assertEqual(state.status, "partial")
+        self.assertTrue(
+            any(f.get("order_id") == "f-1" for f in state.fills),
+            "成交后 reconcile 失败不得丢掉本轮 fills（权利金现金流）",
+        )
+        self.assertIsNone(state.strategy, "reconcile 失败不得推进 strategy")

@@ -1,7 +1,16 @@
 """
-Wheel 收租引擎
+Wheel 收租引擎（BTC 本位）
 
-远期稳负债 + 短端刷现金流；集成笔记优先级功能（MM/IV档位/趋势/波动属性/捡尸体/下跌分批）。
+账户计价单位是 BTC，Wheel 在「币」与「USD」两种现金之间轮转（ADR btc-base-wheel）：
+
+    CASH（全币）──卖备兑 Call──▶ SHORT_CALL ──Call ITM：以 K 卖币──▶ HOLD_USD（空 perp）
+        ▲                                                              │
+        └────────Put ITM：用 USD 以 K_p 买回币──── SHORT_PUT ◀──卖有 USD 覆盖的 Put
+
+- Call 由手上的币覆盖（每张最多亏 <1 BTC），Put 由手上的 USD（空 perp 名义）覆盖；
+  默认不卖裸 Put（币本位下裸 Put 的 BTC 亏损 (K−S)/S 无界）。
+- 行权价只按 delta / 权利金前瞻选择，不锚定历史成本（basis 仅作展示）。
+- 集成笔记优先级功能（MM/IV档位/趋势/波动属性/捡尸体/下跌分批）。
 """
 
 from __future__ import annotations
@@ -22,6 +31,7 @@ from models.margin import (
     mm_utilization,
     size_short_leg,
 )
+from models.option_math import SettlementPrices, resolve_settlement_price
 from models.perp import (
     PERP_INSTRUMENT,
     InversePerpSpec,
@@ -32,10 +42,9 @@ from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.calendar import _premium, pick_sell_leg, pick_sell_leg_at_dte
 from strategy.lots import (
-    OPTION_CONTRACT_SIZE_BTC,
-    SyntheticExposureLot,
-    allocate_call_cover,
+    UsdLot,
     call_cover_capacity_btc,
+    put_cover_capacity_usd,
 )
 from strategy.premium_pool import PremiumPool
 from strategy.signals import (
@@ -55,10 +64,10 @@ logger = logging.getLogger(__name__)
 
 
 class WheelPhase(StrEnum):
-    CASH = "cash"
-    SHORT_PUT = "short_put"
-    LONG_PERP = "long_perp"
-    SHORT_CALL = "short_call"
+    CASH = "cash"              # 全币，无周 Call
+    SHORT_CALL = "short_call"  # 全币 + 周备兑 Call（等待以 K 卖币）
+    HOLD_USD = "hold_usd"      # 持 USD（空 perp），无周 Put
+    SHORT_PUT = "short_put"    # 持 USD + 周 Put（等待以 K_p 买回币）
 
 
 @dataclass
@@ -77,11 +86,13 @@ class ShortLeg:
 class WheelState:
     phase: WheelPhase = WheelPhase.CASH
     shorts: list[ShortLeg] = field(default_factory=list)
+    # 带符号 perp 张数；BTC 本位下只持空 perp（= 持有的 USD），<0。
     perp_contracts: float = 0.0
+    # 持 USD 部分的加权卖出价（展示用，不约束行权价——不锚定沉没成本）。
     basis_strike: float = 0.0
     premium: PremiumPool = field(default_factory=PremiumPool)
-    # Put 结算产生的合成敞口批次；Call 必须分配到具体 lot，合计不得超过剩余量。
-    lots: list[SyntheticExposureLot] = field(default_factory=list)
+    # Call 行权「以 K 卖币换 USD」的来源批次（USD 记账，仅来源/成本记录）。
+    lots: list[UsdLot] = field(default_factory=list)
 
 
 @dataclass
@@ -109,6 +120,8 @@ class WheelConfig:
     # 与实盘 reconciliation（option_fill_cashflow = gross - fee）对齐；None 保持
     # 历史毛额口径（旧测试/研究 yaml 兼容）。
     fees: FeeSchedule | None = None
+    # 是否允许卖超出 USD 覆盖的裸 Put（BTC 本位下亏损无界，默认禁止）。
+    allow_naked_puts: bool = False
 
 
 def _refresh_short_quotes(
@@ -138,10 +151,11 @@ def _has_leg(st: WheelState, option_type: str, tenor: str) -> bool:
 
 
 def sync_phase(st: WheelState) -> None:
-    if st.perp_contracts > 0:
-        st.phase = WheelPhase.SHORT_CALL if _weekly_leg(st, "C") else WheelPhase.LONG_PERP
-    elif _weekly_leg(st, "P"):
-        st.phase = WheelPhase.SHORT_PUT
+    """相位由持仓推导：持 USD（空 perp）看周 Put，全币看周 Call。"""
+    if st.perp_contracts < 0:
+        st.phase = WheelPhase.SHORT_PUT if _weekly_leg(st, "P") else WheelPhase.HOLD_USD
+    elif _weekly_leg(st, "C"):
+        st.phase = WheelPhase.SHORT_CALL
     else:
         st.phase = WheelPhase.CASH
 
@@ -179,6 +193,11 @@ def _trim_wind_legs(
     *,
     fees: FeeSchedule | None = None,
 ) -> list[str]:
+    """急剧波动 + 单边趋势：买回逆风方向的非主腿（主周腿是 Wheel 换仓腿，保留）。
+
+    BTC 本位下两侧都有覆盖（Call←币、Put←USD），逆风规则对称：上涨平非主 Call，
+    下跌平非主 Put。
+    """
     if regime != "volatile" or trend == "range":
         return []
     logs: list[str] = []
@@ -186,10 +205,10 @@ def _trim_wind_legs(
     wc = _weekly_leg(st, "C")
     for leg in list(st.shorts):
         # 审计 E2：快照缺腿时回退 leg.quote.mark（与 _check_daily_take_profit 对称），
-        # 避免 REST 缺口 + 上涨趋势时漏平裸/亏 Call。
+        # 避免 REST 缺口 + 上涨趋势时漏平亏损 Call。
         cur = _quote_from_snap(snap, leg.quote.raw_symbol)
         mark = cur.mark if cur is not None else leg.quote.mark
-        if trend == "up" and leg.option_type == "C" and not (leg is wc and st.perp_contracts > 0):
+        if trend == "up" and leg.option_type == "C" and leg is not wc:
             cost = mark * leg.contracts + (fees.option_trade_fee_btc(mark, leg.contracts, ds) if fees else 0.0)
             st.premium.force_debit(cost, f"趋势平 Call {leg.quote.raw_symbol}", ds)
             actions.append(StrategyAction(
@@ -262,9 +281,6 @@ def _open_short(
         exit_policy_id=exit_policy_id,
         take_profit_pct=take_profit_pct,
     ))
-    # Covered Call：把名义分配到 synthetic lot（无 lot 时仅靠 capacity 上限约束）
-    if option_type == "C" and contracts > 0 and st.lots:
-        allocate_call_cover(st.lots, contracts * OPTION_CONTRACT_SIZE_BTC)
     st.premium.credit(prem_net, f"卖 {tag} {option_type} {quote.raw_symbol}", ds)
     actions.append(StrategyAction(
         date=ds,
@@ -290,28 +306,33 @@ def _open_short(
     d = quote.delta or 0
     return (
         f"卖 {option_type} {quote.raw_symbol}（{tag} DTE={quote.dte}）"
-        f" ×{contracts:.0f} 张，Δ≈{abs(d):.0%}，权利金 ≈{prem_net:.4f} BTC（毛 {prem_gross:.4f}）"
+        f" ×{contracts:.2f} 张，Δ≈{abs(d):.0%}，权利金 ≈{prem_net:.4f} BTC（毛 {prem_gross:.4f}）"
     )
 
 
 def _sell_candidates(phase: WheelPhase, regime: str, trend: str) -> list[tuple[str, str]]:
+    """候选腿（BTC 本位）：全币卖 Call、持 USD 卖 Put；急剧波动时加日权与另一侧。
+
+    另一侧的腿同样要有覆盖（全币时没有 USD → Put 容量为 0 自然跳过；持 USD 且仍有
+    余币时可卖 Call），由 _contracts_within_cover 把关。
+    """
     if regime != "volatile":
         cands: list[tuple[str, str]] = []
         if phase == WheelPhase.CASH:
-            cands.append(("P", "weekly"))
-        if phase == WheelPhase.LONG_PERP:
             cands.append(("C", "weekly"))
+        if phase == WheelPhase.HOLD_USD:
+            cands.append(("P", "weekly"))
         return cands
 
     cands = []
     if phase == WheelPhase.CASH:
-        cands = [("P", "weekly"), ("C", "weekly"), ("P", "daily"), ("C", "daily")]
-    elif phase == WheelPhase.SHORT_PUT:
-        cands = [("P", "daily"), ("C", "weekly"), ("C", "daily")]
-    elif phase == WheelPhase.LONG_PERP:
-        cands = [("C", "weekly"), ("C", "daily"), ("P", "weekly"), ("P", "daily")]
+        cands = [("C", "weekly"), ("P", "weekly"), ("C", "daily"), ("P", "daily")]
     elif phase == WheelPhase.SHORT_CALL:
         cands = [("C", "daily"), ("P", "weekly"), ("P", "daily")]
+    elif phase == WheelPhase.HOLD_USD:
+        cands = [("P", "weekly"), ("P", "daily"), ("C", "weekly"), ("C", "daily")]
+    elif phase == WheelPhase.SHORT_PUT:
+        cands = [("P", "daily"), ("C", "weekly"), ("C", "daily")]
 
     if trend == "up":
         cands = [(o, t) for o, t in cands if o != "C"]
@@ -423,34 +444,32 @@ def _filter_by_premium(
     return _premium(quote) >= min_premium
 
 
-def _covered_call_below_basis(
-    st: WheelState,
-    option_type: str,
-    quote: OptionQuote,
-) -> bool:
-    """备兑约束：持有多头 Perp 时卖 Call，行权价不得低于接货成本 basis_strike，
-    否则把上行封顶在成本之下（锁定亏损区间）。日权/周期权同样适用。"""
-    return (
-        option_type == "C"
-        and st.perp_contracts > 0
-        and quote.strike < st.basis_strike
-    )
+def _cover_capacity_contracts(context: _SellContext, option_type: str, quote: OptionQuote) -> float:
+    """BTC 本位覆盖上限（张）：Call ≤ 余币，Put ≤ 余 USD / 行权价。
 
-
-def _call_contracts_within_cover(context: _SellContext, contracts: float) -> float:
-    """数量守恒：未 wing 的 short Call 合计不得超过 synthetic/perp cover。
-
-    IV multiplier 只能在可分配 cover 内缩小，不能把 covered 放大成裸空。
-    审计 E4/F1：perp=0 时旧门控 `if perp>0` 整段跳过 → 裸卖 Call；且该 Call
-    因无 lot 永不进 matched，后续 Put takeover 建 lot 后 capacity 仍看不见它。
+    允许裸 Put（allow_naked_puts）时 Put 不受 USD 约束，只受压力预算约束。
     """
     st = context.state
-    if st.perp_contracts <= 0:
+    if option_type == "C":
+        return call_cover_capacity_btc(
+            st.shorts, st.perp_contracts, context.margin.sizing_equity_btc,
+            context.spot, context.perp_spec,
+        )
+    if context.config.allow_naked_puts:
+        return float("inf")
+    if quote.strike <= 0:
         return 0.0
-    capacity = call_cover_capacity_btc(
-        st.lots, st.shorts, st.perp_contracts, context.spot, context.perp_spec,
-    )
-    contracts = min(contracts, capacity)
+    return put_cover_capacity_usd(st.shorts, st.perp_contracts, context.perp_spec) / quote.strike
+
+
+def _contracts_within_cover(
+    context: _SellContext,
+    option_type: str,
+    quote: OptionQuote,
+    contracts: float,
+) -> float:
+    """数量守恒：IV multiplier 只能在覆盖内放大，不能把有覆盖的腿放大成裸卖。"""
+    contracts = min(contracts, _cover_capacity_contracts(context, option_type, quote))
     return 0.0 if contracts < context.margin.min_contracts else contracts
 
 
@@ -458,20 +477,21 @@ def _skip_log_for_leg(
     context: _SellContext,
     option_type: str,
     tenor: str,
+    quote: OptionQuote,
 ) -> str:
-    """contracts <= 0 时的跳过日志：Call 归因 cover 耗尽，Put 归因 MM 上限。"""
-    st = context.state
+    """contracts <= 0 时的跳过日志：覆盖耗尽优先归因，否则归因压力预算。"""
+    if _cover_capacity_contracts(context, option_type, quote) < context.margin.min_contracts:
+        what = "余币" if option_type == "C" else "USD 覆盖"
+        return f"跳过卖 {option_type} {tenor}：无剩余{what}"
     _, utilization, limit = portfolio_margin_btc(
-        st,
+        context.state,
         context.spot,
         context.tail,
         context.tail_contracts,
         context.config,
         context.regime,
     )
-    if option_type == "C":
-        return f"跳过卖 {option_type} {tenor}：无剩余 synthetic cover"
-    return f"跳过卖 {option_type} {tenor}：MM 上限 ({utilization:.0%}/{limit:.0%})"
+    return f"跳过卖 {option_type} {tenor}：压力预算上限 ({utilization:.0%}/{limit:.0%})"
 
 
 def _open_candidate_leg(
@@ -532,14 +552,12 @@ def _sell_regular_candidates(context: _SellContext) -> list[str]:
         )
         if not _filter_by_premium(quote, context.min_premium, mode=context.sell_mode):
             continue
-        if _covered_call_below_basis(st, option_type, quote):
-            continue
 
-        contracts = _candidate_size(context, quote)
-        if option_type == "C":
-            contracts = _call_contracts_within_cover(context, contracts)
+        contracts = _contracts_within_cover(
+            context, option_type, quote, _candidate_size(context, quote),
+        )
         if contracts <= 0:
-            logs.append(_skip_log_for_leg(context, option_type, tenor))
+            logs.append(_skip_log_for_leg(context, option_type, tenor, quote))
             continue
         logs.append(_open_candidate_leg(context, quote, tenor, option_type, contracts))
     return logs
@@ -549,9 +567,16 @@ def _sell_drawdown_candidates(
     context: _SellContext,
     price_history: pd.Series | None,
 ) -> list[str]:
+    """下跌分批卖 Put（BTC 本位：只用手上的 USD 分批买回币）。
+
+    与常规腿同一套趋势过滤：急剧波动 + 下跌趋势当天 _trim_wind_legs 刚买回逆风
+    Put，这里不得再卖新 Put（旧实现同日「止损买回 → 再卖」白付两边价差）。
+    """
     logs: list[str] = []
     cfg = context.config
     st = context.state
+    if not _filter_by_trend([("P", "daily")], context.trend, regime=context.regime):
+        return logs
     for target_dte in _drawdown_dtes(price_history, context.spot, st, cfg.daily_max_dte):
         quote = pick_sell_leg_at_dte(
             context.snapshot.quotes,
@@ -566,7 +591,10 @@ def _sell_drawdown_candidates(
         )
         if quote is None:
             continue
-        contracts = _candidate_size(context, quote, multiplier=cfg.drawdown_size_multiplier)
+        contracts = _contracts_within_cover(
+            context, "P", quote,
+            _candidate_size(context, quote, multiplier=cfg.drawdown_size_multiplier),
+        )
         if contracts <= 0:
             continue
         tenor = "daily" if target_dte <= cfg.daily_max_dte else "weekly"
@@ -616,7 +644,7 @@ def run_wheel_day(
     price_history: pd.Series | None = None,
     atm_iv: float | None = None,
     return_actions: bool = False,
-    delivery_price: float | None = None,
+    delivery_price: SettlementPrices = None,
 ) -> (
     tuple[WheelState, dict[str, float], list[str]]
     | tuple[WheelState, dict[str, float], list[str], list[StrategyAction]]
@@ -642,8 +670,9 @@ def run_wheel_day(
 
     # 结算价优先用交易所交割价（delivery_price）；缺省回落当日决策 spot。
     # 两条路径（回测 engine 用 delivery，wheel 曾用 spot）价差可翻转 ITM/OTM（P1-11）。
-    settle_spot = float(delivery_price) if delivery_price is not None and delivery_price > 0 else spot
-    logs.extend(_settle_expired_legs(st, date, settle_spot, cfg, spec, ds, actions))
+    # Mapping 形态（实盘交割价表）按各腿到期日逐腿取价（硬伤审查 #6）。
+    settle_spot, _exact = resolve_settlement_price(ds.replace("-", ""), delivery_price, spot)
+    logs.extend(_settle_expired_legs(st, date, settle_spot, cfg, spec, ds, actions, delivery_price))
     sync_phase(st)
 
     logs.extend(_check_daily_take_profit(st, snap, cfg, regime, ds, carcass, actions))
@@ -710,4 +739,5 @@ def wheel_config_from_dict(cfg: dict) -> WheelConfig:
         max_entry_spread_pct=w.get("max_entry_spread_pct", 0.15),
         margin=margin_config_from_dict(cfg),
         fees=FeeSchedule.from_config(cfg),
+        allow_naked_puts=bool(w.get("allow_naked_puts", False)),
     )

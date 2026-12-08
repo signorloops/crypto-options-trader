@@ -11,7 +11,8 @@ import pandas as pd
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary
-from models.option_math import DEFAULT_DECISION_HOUR_UTC
+from backtest.engine import NavTracker
+from models.option_math import DEFAULT_DECISION_HOUR_UTC, SettlementPrices
 from models.symbols import OptionChainSnapshot, OptionQuote
 from risk.limits import RiskManager
 from strategy.actions import StrategyAction
@@ -175,12 +176,21 @@ def propose_live_day(
     paper: PaperBroker | None = None,
     risk: RiskManager | None = None,
     premium_cursor: int = 0,
-    delivery_price: float | None = None,
+    delivery_price: SettlementPrices = None,
+    sizing_equity_btc: float | None = None,
 ) -> ProposeLiveDayResult:
-    """从 committed WheelState 推进单日目标（P0-5 实盘路径）。"""
+    """从 committed WheelState 推进单日目标（P0-5 实盘路径）。
+
+    sizing_equity_btc：研究路径由 NavTracker 传入当日决策前 NAV（硬伤审查 #9），
+    定仓 / 风险预算 / 每腿目标名义均按它计算；None 时用 account.equity_btc
+    （实盘 session 已把它覆盖为 API 实时权益）。
+    """
     wcfg = wheel_config_from_dict(cfg)
+    if sizing_equity_btc is not None and wcfg.margin is not None:
+        wcfg.margin.dynamic_equity_btc = float(sizing_equity_btc)
     tcfg = _tail_config(cfg)
-    opt_size = wcfg.margin.contracts_per_leg if wcfg.margin else 1.0
+    # 每腿目标名义随（当日）权益缩放（硬伤审查 #1）；leg_notional_pct=0 时回落绝对张数
+    opt_size = wcfg.margin.leg_target_contracts() if wcfg.margin else 1.0
     decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
     ds = str(pd.Timestamp(date).date())
     exec_book = exec_book if exec_book is not None else PositionBook()
@@ -263,7 +273,7 @@ def propose_live_day(
             tail_result.wings, wings_snapshot, execution.decisions, date, cfg,
         )
 
-    equity_btc = wcfg.margin.equity_btc if wcfg.margin else 1.0
+    equity_btc = wcfg.margin.sizing_equity_btc if wcfg.margin else 1.0
     journal_row = _journal_record(
         ds=ds,
         st=st,
@@ -321,7 +331,17 @@ def simulate_wheel_with_tail(
     return_ledger: bool = False,
     return_state: bool = False,
     delivery_prices: pd.Series | None = None,
+    funding_rates_8h: pd.Series | None = None,
+    track_nav: bool = True,
+    price_history: pd.Series | None = None,
 ):
+    """逐日推进 Wheel + 尾部套保，产出目标仓位矩阵与 journal。
+
+    track_nav=True（默认）：NavTracker 与模拟同步记账，每日按决策前 NAV 定仓
+    （硬伤审查 #9：亏损路径不得按初始权益满额开仓）。False = 旧静态权益口径。
+    price_history：比 underlying_close 更长的收盘序列（walk-forward warm-up），
+    趋势/波动回看取其中截至当日的部分；缺省用 underlying_close 自身。
+    """
     col = underlying_close.columns[0]
     # 日频决策时刻：Deribit 08:00 UTC 交割之后（默认 09:00），到期腿在决策时
     # 已由交易所完成现金交割；早于 08:00 的决策时刻会把当日到期腿误判为未到期。
@@ -338,6 +358,16 @@ def simulate_wheel_with_tail(
     paper = PaperBroker()
     risk = RiskManager(strict=cfg.get("risk", {}).get("strict", True))
     premium_cursor = 0
+    tracker = (
+        NavTracker(
+            cfg,
+            raw_spot=underlying_close[col],
+            delivery_prices=delivery_prices,
+            funding_rates_8h=funding_rates_8h,
+            snapshots=snapshots,
+        )
+        if track_nav else None
+    )
 
     for i, date in enumerate(underlying_close.index):
         snap, _ts = resolve_decision_snapshot(
@@ -350,11 +380,16 @@ def simulate_wheel_with_tail(
         atm_value = _series_value(iv_series, date, None)
         atm_iv = float(atm_value) if atm_value is not None else None
         regime = str(_series_value(regime_series, date, "normal"))
-        price_hist = underlying_close[col].iloc[: i + 1]
+        price_hist = (
+            price_history.loc[:date] if price_history is not None
+            else underlying_close[col].iloc[: i + 1]
+        )
 
         day_delivery: float | None = None
         if delivery_prices is not None and date in delivery_prices.index:
             day_delivery = float(delivery_prices.loc[date])
+
+        sizing_equity = tracker.mark_to_market(date, snap, spot) if tracker is not None else None
 
         day = propose_live_day(
             st,
@@ -373,7 +408,10 @@ def simulate_wheel_with_tail(
             risk=risk,
             premium_cursor=premium_cursor,
             delivery_price=day_delivery,
+            sizing_equity_btc=sizing_equity,
         )
+        if tracker is not None:
+            tracker.apply_target(day.target_positions)
         st = day.state
         wings = day.wings
         premium_cursor = day.premium_cursor

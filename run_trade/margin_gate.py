@@ -1,6 +1,15 @@
-"""实盘保证金投影闸门。
+"""实盘下单前的风险闸门。
 
-从原 run_trade.py 原样迁出（含审计注释）。
+两道独立检查（2026-12 硬伤审查 #1，ADR D-6）：
+
+1. 压力损失预算——本地持有期崩盘情景损失 / 权益 ≤ 策略容许上限
+   （max(new_risk_limit, emergency_reduce_limit)，与 size_short_leg 的 cap 一致：
+   策略本身负责 new_risk 门控，此处是对模型/状态漂移的兜底）。
+2. 交易所保证金可行性——Deribit simulate_portfolio 维持保证金 / 权益 ≤
+   margin.exchange_mm_limit。API 不可用 / 非空组合返回 ≤0 → fail-closed。
+
+任一不过 → 仅当目标是「净减仓」（每条腿只减不加、不拆多头保护翼、不跨零反手）
+时放行（P1-12：账户不得卡在风险状态）。
 """
 
 from __future__ import annotations
@@ -9,12 +18,65 @@ import logging
 
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
-from deribit.portfolio_margin import portfolio_mm_btc, simulate_portfolio_mm
+from deribit.portfolio_margin import PortfolioRisk, portfolio_risk_btc, simulate_portfolio_mm
 from execution.strategy_state import strategy_from_dict
+from models.instruments import PERP_COL
 from models.margin import ShortLegRef, margin_config_from_dict
-from models.symbols import OptionQuote
+from strategy.tail_engine.state import _primary_wing
 
 logger = logging.getLogger(__name__)
+
+
+def _target_risk(
+    cfg: dict,
+    *,
+    rebalancer: OptionsRebalancer,
+    perp: PerpExecutor,
+    target: dict[str, float],
+    strategy: dict | None,
+    spot: float | None,
+) -> PortfolioRisk:
+    """目标组合的压力损失（有 strategy 上下文时）+ 交易所 MM。"""
+    if not strategy or spot is None:
+        exchange = simulate_portfolio_mm(rebalancer.rest, rebalancer.currency, target, spec=perp.spec)
+        return PortfolioRisk(stress_btc=0.0, exchange_mm_btc=exchange)
+    st, wings = strategy_from_dict(strategy)
+    tail, tail_contracts, extra = _primary_wing(wings)
+    return portfolio_risk_btc(
+        [ShortLegRef(quote=leg.quote, contracts=leg.contracts) for leg in st.shorts],
+        target,
+        spot=float(spot),
+        tail=tail,
+        tail_contracts=tail_contracts,
+        extra_longs=extra,
+        spec=perp.spec,
+        mc=margin_config_from_dict(cfg),
+        rest=rebalancer.rest,
+        currency=rebalancer.currency,
+    )
+
+
+def _only_reduces_risk(current: dict[str, float], target: dict[str, float]) -> bool:
+    """净减仓判定：遍历 current ∪ target（目标里新开的合约也要查）。
+
+    多头期权（current>0 且非 PERP_COL）的减少 = 拆保护翼，不算降风险；
+    Perp 多空减仓仍视作降风险。
+    """
+
+    def _leg_only_reduces(sym: str) -> bool:
+        cur = float(current.get(sym, 0.0))
+        tgt = float(target.get(sym, 0.0))
+        if sym not in current:
+            return abs(tgt) <= 1e-9  # 新符号：必须为 0 才不算加仓
+        if abs(tgt) > abs(cur) + 1e-9:
+            return False  # 加仓
+        if abs(tgt) > 1e-9 and (cur > 0) != (tgt > 0):
+            return False  # 跨零反手不算减仓
+        return not (cur > 1e-9 and sym != PERP_COL and abs(tgt) < abs(cur) - 1e-9)
+
+    return all(_leg_only_reduces(sym) for sym in set(current) | set(target)) and any(
+        abs(float(target.get(sym, 0.0))) < abs(float(cur)) - 1e-9 for sym, cur in current.items()
+    )
 
 
 def _projected_margin_allowed(
@@ -30,91 +92,51 @@ def _projected_margin_allowed(
     strategy: dict | None = None,
     spot: float | None = None,
 ) -> bool:
-    """下单前的 MM 闸门。
-
-    strategy+spot 提供时（审计 #9）：走 portfolio_mm_btc——本地 span 模型
-    与交易所 simulate_portfolio 双算，分歧超 pm_divergence_tolerance 时
-    fail-closed 取保守上界。此前该防线只在 --account 展示路径生效，
-    下单那一刻本地模型（定仓依据）与交易所 PM 的分歧永远不被发现。
-    """
+    """下单前闸门：压力损失预算 + 交易所保证金可行性，见模块 docstring。"""
     if summary is None:
         return True
 
-    shorts: list[ShortLegRef] = []
-    tail: OptionQuote | None = None
-    tail_contracts = 0.0
-    if strategy and spot is not None:
-        st, wings = strategy_from_dict(strategy)
-        shorts = [ShortLegRef(quote=leg.quote, contracts=leg.contracts) for leg in st.shorts]
-        # 主 wing（对冲腿）取第一个非零方向
-        for _side, (quote, qty) in wings.items():
-            if abs(qty) > 1e-9:
-                tail, tail_contracts = quote, qty
-                break
-
-    projected_mm: float | None
-    if shorts or (tail is not None):
-        projected_mm, source = portfolio_mm_btc(
-            shorts,
-            target,
-            spot=float(spot),
-            tail=tail,
-            tail_contracts=tail_contracts,
-            spec=perp.spec,
-            mc=margin_config_from_dict(cfg),
-            rest=rebalancer.rest,
-            currency=rebalancer.currency,
-        )
-        if source == "pm_divergence_conservative":
-            logger.warning(
-                "本地 MM 模型与交易所 API 分歧超容差，已取保守上界（审计 #9 接线）"
-            )
-    else:
-        projected_mm = simulate_portfolio_mm(
-            rebalancer.rest,
-            rebalancer.currency,
-            target,
-            spec=perp.spec,
-        )
-    if projected_mm is None:
-        message = "无法取得 Deribit 目标组合 projected maintenance margin"
+    def _fail_closed(message: str) -> bool:
         if execute:
             logger.warning(f"{message}，拒绝执行")
             return False
         logger.warning(f"警告: {message}")
         return True
 
+    risk = _target_risk(cfg, rebalancer=rebalancer, perp=perp, target=target, strategy=strategy, spot=spot)
+    if risk.exchange_mm_btc is None:
+        return _fail_closed("无法取得 Deribit 目标组合 projected maintenance margin")
     # 非空组合却返回 <=0：API 异常（rate-limit 截断 / simulated_positions 未识别 / 接口 bug），
     # 不得放行（审计 D5）——否则真实高 MM 组合越过上限被静默执行。
     target_has_positions = any(abs(float(v)) > 1e-9 for v in target.values())
-    if target_has_positions and projected_mm <= 0:
-        message = "目标组合非空但 projected MM<=0（疑似 API 异常）"
-        if execute:
-            logger.warning(f"{message}，拒绝执行")
-            return False
-        logger.warning(f"警告: {message}")
-        return True
+    if target_has_positions and risk.exchange_mm_btc <= 0:
+        return _fail_closed("目标组合非空但 projected MM<=0（疑似 API 异常）")
 
+    mc = margin_config_from_dict(cfg)
     equity = float(summary["equity"])
-    limit = margin_config_from_dict(cfg).max_mm_pct_for(regime)
-    projected_pct = projected_mm / equity if equity > 0 else float("inf")
-    logger.info(f"目标组合 MM: {projected_mm:.6f} BTC ({projected_pct:.1%} / 上限 {limit:.0%})")
-    if projected_pct <= limit:
+
+    def _pct(value: float) -> float:
+        return value / equity if equity > 0 else float("inf")
+
+    stress_limit = mc.effective_mm_cap_for(regime)
+    mm_limit = mc.exchange_mm_limit
+    stress_pct = _pct(risk.stress_btc) if risk.stress_btc > 0 else 0.0
+    mm_pct = _pct(risk.exchange_mm_btc) if risk.exchange_mm_btc > 0 else 0.0
+    logger.info(
+        f"目标组合 压力损失: {risk.stress_btc:.6f} BTC ({stress_pct:.1%} / 上限 {stress_limit:.0%})；"
+        f"交易所 MM: {risk.exchange_mm_btc:.6f} BTC ({mm_pct:.1%} / 上限 {mm_limit:.0%})"
+    )
+    breaches = []
+    if stress_pct > stress_limit + 1e-12:
+        breaches.append("压力损失超预算")
+    if mm_pct > mm_limit + 1e-12:
+        breaches.append("交易所维持保证金超上限")
+    if not breaches:
         return True
 
-    # 净减仓调仓（每个 symbol |target| ≤ |current| 且至少一个严格减小）降风险，
-    # 即使目标组合 MM 仍超 new_risk 上限也应放行——否则账户卡在风险状态（P1-12）。
-    if current:
-        reduces_risk = all(
-            abs(float(target.get(sym, 0.0))) <= abs(float(cur)) + 1e-9
-            for sym, cur in current.items()
-        ) and any(
-            abs(float(target.get(sym, 0.0))) < abs(float(cur)) - 1e-9
-            for sym, cur in current.items()
-        )
-        if reduces_risk:
-            logger.info("目标组合为净减仓（降风险），越过 new_risk 上限放行")
-            return True
+    if current and _only_reduces_risk(current, target):
+        logger.info(f"目标组合为净减仓（降风险），越过上限放行：{'；'.join(breaches)}")
+        return True
 
-    logger.warning("目标组合超过真实账户 MM 上限，拒绝执行")
+    logger.warning(f"目标组合{'；'.join(breaches)}，拒绝执行")
     return False

@@ -1,4 +1,9 @@
-"""回测绩效：双计价 NAV、benchmark、smoke 标签。"""
+"""回测绩效：双计价 NAV、benchmark、smoke 标签。
+
+理论审查 #8：卖波动策略收益负偏，日收益 5% 分位（VaR，字段 tail_loss_*）与 Sharpe
+都会系统性低估尾部。报告同时给出 ES（期望损失，分位以下的条件均值）、最差单日与
+偏度——比较两个卖方策略时应先看 ES / 最差日 / 最大回撤，而不是 Sharpe。
+"""
 
 from __future__ import annotations
 
@@ -16,7 +21,7 @@ class PerformanceReport:
     cagr_usd: float
     max_drawdown_btc: float
     max_drawdown_usd: float
-    tail_loss_btc: float
+    tail_loss_btc: float           # 日收益 5% 分位（VaR），负数
     tail_loss_usd: float
     sharpe_btc: float
     total_return_btc: float
@@ -24,6 +29,17 @@ class PerformanceReport:
     buy_hold_cagr_btc: float
     buy_hold_cagr_usd: float
     buy_hold_max_drawdown_usd: float
+    es_5_btc: float = 0.0          # 日收益最差 5% 的均值（ES / CVaR），负数
+    es_1_btc: float = 0.0
+    es_5_usd: float = 0.0
+    worst_day_btc: float = 0.0
+    skew_btc: float = 0.0
+
+    @property
+    def calmar_btc(self) -> float:
+        """CAGR / |最大回撤|（BTC）；无回撤时为 0（避免除零的无穷大）。"""
+        dd = abs(self.max_drawdown_btc)
+        return self.cagr_btc / dd if dd > 1e-12 else 0.0
 
     def as_dict(self) -> dict:
         return {
@@ -41,6 +57,12 @@ class PerformanceReport:
             "buy_hold_cagr_btc": self.buy_hold_cagr_btc,
             "buy_hold_cagr_usd": self.buy_hold_cagr_usd,
             "buy_hold_max_drawdown_usd": self.buy_hold_max_drawdown_usd,
+            "es_5_btc": self.es_5_btc,
+            "es_1_btc": self.es_1_btc,
+            "es_5_usd": self.es_5_usd,
+            "worst_day_btc": self.worst_day_btc,
+            "skew_btc": self.skew_btc,
+            "calmar_btc": self.calmar_btc,
         }
 
 
@@ -75,6 +97,28 @@ def _tail_loss(returns: pd.Series, quantile: float = 0.05) -> float:
     if clean.empty:
         return 0.0
     return float(clean.quantile(quantile))
+
+
+def _expected_shortfall(returns: pd.Series, quantile: float = 0.05) -> float:
+    """ES：不高于 quantile 分位的日收益的均值（负数表示亏损）。"""
+    clean = returns.dropna()
+    if clean.empty:
+        return 0.0
+    cutoff = clean.quantile(quantile)
+    tail = clean[clean <= cutoff]
+    return float(tail.mean()) if len(tail) else float(cutoff)
+
+
+def _worst_day(returns: pd.Series) -> float:
+    clean = returns.dropna()
+    return float(clean.min()) if len(clean) else 0.0
+
+
+def _skew(returns: pd.Series) -> float:
+    clean = returns.dropna()
+    if len(clean) < 3 or clean.std() <= 0:
+        return 0.0
+    return float(clean.skew())
 
 
 def _sharpe(returns: pd.Series, *, periods_per_year: float = 365.0) -> float:
@@ -175,4 +219,9 @@ def build_performance_report(
         buy_hold_cagr_btc=_cagr(bh["equity_btc"]) if len(bh) else 0.0,
         buy_hold_cagr_usd=_cagr(bh["equity_usd"]) if len(bh) else 0.0,
         buy_hold_max_drawdown_usd=_max_drawdown(bh["equity_usd"]) if len(bh) else 0.0,
+        es_5_btc=_expected_shortfall(ret_btc, 0.05),
+        es_1_btc=_expected_shortfall(ret_btc, 0.01),
+        es_5_usd=_expected_shortfall(ret_usd, 0.05),
+        worst_day_btc=_worst_day(ret_btc),
+        skew_btc=_skew(ret_btc),
     )

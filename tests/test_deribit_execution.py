@@ -10,7 +10,7 @@ from conftest import FakeDeribitRest, make_rebalancer
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import (
-    portfolio_mm_btc,
+    portfolio_risk_btc,
     positions_to_deribit,
     simulate_portfolio_mm,
 )
@@ -86,7 +86,8 @@ class DeribitExecutionTest(unittest.TestCase):
         self.assertAlmostEqual(result["confirmed_contracts"], 5.0)
 
     def test_portfolio_margin_fallback_imports_estimator(self) -> None:
-        self.assertEqual(portfolio_mm_btc([], {}, spot=100_000), (0.0, "scenario_span"))
+        risk = portfolio_risk_btc([], {}, spot=100_000)
+        self.assertEqual((risk.stress_btc, risk.exchange_mm_btc), (0.0, None))
 
     def test_deribit_rest_signs_the_exact_get_uri(self) -> None:
         class FakeResponse:
@@ -346,6 +347,68 @@ class DeribitExecutionTest(unittest.TestCase):
                 poll_interval_seconds=0.0,
             )
 
+    def test_immediate_cancel_with_partial_fill_raises_not_confirmed(self) -> None:
+        # 初始响应即终态 cancelled 且 filled_amount>0（市价单部分成交后剩余被撤 /
+        # MMP 撤单）：真实成交已落地，必须以 partial_fill 交给调用方记录，
+        # 而非裸 RuntimeError（权利金/entry_mark 漏记、开仓腿被误判 ABORTED）。
+        from execution.orders import OrderNotConfirmed
+
+        class FakeRest:
+            def private_get(self, method, params):
+                raise RuntimeError(method)
+
+        with self.assertRaises(OrderNotConfirmed) as ctx:
+            wait_for_order_fill(
+                FakeRest(),
+                {"order": {"order_id": "c1", "order_state": "cancelled",
+                           "filled_amount": 0.6, "average_price": 0.052}},
+                timeout_seconds=0.0,
+                poll_interval_seconds=0.0,
+            )
+        self.assertEqual(
+            ctx.exception.partial_fill,
+            {"order_id": "c1", "order_state": "cancelled",
+             "filled_amount": 0.6, "average_price": 0.052},
+        )
+
+    def test_immediate_cancel_zero_fill_keeps_plain_runtime_error(self) -> None:
+        from execution.orders import OrderNotConfirmed
+
+        class FakeRest:
+            def private_get(self, method, params):
+                raise RuntimeError(method)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            wait_for_order_fill(
+                FakeRest(),
+                {"order": {"order_id": "c0", "order_state": "rejected",
+                           "filled_amount": 0.0}},
+                timeout_seconds=0.0,
+                poll_interval_seconds=0.0,
+            )
+        self.assertNotIsInstance(ctx.exception, OrderNotConfirmed)
+
+    def test_poll_cancel_with_partial_fill_raises_not_confirmed(self) -> None:
+        # 轮询途中转 cancelled 且有成交：与初始响应同样携带 partial_fill
+        from execution.orders import OrderNotConfirmed
+
+        class FakeRest:
+            def private_get(self, method, params):
+                if method == "private/get_order_state":
+                    return {"order_id": "c2", "order_state": "cancelled",
+                            "filled_amount": 0.3, "average_price": 0.04}
+                raise RuntimeError(method)
+
+        with self.assertRaises(OrderNotConfirmed) as ctx:
+            wait_for_order_fill(
+                FakeRest(),
+                {"order": {"order_id": "c2", "order_state": "open"}},
+                timeout_seconds=0.5,
+                poll_interval_seconds=0.0,
+            )
+        self.assertAlmostEqual(ctx.exception.partial_fill["filled_amount"], 0.3)
+        self.assertEqual(ctx.exception.partial_fill["order_state"], "cancelled")
+
     def test_reconcile_after_transient_cancels_labelled_open_order(self) -> None:
         # 提交侧瞬时错误拿不到 order_id 时，按 label 扫描挂单并取消匹配项，满足契约。
         from execution.orders import reconcile_after_transient
@@ -367,6 +430,79 @@ class DeribitExecutionTest(unittest.TestCase):
         out = reconcile_after_transient(FakeRest(), instrument="BTC-PERPETUAL", label="L1")
         self.assertEqual(out, ["ord-1"])
         self.assertEqual(cancelled, ["ord-1"])  # 只取消 label 匹配的，不误伤 ord-2
+
+
+class CancelFillRaceTest(unittest.TestCase):
+    """回归（2026-12 硬伤审查 #5）：限价单在超时撤单前一刻成交，Deribit 对已成交
+    订单 cancel 报错（not_open_order）。旧实现把撤单失败一律当作「订单可能仍挂着」
+    的硬失败抛出——该腿记 FAILED/ABORTED，**成交不入 confirmed_orders**，权利金丢失。"""
+
+    class _RaceRest(FakeDeribitRest):
+        """下单返回 open；cancel 报 not_open_order；复查 get_order_state 得到 final。"""
+
+        def __init__(self, final: dict) -> None:
+            super().__init__()
+            self.final = final
+            self.cancel_calls = 0
+
+        def private_get(self, method, params):
+            if method in ("private/sell", "private/buy"):
+                return {"order": {"order_id": "race-1", "order_state": "open", "filled_amount": 0.0}}
+            if method == "private/cancel":
+                self.cancel_calls += 1
+                raise RuntimeError("Deribit API 错误 (HTTP 400, code=11044): not_open_order")
+            if method == "private/get_order_state":
+                return dict(self.final)
+            if method == "private/get_user_trades_by_order":
+                return [{"fee": 0.0003}]
+            return super().private_get(method, params)
+
+    def test_wait_returns_fill_when_cancel_loses_race_to_fill(self) -> None:
+        rest = self._RaceRest({"order_id": "race-1", "order_state": "filled",
+                               "filled_amount": 1.0, "average_price": 0.049})
+        filled = wait_for_order_fill(
+            rest,
+            {"order": {"order_id": "race-1", "order_state": "open"}},
+            timeout_seconds=0.0,
+            poll_interval_seconds=0.0,
+        )
+        self.assertEqual(filled["order_state"], "filled")
+        self.assertEqual(rest.cancel_calls, 1)
+
+    def test_wait_reports_partial_when_race_resolves_cancelled_with_fill(self) -> None:
+        from execution.orders import OrderNotConfirmed
+
+        rest = self._RaceRest({"order_id": "race-1", "order_state": "cancelled",
+                               "filled_amount": 0.4, "average_price": 0.05})
+        with self.assertRaises(OrderNotConfirmed) as ctx:
+            wait_for_order_fill(
+                rest,
+                {"order": {"order_id": "race-1", "order_state": "open"}},
+                timeout_seconds=0.0,
+                poll_interval_seconds=0.0,
+            )
+        self.assertAlmostEqual(ctx.exception.partial_fill["filled_amount"], 0.4)
+
+    def test_still_open_after_failed_cancel_remains_unrecoverable(self) -> None:
+        rest = self._RaceRest({"order_id": "race-1", "order_state": "open", "filled_amount": 0.0})
+        with self.assertRaisesRegex(RuntimeError, "自动取消失败"):
+            wait_for_order_fill(
+                rest,
+                {"order": {"order_id": "race-1", "order_state": "open"}},
+                timeout_seconds=0.0,
+                poll_interval_seconds=0.0,
+            )
+
+    def test_executor_records_fill_won_in_cancel_race(self) -> None:
+        rest = self._RaceRest({"order_id": "race-1", "order_state": "filled",
+                               "filled_amount": 1.0, "average_price": 0.049})
+        rebalancer = make_rebalancer(rest)
+        plan = rebalancer.plan_rebalance({"BTC-260717-80000-P": -1.0})
+        self.assertEqual(len(plan.orders), 1)
+        rebalancer._execute_orders(plan)
+        self.assertEqual(plan.confirmed_order_ids, ["race-1"])
+        self.assertAlmostEqual(plan.confirmed_orders[0]["filled_amount"], 1.0)
+        self.assertAlmostEqual(plan.confirmed_orders[0]["average_price"], 0.049)
 
 
 if __name__ == "__main__":

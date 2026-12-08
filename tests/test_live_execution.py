@@ -148,6 +148,77 @@ class LiveExecutionTest(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertEqual(calls, ["options"])
 
+    def test_live_perp_step_failure_keeps_prior_step_fills(self) -> None:
+        """多步 Perp 调仓前序步骤已成交、后续失败（PerpExecutionError）时，
+        前序成交必须经 _perp_fill_records 并入 fills 落 partial，不能丢。"""
+        from deribit.perp import PerpExecutionError
+
+        perp_fill = {
+            "order_id": "perp-1",
+            "order_state": "filled",
+            "filled_amount": 10000.0,
+            "average_price": 100000.0,
+            "direction": "sell",
+        }
+        option_fill = {
+            "instrument": "BTC-260731-100000-C",
+            "action": "sell",
+            "order_id": "opt-1",
+            "order_state": "filled",
+            "filled_amount": 1.0,
+            "average_price": 0.05,
+        }
+
+        class FakePerp:
+            symbol = "BTC-PERPETUAL"
+
+            def execute_plan(self, *args, **kwargs):
+                raise PerpExecutionError(
+                    "BTC-PERPETUAL 反转开新仓失败", confirmed_orders=[perp_fill],
+                )
+
+        class FakeRebalancer:
+            def execute_rebalance(self, target, **kwargs):
+                return type(
+                    "Result",
+                    (),
+                    {"confirmed_order_ids": ["opt-1"], "confirmed_orders": [option_fill],
+                     "executed": True},
+                )()
+
+        target = {"BTC-260731-100000-C": -1.0}
+        persisted: list = []
+
+        def _capture_persist(**kwargs):
+            persisted.append(kwargs)
+
+        with (
+            patch("run_trade.executor._actual_positions", return_value=target),
+            patch("run_trade.executor._persist_live_state", side_effect=_capture_persist),
+        ):
+            result = _execute_live_target(
+                {"execution": {"rebalance_threshold": 0.1}},
+                rebalancer=FakeRebalancer(),
+                perp=FakePerp(),
+                option_target={"BTC-260731-100000-C": -1.0},
+                perp_plan={"target_contracts": 100.0},
+                target=target,
+                actual={},
+                decision_date="2026-07-10",
+                phase="short_call",
+                regime="normal",
+            )
+
+        self.assertEqual(result, 1)
+        self.assertEqual(persisted[0]["status"], "partial")
+        fills = persisted[0]["fills"]
+        self.assertTrue(any(f.get("order_id") == "opt-1" for f in fills))
+        perp_records = [f for f in fills if f.get("instrument") == "BTC-PERPETUAL"]
+        self.assertEqual(len(perp_records), 1, "Perp 前序步骤成交必须并入 fills")
+        self.assertEqual(perp_records[0]["order_id"], "perp-1")
+        self.assertEqual(perp_records[0]["action"], "sell")
+        self.assertIn("perp-1", persisted[0]["order_ids"])
+
     def test_live_fills_not_truncated_and_cashflow_cumulative(self) -> None:
         # fills 不得截断（审计 D1/cluster 1，C4 回归根因）：reconcile 从 all_fills 重建
         # premium，gross 却无界累加；截断 fills 会让二者永久偏离、committed premium 低估。

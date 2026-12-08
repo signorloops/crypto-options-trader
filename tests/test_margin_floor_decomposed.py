@@ -2,7 +2,8 @@
 
 - `_pair_covers`：按 width 降序贪心配对 short/long put 额度。
 - `_floor_from_pairs`：被覆盖部分 = Σ covered×width/S_min。
-- `_floor_uncovered`：未覆盖 short = Σ qty×K/S_min（发散负债，无 equity 截断）。
+- `_floor_uncovered`：未覆盖 short = Σ qty×(K−S_min)/S_min（S_min 处真实负债，无 equity 截断；
+  硬伤审查 #1 前为 qty×K/S_min，恒多计 1 BTC/张）。
 
 配对合法性与 scenario 路径一致：long 行权价更低且不早于 short 到期。
 """
@@ -13,7 +14,7 @@ import unittest
 from datetime import UTC, datetime
 
 from models.margin import (
-    DEFAULT_SPOT_SHOCKS,
+    MarginConfig,
     ShortLegRef,
     _floor_from_pairs,
     _floor_uncovered,
@@ -24,7 +25,10 @@ from models.symbols import OptionQuote
 
 _TS = datetime(2026, 8, 24, tzinfo=UTC)
 SPOT = 100_000.0
-S_MIN = SPOT * (1.0 + min(DEFAULT_SPOT_SHOCKS))  # -90% → 10_000
+# 固定 −90% 计价点（crash_min_shock = crash_max_shock = 0.9 复现旧口径），
+# 让手算数字与 P0-1 基准场景保持可比。
+LEGACY_DEPTH_MC = MarginConfig(crash_min_shock=0.9, crash_max_shock=0.9)
+S_MIN = SPOT * (1.0 - 0.9)  # 10_000
 
 
 def _put(symbol: str, expiry: str, strike: float) -> OptionQuote:
@@ -131,15 +135,27 @@ class FloorUncoveredTest(unittest.TestCase):
         self.assertEqual(_floor_uncovered({(90_000.0, "20260731"): 0.0}, S_MIN), 0.0)
 
     def test_divergent_liability_no_equity_cap(self) -> None:
-        # 1.0 张 × 90_000 / 10_000 = 9.0 BTC ≫ equity 1.0，不得被截断
+        # 1.0 张 × (90_000 − 10_000) / 10_000 = 8.0 BTC ≫ equity 1.0，不得被截断
         floor = _floor_uncovered({(90_000.0, "20260731"): 1.0}, S_MIN)
-        self.assertAlmostEqual(floor, 9.0)
+        self.assertAlmostEqual(floor, 8.0)
+
+    def test_uncovered_floor_equals_true_liability_not_k_over_s(self) -> None:
+        # 回归（硬伤审查 #1）：旧 K/S_min 比真实负债 (K−S)/S 恒多 1 BTC/张
+        from models.option_math import option_payoff_btc
+
+        s_min = 57_500.0  # 持有期深度下的典型计价点（−42.5%）
+        floor = _floor_uncovered({(87_500.0, "20261006"): 1.0}, s_min)
+        self.assertAlmostEqual(floor, option_payoff_btc(s_min, 87_500.0, "P"))
+
+    def test_otm_at_crash_point_contributes_zero(self) -> None:
+        # 计价点仍高于行权价（浅崩）：未覆盖腿在该点 OTM，负债为 0 而非 K/S
+        self.assertEqual(_floor_uncovered({(50_000.0, "20260731"): 1.0}, 70_000.0), 0.0)
 
     def test_multiple_legs_sum_by_strike(self) -> None:
         floor = _floor_uncovered(
             {(95_000.0, "20260731"): 0.4, (90_000.0, "20260731"): 1.0}, S_MIN,
         )
-        self.assertAlmostEqual(floor, (0.4 * 95_000 + 90_000) / S_MIN)
+        self.assertAlmostEqual(floor, (0.4 * (95_000 - S_MIN) + (90_000 - S_MIN)) / S_MIN)
 
 
 class OrchestrationParityTest(unittest.TestCase):
@@ -149,15 +165,27 @@ class OrchestrationParityTest(unittest.TestCase):
         short_hi, short_lo = _short("20260731", 95_000, 1.0), _short("20260731", 90_000, 1.0)
         wing = _put("BTC-20260925-50000-P", "20260925", 50_000)
         floor = delivery_risk_floor_btc(
-            [short_hi, short_lo], spot=SPOT, tail=wing, tail_contracts=0.6,
+            [short_hi, short_lo], spot=SPOT, tail=wing, tail_contracts=0.6, mc=LEGACY_DEPTH_MC,
         )
         pairs, uncovered = _pair_covers(
             [short_hi, short_lo], [(wing, 0.6)],
         )
         expected = _floor_from_pairs(pairs, S_MIN) + _floor_uncovered(uncovered, S_MIN)
         self.assertAlmostEqual(floor, expected)
-        # 手算：covered 0.6×45k/S_min + uncovered 0.4×95k/S_min + 1.0×90k/S_min
-        self.assertAlmostEqual(floor, (0.6 * 45_000 + 0.4 * 95_000 + 90_000) / S_MIN)
+        # 手算：covered 0.6×45k/S_min + uncovered 0.4×(95k−S_min)/S_min + 1.0×(90k−S_min)/S_min
+        self.assertAlmostEqual(
+            floor, (0.6 * 45_000 + 0.4 * (95_000 - S_MIN) + (90_000 - S_MIN)) / S_MIN,
+        )
+
+    def test_default_floor_prices_at_horizon_scaled_crash_point(self) -> None:
+        # ADR D-6：默认计价点由短腿剩余期限决定，而非固定 −90%
+        from models.margin import crash_floor_spot
+
+        short = _short("20260731", 90_000, 1.0)  # 2026-08-24 时间戳 → 已到期 → T 取 1 天地板
+        s_min = crash_floor_spot([short], SPOT)
+        self.assertAlmostEqual(s_min, SPOT * (1.0 - MarginConfig().crash_min_shock))
+        floor = delivery_risk_floor_btc([short], spot=SPOT)
+        self.assertAlmostEqual(floor, (90_000 - s_min) / s_min)
 
     def test_non_positive_spot_returns_zero(self) -> None:
         self.assertEqual(delivery_risk_floor_btc([], spot=0.0), 0.0)

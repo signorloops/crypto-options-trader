@@ -35,6 +35,7 @@ ZERO_COST_CFG: ClassVar[dict] = {
     "backtest": {
         "option_fee_btc_per_contract": 0.0,
         "option_slippage_pct": 0.0,
+        "option_slippage_ticks": 0.0,
         "perp_funding_rate_daily": 0.0,
     },
 }
@@ -50,6 +51,14 @@ def put_quote(symbol: str = "BTC-260731-90000-P", *, mark: float = 0.02) -> Opti
     return OptionQuote(
         symbol, "BTC", "20260731", 90_000, "P",
         mark_price=mark, mark_iv=0.50, delta=-0.25, index_price=100_000, timestamp=SHARED_NOW,
+    )
+
+
+def call_quote(symbol: str = "BTC-260731-110000-C", *, mark: float = 0.02) -> OptionQuote:
+    """固定到期（20260731）/行权价（110000）的备兑 call 行情桩（BTC 本位全币账户的首腿）。"""
+    return OptionQuote(
+        symbol, "BTC", "20260731", 110_000, "C",
+        mark_price=mark, mark_iv=0.50, delta=0.25, index_price=100_000, timestamp=SHARED_NOW,
     )
 
 

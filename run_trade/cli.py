@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 
 from config.loader import load_config
 from config.logging_setup import log_setup
@@ -15,15 +16,18 @@ from config.paths import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs
 from deribit.executor import OptionsRebalancer
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
-from deribit.portfolio_margin import portfolio_mm_btc
+from deribit.portfolio_margin import portfolio_risk_btc
 from deribit.rest import DeribitRest
 from execution.live_state import LiveExecutionState
 from execution.lock import live_execution_lock
+from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
-from models.margin import margin_config_from_dict
+from models.margin import ShortLegRef, margin_config_from_dict
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from run_trade.executor import run_strategy
+from run_trade.monitor import run_monitor
 from run_trade.session import adopt_live_state
+from strategy.tail_engine.state import _primary_wing
 
 logger = logging.getLogger(__name__)
 
@@ -108,24 +112,33 @@ def show_account(cfg: dict) -> None:
     else:
         last_pos = {}
     if last_pos:
-        # 离线模型 vs Deribit API 交叉校验（P1-14）：偏差超 pm_divergence_tolerance
-        # 时取保守上界并明确标注，不再让 divergence 防线空转。show_account 无
-        # 本地 cache，spot 用 perp mark 近似即可（仅作 divergence 相对比较）。
+        # 已提交目标组合的两类风险数字分别展示（量纲不同，不合成，见 PortfolioRisk）。
+        # 压力损失需要 strategy 上下文（短腿 quote / wings），无 live state 时只展示交易所 MM。
         mc = margin_config_from_dict(cfg)
         try:
             spot_hint = float(perp._limit_price("buy", 0.0) or 0.0)
         except Exception:
             spot_hint = 0.0
-        mm_btc, mm_source = portfolio_mm_btc(
-            [],
-            last_pos,
-            spot=spot_hint,
-            mc=mc,
-            rest=rebalancer.rest,
-            currency=rebalancer.currency,
-            spec=perp.spec,
+        shorts, tail, tail_qty, extra = [], None, 0.0, []
+        if live_state is not None and live_state.strategy:
+            st, wings = strategy_from_dict(live_state.strategy)
+            shorts = [ShortLegRef(leg.quote, leg.contracts) for leg in st.shorts]
+            tail, tail_qty, extra = _primary_wing(wings)
+        risk = portfolio_risk_btc(
+            shorts, last_pos, spot=spot_hint,
+            tail=tail, tail_contracts=tail_qty, extra_longs=extra,
+            mc=mc, rest=rebalancer.rest, currency=rebalancer.currency, spec=perp.spec,
         )
-        logger.info(f"  portfolio MM ({mm_source}): {mm_btc:.6f} BTC")
+        if equity > 0:
+            logger.info(
+                f"  目标组合压力损失: {risk.stress_btc:.6f} BTC "
+                f"({risk.stress_btc / equity:.1%} / 预算 {mc.new_risk_limit_calm:.0%})"
+            )
+            if risk.exchange_mm_btc is not None:
+                logger.info(
+                    f"  目标组合交易所 MM: {risk.exchange_mm_btc:.6f} BTC "
+                    f"({risk.exchange_mm_btc / equity:.1%} / 上限 {mc.exchange_mm_limit:.0%})"
+                )
     logger.info("期权持仓:")
     if positions.empty:
         logger.info("  (无)")
@@ -146,6 +159,40 @@ def show_chain(cfg: dict) -> None:
         logger.info("到期日: 无有效期权")
 
 
+MAINNET_CONFIRM_WORD = "MAINNET"
+
+
+def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None) -> bool:
+    """主网真金下单前的显式确认（硬伤审查 #10）。
+
+    此前 --execute 打完一段 WARNING 就直接下单：配置里把 testnet 误写成 false、
+    或在错误的终端里回车，都会立即动用真实资金。现要求二选一：
+    - 交互终端：键入 MAINNET 确认；
+    - 无人值守（cron）：显式传 --yes-mainnet。
+    非交互且未传 --yes-mainnet → 拒绝。testnet 不需要确认。
+    """
+    if dcfg.get("testnet", False):
+        return True
+    logger.warning("=" * 60)
+    logger.warning("*** MAINNET — 真实资金 ***")
+    logger.warning(f"    host={dcfg.get('host', 'https://www.deribit.com')}")
+    logger.warning("    即将按目标组合下单，不可撤销")
+    logger.warning("=" * 60)
+    if assume_yes:
+        logger.warning("已通过 --yes-mainnet 确认主网执行")
+        return True
+    stdin = stdin if stdin is not None else sys.stdin
+    if not stdin.isatty():
+        logger.error("主网 --execute 在非交互环境运行：必须显式传 --yes-mainnet（cron 用法见 README）")
+        return False
+    print(f"输入 {MAINNET_CONFIRM_WORD} 确认在主网下单（其他任意输入取消）: ", end="", flush=True)
+    answer = stdin.readline().strip()
+    if answer != MAINNET_CONFIRM_WORD:
+        logger.error("未确认，已取消")
+        return False
+    return True
+
+
 def main() -> int:
     ensure_output_dirs()
     log_setup(log_file=LIVE_LOG_PATH)
@@ -157,9 +204,19 @@ def main() -> int:
     g.add_argument("--chain", action="store_true")
     g.add_argument("--status", action="store_true")
     g.add_argument("--adopt-state", action="store_true")
+    g.add_argument(
+        "--monitor", action="store_true",
+        help="只读风控巡检：有告警时退出码 2（供 cron 每 15 分钟运行并按退出码报警）",
+    )
+    parser.add_argument(
+        "--yes-mainnet", action="store_true",
+        help="无人值守确认主网 --execute（cron 必需；交互终端可改为键入 MAINNET）",
+    )
     args = parser.parse_args()
     cfg = load_config()
     try:
+        if args.monitor:
+            return run_monitor(cfg)
         if args.status:
             show_status(cfg)
         elif args.account:
@@ -170,13 +227,8 @@ def main() -> int:
             with live_execution_lock():
                 return adopt_live_state(cfg)
         elif args.execute:
-            dcfg = cfg.get("deribit", {})
-            if not dcfg.get("testnet", False):
-                logger.warning("=" * 60)
-                logger.warning("*** MAINNET — 真实资金 ***")
-                logger.warning(f"    host={dcfg.get('host', 'https://www.deribit.com')}")
-                logger.warning("    即将按目标组合下单，不可撤销")
-                logger.warning("=" * 60)
+            if not confirm_mainnet(cfg.get("deribit", {}), assume_yes=args.yes_mainnet):
+                return 1
             with live_execution_lock():
                 return run_strategy(cfg, execute=True)
         else:

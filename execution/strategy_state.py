@@ -15,10 +15,10 @@ from models.instruments import PERP_COL
 from models.option_math import coerce_utc
 from models.symbols import OptionQuote
 from strategy.lots import (
-    OPTION_CONTRACT_SIZE_BTC,
-    SyntheticExposureLot,
+    UsdLot,
     close_lots_when_perp_flat,
-    release_call_cover,
+    open_usd_lot,
+    weighted_basis_usd,
 )
 from strategy.premium_pool import PremiumPool
 from strategy.wheel import ShortLeg, WheelPhase, WheelState, sync_phase
@@ -115,40 +115,38 @@ def premium_from_dict(payload: dict[str, Any] | None) -> PremiumPool:
     )
 
 
-def lot_to_dict(lot: SyntheticExposureLot) -> dict[str, Any]:
+def lot_to_dict(lot: UsdLot) -> dict[str, Any]:
     return {
         "lot_id": lot.lot_id,
-        "source_put_symbol": lot.source_put_symbol,
+        "source_call_symbol": lot.source_call_symbol,
         "source_settlement_event_id": lot.source_settlement_event_id,
         "option_contracts": float(lot.option_contracts),
-        "option_contract_size_btc": float(lot.option_contract_size_btc),
-        "synthetic_btc": float(lot.synthetic_btc),
+        "strike_usd": float(lot.strike_usd),
+        "usd_notional": float(lot.usd_notional),
         "perp_instrument": lot.perp_instrument,
         "perp_contracts_opened": float(lot.perp_contracts_opened),
-        "perp_reference_price": float(lot.perp_reference_price),
-        "basis_strike_usd": float(lot.basis_strike_usd),
         "opened_at": _dt_to_iso(lot.opened_at),
-        "remaining_synthetic_btc": float(lot.remaining_synthetic_btc),
-        "matched_short_call_btc": float(lot.matched_short_call_btc),
+        "remaining_usd": float(lot.remaining_usd),
         "status": lot.status,
     }
 
 
-def lot_from_dict(payload: dict[str, Any]) -> SyntheticExposureLot:
-    return SyntheticExposureLot(
+def lot_from_dict(payload: dict[str, Any]) -> UsdLot | None:
+    """反序列化 USD lot；旧版（多头 perp 合成 BTC lot）记录返回 None 并由调用方丢弃。"""
+    if "remaining_usd" not in payload:
+        logger.warning("忽略旧版合成 BTC lot %s（BTC 本位改造前的状态格式）", payload.get("lot_id"))
+        return None
+    return UsdLot(
         lot_id=str(payload["lot_id"]),
-        source_put_symbol=str(payload["source_put_symbol"]),
+        source_call_symbol=str(payload["source_call_symbol"]),
         source_settlement_event_id=str(payload["source_settlement_event_id"]),
         option_contracts=float(payload["option_contracts"]),
-        option_contract_size_btc=float(payload.get("option_contract_size_btc", 1.0)),
-        synthetic_btc=float(payload["synthetic_btc"]),
+        strike_usd=float(payload["strike_usd"]),
+        usd_notional=float(payload["usd_notional"]),
         perp_instrument=str(payload["perp_instrument"]),
         perp_contracts_opened=float(payload["perp_contracts_opened"]),
-        perp_reference_price=float(payload["perp_reference_price"]),
-        basis_strike_usd=float(payload["basis_strike_usd"]),
         opened_at=_dt_from_iso(payload.get("opened_at")),
-        remaining_synthetic_btc=float(payload["remaining_synthetic_btc"]),
-        matched_short_call_btc=float(payload.get("matched_short_call_btc", 0.0)),
+        remaining_usd=float(payload["remaining_usd"]),
         status=payload.get("status", "open"),
     )
 
@@ -213,14 +211,17 @@ def strategy_from_dict(payload: dict[str, Any] | None) -> tuple[WheelState, dict
         phase = WheelPhase(phase_raw)
     except ValueError:
         phase = WheelPhase.CASH
+    lots = [lot_from_dict(item) for item in payload.get("lots") or []]
     st = WheelState(
         phase=phase,
         shorts=[short_leg_from_dict(item) for item in payload.get("shorts") or []],
         perp_contracts=float(payload.get("perp_contracts", 0.0)),
         basis_strike=float(payload.get("basis_strike", 0.0)),
         premium=premium_from_dict(payload.get("premium")),
-        lots=[lot_from_dict(item) for item in payload.get("lots") or []],
+        lots=[lot for lot in lots if lot is not None],
     )
+    # 相位由持仓推导（旧版状态可能含已废弃的 long_perp 相位）
+    sync_phase(st)
     return st, wings_from_dict(payload.get("wings"))
 
 
@@ -319,21 +320,10 @@ def reconcile_strategy_to_actual(
     for leg in st.shorts:
         sym = leg.quote.raw_symbol
         actual_qty = float(actual.get(sym, 0.0))
-        # short → 交易所负数；若已平则丢弃（备兑 Call 同时释放其占用的 lot cover，审计 L2）
+        # short → 交易所负数；若已平则丢弃（覆盖容量由 perp 与短腿现场推导，自动释放）
         if actual_qty >= -1e-9:
-            if leg.option_type == "C" and st.lots and leg.contracts > 0:
-                release_call_cover(st.lots, leg.contracts * OPTION_CONTRACT_SIZE_BTC)
             continue
         contracts = abs(actual_qty)
-        # 备兑 Call 容忍内部分成交：释放多分配的 cover（审计 L2，保守型容量泄漏）
-        if (
-            leg.option_type == "C"
-            and st.lots
-            and contracts < leg.contracts - 1e-9
-        ):
-            release_call_cover(
-                st.lots, (leg.contracts - contracts) * OPTION_CONTRACT_SIZE_BTC
-            )
         if sym in vwaps:
             leg.entry_mark = vwaps[sym]
         elif sym in prev_entry:
@@ -353,7 +343,7 @@ def reconcile_strategy_to_actual(
     st.perp_contracts = float(actual.get(PERP_COL, 0.0))
     if abs(st.perp_contracts) < 1e-9:
         close_lots_when_perp_flat(st.lots)
-        st.basis_strike = 0.0
+    st.basis_strike = weighted_basis_usd(st.lots)
 
     apply_fills_to_premium(st.premium, effective_fills, date=decision_date)
     # expected_cashflow 为总余额口径：与从 all_fills 重建的 premium 交叉校验。
@@ -368,5 +358,76 @@ def reconcile_strategy_to_actual(
             expected_cashflow,
         )
 
+    sync_phase(st)
+    return st, wings
+
+
+def strategy_from_positions(
+    actual: dict[str, float],
+    *,
+    snap,
+    spot: float,
+    decision_date: str,
+    daily_max_dte: int = 3,
+    perp_spec=None,
+) -> tuple[WheelState, dict[str, tuple[OptionQuote, float]]]:
+    """由交易所实际仓位重建策略状态（冷启动 / --adopt-state 之后首跑，硬伤审查 #8）。
+
+    旧冷启动对全部历史做 mark 重放、取「假想历史的终态」作目标——与账户真实
+    仓位毫无关系，diff 之后会把真实仓位调成一段从未发生过的历史的终点。现以
+    真实仓位为起点、只做单日决策。
+
+    重建口径（历史不可知的部分取中性值）：
+    - 空头期权 → ShortLeg，entry_mark = 当前 mark（止盈阈值从今天起算），
+      tenor 按剩余期限（≤ daily_max_dte 天为 daily，否则 weekly）；
+    - 多头期权 → 同向 wing（每个方向至多一条，策略只跟踪一条）；
+    - 空头 perp → perp_contracts（= 持有的 USD）+ 一个以当前 spot 为卖出价的 USD lot；
+    - premium 池从零开始。
+    无法表示的仓位（同向多条多头期权、多头 perp——BTC 本位策略从不持有——、快照里
+    找不到的合约）直接拒绝，否则策略不认识的仓位会在 diff 里被静默平掉。
+    """
+    from models.option_math import dte_at
+    from models.perp import PERP_INSTRUMENT, get_perp_spec
+
+    quotes = {q.raw_symbol: q for q in getattr(snap, "quotes", [])}
+    st = WheelState()
+    wings: dict[str, tuple[OptionQuote, float]] = {}
+    problems: list[str] = []
+    for symbol, qty in sorted(actual.items()):
+        qty = float(qty)
+        if abs(qty) < 1e-9:
+            continue
+        if symbol == PERP_COL:
+            if qty > 0:
+                problems.append(f"多头 perp {qty:g} 张（BTC 本位策略只持有空 perp = USD）")
+                continue
+            spec = perp_spec or get_perp_spec(PERP_INSTRUMENT)
+            st.perp_contracts = qty
+            usd = -qty * spec.contract_size_usd
+            st.lots.append(open_usd_lot(
+                source_call_symbol="adopted",
+                settlement_event_id=f"adopt:{decision_date}",
+                option_contracts=usd / spot if spot > 0 else 0.0,
+                strike_usd=spot,
+                perp_instrument=spec.symbol,
+                perp_contracts=qty,
+            ))
+            st.basis_strike = spot
+            continue
+        quote = quotes.get(symbol)
+        if quote is None:
+            problems.append(f"{symbol} 不在当前期权链快照中")
+            continue
+        if qty < 0:
+            tenor = "daily" if dte_at(quote.expiry_str, decision_date) <= daily_max_dte else "weekly"
+            st.shorts.append(ShortLeg(quote, float(quote.mark), tenor, quote.option_type, abs(qty)))
+            continue
+        side = quote.option_type
+        if side in wings:
+            problems.append(f"同向多头期权不止一条（{wings[side][0].raw_symbol} 与 {symbol}）")
+            continue
+        wings[side] = (quote, qty)
+    if problems:
+        raise RuntimeError("无法由实际仓位重建策略状态: " + "; ".join(problems))
     sync_phase(st)
     return st, wings

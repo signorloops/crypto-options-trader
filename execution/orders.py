@@ -40,14 +40,62 @@ def _capture_partial_fill(rest, order_id: Any) -> dict | None:
     }
 
 
-def _try_cancel(rest, order_id: Any) -> None:
-    """Cancel an order. Raise RuntimeError (preserving the 自动取消失败 wording) if the
-    cancel itself fails — a failed cancel is genuinely unrecoverable (the order may
-    still be live), not a clean skip, so callers must abort rather than continue."""
+def _terminal_failure(order_id: Any, state: str, order: dict) -> Exception:
+    """终态 cancelled/rejected：有部分成交 → OrderNotConfirmed 携带 partial_fill。
+
+    市价单部分成交后剩余被撤 / MMP 撤单都会直接落到终态 cancelled：真实成交
+    已落地（持仓已变），必须让调用方记录（审计 D4 同族），否则权利金/entry_mark
+    漏记、开仓腿还被判 ABORTED 中止整轮。零成交维持普通 RuntimeError 行为。
+    字段格式与 _capture_partial_fill 一致。
+    """
+    amount = float(order.get("filled_amount", 0.0) or 0.0)
+    if amount <= 0.0:
+        return RuntimeError(f"订单 {order_id} 状态为 {state}")
+    return OrderNotConfirmed(
+        f"订单 {order_id} 状态为 {state}（已部分成交 {amount:g}）",
+        partial_fill={
+            "order_id": str(order_id),
+            "order_state": str(order.get("order_state", state)),
+            "filled_amount": amount,
+            "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
+        },
+    )
+
+
+def _try_cancel(rest, order_id: Any) -> dict | None:
+    """Cancel an order; resolve the cancel-vs-fill race instead of aborting blindly.
+
+    返回 None = 撤单成功（调用方按「已取消」处理）；返回 dict = 撤单失败但复查
+    发现订单已进入终态（filled / cancelled / rejected），调用方据此按成交或终态
+    处理。
+
+    竞态（2026-12 硬伤审查 #5）：限价单恰在超时撤单前成交时，Deribit 对已成交
+    订单的 cancel 返回错误（not_open_order）。旧实现把它当作「订单可能仍挂着」
+    的不可恢复错误抛出 → 该腿记为硬失败、**成交不入账**，权利金永久丢失，次日
+    还会因策略状态不认识这条腿而把它买回。现撤单失败后先 get_order_state 复查：
+    已终态 → 返回订单；仍 open / 复查也失败 → 才是真正不可恢复，保留
+    「自动取消失败」RuntimeError。
+    """
     try:
         rest.private_get("private/cancel", {"order_id": order_id})
+        return None
     except RuntimeError as exc:
+        try:
+            current = rest.private_get("private/get_order_state", {"order_id": order_id}) or {}
+        except RuntimeError:
+            current = {}
+        state = str(current.get("order_state", "")).lower() if isinstance(current, dict) else ""
+        if state == "filled" or state in TERMINAL_FAILURE_STATES:
+            return current
         raise RuntimeError(f"订单 {order_id} 自动取消失败: {exc}") from exc
+
+
+def _resolved_after_cancel(order_id: Any, resolved: dict) -> dict:
+    """撤单竞态复查得到终态订单：filled → 返回成交；cancelled/rejected → 按终态抛出。"""
+    state = str(resolved.get("order_state", "")).lower()
+    if state == "filled":
+        return resolved
+    raise _terminal_failure(order_id, state, resolved)
 
 
 def reconcile_after_transient(
@@ -118,7 +166,7 @@ def wait_for_order_fill(
     if state == "filled":
         return order
     if state in TERMINAL_FAILURE_STATES:
-        raise RuntimeError(f"订单 {order_id} 状态为 {state}")
+        raise _terminal_failure(order_id, state, order)
 
     deadline = time.monotonic() + max(timeout_seconds, 0.0)
     poll_errors = 0
@@ -132,7 +180,9 @@ def wait_for_order_fill(
             # （我们持有 order_id）以满足「成交或取消」，再以 OrderNotConfirmed 上抛。
             poll_errors += 1
             if poll_errors >= poll_error_retries:
-                _try_cancel(rest, order_id)
+                resolved = _try_cancel(rest, order_id)
+                if resolved is not None:
+                    return _resolved_after_cancel(order_id, resolved)
                 raise OrderNotConfirmed(
                     f"订单 {order_id} 轮询连续 {poll_errors} 次失败，已尝试取消；成交状态未确认",
                     partial_fill=_capture_partial_fill(rest, order_id),
@@ -143,10 +193,12 @@ def wait_for_order_fill(
         if state == "filled":
             return current
         if state in TERMINAL_FAILURE_STATES:
-            raise RuntimeError(f"订单 {order_id} 状态为 {state}")
+            raise _terminal_failure(order_id, state, current or {})
 
     if cancel_on_timeout:
-        _try_cancel(rest, order_id)
+        resolved = _try_cancel(rest, order_id)
+        if resolved is not None:
+            return _resolved_after_cancel(order_id, resolved)
     raise OrderNotConfirmed(
         f"订单 {order_id} 在 {timeout_seconds:g}s 内未成交",
         partial_fill=_capture_partial_fill(rest, order_id) if cancel_on_timeout else None,

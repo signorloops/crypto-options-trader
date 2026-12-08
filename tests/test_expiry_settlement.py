@@ -134,7 +134,8 @@ class WheelSettlementTimingTest(unittest.TestCase):
             self.assertEqual(len(settlements), 1, f"{when} 应结算且只结算一次")
             self.assertAlmostEqual(settlements[0].cashflow_btc, -expected_payoff)
             self.assertEqual(state.shorts, [])
-            self.assertGreater(state.perp_contracts, 0.0)
+            # BTC 本位：无 USD 覆盖的 Put 行权只现金结算，绝不开多头 perp
+            self.assertEqual(state.perp_contracts, 0.0)
 
     def test_settlement_replay_does_not_double_count(self) -> None:
         state, quote = _weekly_put_state()

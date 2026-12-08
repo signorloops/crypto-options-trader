@@ -6,11 +6,16 @@ from dataclasses import replace
 
 import pandas as pd
 
-from models.option_math import is_settled, option_payoff_btc
+from models.option_math import SettlementPrices, is_settled, option_payoff_btc, resolve_settlement_price
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from models.symbols import OptionQuote
 from strategy.actions import StrategyAction, StrategyActionType
-from strategy.lots import OPTION_CONTRACT_SIZE_BTC, aggregate_short_contracts
+from strategy.lots import (
+    OPTION_CONTRACT_SIZE_BTC,
+    aggregate_short_contracts,
+    short_perp_usd,
+    uncovered_put_contracts,
+)
 from strategy.tail import PortfolioExposure, estimate_tail_cost, pick_tail_leg, should_buy_tail, should_roll_tail
 from strategy.tail_engine.helpers import _expiry_dte, _tail_side_from_decision, _tail_value_btc, _unit_price_btc
 from strategy.tail_engine.state import _TailContext, _TailTransition
@@ -47,22 +52,19 @@ def _sell_tail(
 def _settle_expired_wings(
     context: _TailContext,
     transition: _TailTransition,
-    delivery_price: float | None = None,
+    delivery_price: SettlementPrices = None,
 ) -> None:
     # 结算时刻判定统一走 is_settled（审计 #8）：context.date 是裸日期（午夜），
     # 加 decision_hour_utc 后与 wheel/backtest 的 timestamp 规则一致——
     # decision_hour < 8 时不再出现「wing 已删、同到期 short 还挂着」的分叉。
     decision_ts = context.date + pd.Timedelta(hours=_decision_hour(context.raw_config))
     # 结算价优先用交易所交割价；缺省回落当日决策 spot（与 run_wheel_day 对齐，P1-11）
-    settle_spot = (
-        float(delivery_price)
-        if delivery_price is not None and delivery_price > 0
-        else context.spot
-    )
     for side in list(transition.wings):
         tail, qty = transition.wings[side]
         if not is_settled(tail.expiry_str, decision_ts):
             continue
+        # 逐 wing 按自身到期日取交割价（硬伤审查 #6），缺省回落当日决策 spot
+        settle_spot, _exact = resolve_settlement_price(tail.expiry_str, delivery_price, context.spot)
         settlement = option_payoff_btc(settle_spot, tail.strike, tail.option_type) * qty
         reason = f"尾部到期结算 {tail.raw_symbol}"
         if settlement > 0:
@@ -221,17 +223,22 @@ def _wing_quantity_for_side(
     spot: float,
     spec,
 ) -> float:
-    """Wing 数量按同向聚合短腿匹配；无同向短腿但持 Perp 多头时，P wing 按实际
-    perp BTC 敞口匹配（敞口可远大于 contracts_per_leg，固定回退会欠套保）；
-    其余情况回退到配置张数。"""
-    qty = aggregate_short_contracts(state.shorts, side)
-    if qty > 0:
-        return qty
-    if side == "P" and state.perp_contracts > 0 and spot > 0:
-        perp_btc = btc_exposure_from_contracts(state.perp_contracts, spot, spec)
-        if perp_btc > 0:
-            return perp_btc / OPTION_CONTRACT_SIZE_BTC
-    return fallback
+    """Wing 数量按该方向的风险名义匹配（BTC 本位）。
+
+    - Call wing：卖出的 Call 张数 + 持有 USD 的 BTC 名义（空 perp USD / spot）——
+      两者都在上涨中按 BTC 计亏损；
+    - Put wing：裸 Put 张数（超出 USD 覆盖部分）+ 多头 perp 的 BTC 敞口；
+    - 都为 0 时回退配置张数。
+    """
+    if side == "C":
+        qty = aggregate_short_contracts(state.shorts, "C")
+        if spot > 0:
+            qty += short_perp_usd(state.perp_contracts, spec) / spot / OPTION_CONTRACT_SIZE_BTC
+    else:
+        qty = uncovered_put_contracts(state.shorts, state.perp_contracts, spec)
+        if state.perp_contracts > 0 and spot > 0:
+            qty += btc_exposure_from_contracts(state.perp_contracts, spot, spec) / OPTION_CONTRACT_SIZE_BTC
+    return qty if qty > 0 else fallback
 
 
 def _buy_required_tail(
@@ -277,7 +284,7 @@ def _buy_required_tail(
         return
 
     cost = estimate_tail_cost(candidate) * wing_qty
-    forced = context.config.force_hedge_on_short_put and exposure.has_short_put and side == "P"
+    forced = context.config.force_hedge_on_short_put and exposure.unbounded_downside and side == "P"
     budget = context.state.premium.allocate(cost, context.config.premium_pct_to_tail)
     # 正常拨款：严格受 premium_pct_to_tail 约束，不得用「余额够」绕过预算上限。
     # forced_risk_hedge 可越过预算，但不得反过来授权新开短腿。

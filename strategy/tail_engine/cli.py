@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import logging
 
+import pandas as pd
+
 from config.loader import load_config
 from config.logging_setup import log_setup
-from config.paths import CACHE_PATH, STRATEGY_LEDGER_PATH, WEIGHTS_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs
+from config.paths import STRATEGY_LEDGER_PATH, WEIGHTS_PATH, WHEEL_JOURNAL_PATH, cache_path_for, ensure_output_dirs
 from data.cache import load_cache
 from data.factors import build_factor_frame
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
@@ -31,7 +33,7 @@ def run_step3(
     return_state=True 时额外返回最终 WheelState 与 wings（P0-5 冷启动 commit）。
     """
     cfg = cfg or load_config()
-    cache = load_cache(CACHE_PATH)
+    cache = load_cache(cache_path_for(cfg))
     uc = cache["underlying_close"]
     factor_df = build_factor_frame(cache, cfg)
 
@@ -45,6 +47,7 @@ def run_step3(
         return_ledger=True,
         return_state=return_state,
         delivery_prices=cache.get("delivery_prices"),
+        funding_rates_8h=cache.get("funding_8h") if isinstance(cache.get("funding_8h"), pd.Series) else None,
     )
     if return_state:
         positions, journal, strategy_ledger, final_st, final_wings = sim
@@ -72,7 +75,7 @@ def run_step3(
     logger.info(f"阶段: {last['phase']}")
     logger.info(f"溢价池: {last['premium_pool']:.4f} BTC "
           f"(收 {last['premium_earned']:.4f} / 花 {last['premium_spent']:.4f})")
-    logger.info(f"维持保证金: {last.get('maintenance_margin_btc', 0):.4f} BTC "
+    logger.info(f"压力损失（持有期崩盘情景）: {last.get('maintenance_margin_btc', 0):.4f} BTC "
           f"({last.get('mm_pct', 0):.1%} / 上限 {last.get('mm_limit_pct', 0.5):.0%})")
     if last.get("tail_symbol"):
         logger.info(f"尾部套保: {last['tail_symbol']}")
