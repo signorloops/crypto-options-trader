@@ -26,6 +26,18 @@ class OrderNotConfirmed(RuntimeError):
         self.partial_fill = partial_fill
 
 
+class OrderStateUnknown(RuntimeError):
+    """订单是否仍挂着、或成交了多少，无法确认（查询 / 撤单本身失败）。
+
+    与 OrderNotConfirmed（「已干净撤单」，可安全跳过该腿）不同：这里「成交或
+    取消」契约**未**被满足，或成交量未知。调用方必须中止本轮（拉下降风险屏障），
+    落 partial，由轮末仓位核对 / 人工核对兜底（specs/tla/OrderLifecycle.tla
+    FIX 分支的 UNKNOWN，F5/F6）。旧实现把这些情形当成「无挂单」或「零成交」：
+    挂单成孤儿、成交漏记。RuntimeError 子类：未更新的 ``except RuntimeError``
+    调用方仍按硬失败处理。
+    """
+
+
 def _capture_partial_fill(rest, order_id: Any) -> dict | None:
     """取消后 best-effort 取最终订单状态，提取已成交部分量。失败返回 None。"""
     try:
@@ -73,8 +85,8 @@ def _try_cancel(rest, order_id: Any) -> dict | None:
     订单的 cancel 返回错误（not_open_order）。旧实现把它当作「订单可能仍挂着」
     的不可恢复错误抛出 → 该腿记为硬失败、**成交不入账**，权利金永久丢失，次日
     还会因策略状态不认识这条腿而把它买回。现撤单失败后先 get_order_state 复查：
-    已终态 → 返回订单；仍 open / 复查也失败 → 才是真正不可恢复，保留
-    「自动取消失败」RuntimeError。
+    已终态 → 返回订单；仍 open / 复查也失败 → 才是真正不可恢复，抛
+    OrderStateUnknown（「自动取消失败」）——订单可能仍挂着，调用方须中止本轮。
     """
     try:
         rest.private_get("private/cancel", {"order_id": order_id})
@@ -87,7 +99,7 @@ def _try_cancel(rest, order_id: Any) -> dict | None:
         state = str(current.get("order_state", "")).lower() if isinstance(current, dict) else ""
         if state == "filled" or state in TERMINAL_FAILURE_STATES:
             return current
-        raise RuntimeError(f"订单 {order_id} 自动取消失败: {exc}") from exc
+        raise OrderStateUnknown(f"订单 {order_id} 自动取消失败: {exc}") from exc
 
 
 def _resolved_after_cancel(order_id: Any, resolved: dict) -> dict:
@@ -105,14 +117,17 @@ def reconcile_after_transient(
     order_id: Any = None,
     label: str | None = None,
 ) -> list[str]:
-    """Best-effort reconcile after an ambiguous TransientError.
+    """Reconcile after an ambiguous TransientError on submit.
 
     A read timeout / 5xx on submit means the order may have landed without us
     capturing an order_id. Honor the 'limit orders must reach filled or cancelled'
     contract: if order_id is known, cancel it directly; otherwise scan open orders
     for the instrument and cancel any matching our deterministic order label.
 
-    Never raises — returns the order_ids it believes it cancelled.
+    Returns the order_ids it cancelled (or found already terminal). Raises
+    OrderStateUnknown when the contract cannot be established: the open-order
+    lookup failed (旧实现当成「无挂单」), or a cancel failed and the re-check
+    could not show the order is no longer live (旧实现静默吞掉) — F6.
     """
     targets: list[str] = []
     if order_id:
@@ -123,8 +138,10 @@ def reconcile_after_transient(
                 "private/get_open_orders_by_instrument",
                 {"instrument_name": instrument},
             ) or []
-        except RuntimeError:
-            open_orders = []
+        except RuntimeError as exc:
+            raise OrderStateUnknown(
+                f"{instrument} 挂单查询失败，无法确认 label={label} 的订单是否仍挂着: {exc}"
+            ) from exc
         for order in open_orders:
             if isinstance(order, dict) and order.get("label") == label and order.get("order_id"):
                 oid = str(order["order_id"])
@@ -132,11 +149,8 @@ def reconcile_after_transient(
                     targets.append(oid)
     cancelled: list[str] = []
     for oid in targets:
-        try:
-            rest.private_get("private/cancel", {"order_id": oid})
-            cancelled.append(oid)
-        except RuntimeError:
-            pass
+        _try_cancel(rest, oid)  # 撤单失败且订单仍可能挂着 → OrderStateUnknown
+        cancelled.append(oid)
     return cancelled
 
 
@@ -154,8 +168,8 @@ def wait_for_order_fill(
     Honors the 'filled or cancelled' contract: on timeout the order is cancelled
     then OrderNotConfirmed is raised; transient get_order_state failures are
     retried a bounded number of times and, if persistent, the order is cancelled
-    then OrderNotConfirmed is raised. Only a failed cancel raises a plain
-    RuntimeError (unrecoverable — the order may still be live).
+    then OrderNotConfirmed is raised. A failed cancel (order may still be live)
+    raises OrderStateUnknown.
     """
     order = (result or {}).get("order") or {}
     order_id = order.get("order_id")

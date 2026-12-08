@@ -5,7 +5,7 @@ from __future__ import annotations
 from deribit.orders_common import make_order_label, slices
 from deribit.pricing import DEFAULT_PERP_TICK, round_to_tick
 from deribit.rest import DeribitRest
-from execution.orders import reconcile_after_transient, wait_for_order_fill
+from execution.orders import OrderStateUnknown, reconcile_after_transient, wait_for_order_fill
 from models.perp import (
     PERP_INSTRUMENT,
     InversePerpSpec,
@@ -159,9 +159,16 @@ class PerpExecutor:
             except RuntimeError as exc:
                 # 提交/轮询瞬时错误：永续订单可能已落地。按 label 对账取消该 instrument
                 # 下可能存在的挂单，避免孤儿单，再上抛由调用方记 partial。
-                cancelled = reconcile_after_transient(
-                    self.rest, instrument=self.symbol, label=params.get("label"),
-                )
+                try:
+                    cancelled = reconcile_after_transient(
+                        self.rest, instrument=self.symbol, label=params.get("label"),
+                    )
+                except OrderStateUnknown as unknown:
+                    # 挂单查询 / 撤单失败：订单可能仍挂着，不做反转补偿（可能叠加下单）。
+                    raise PerpExecutionError(
+                        f"{self.symbol} 步骤失败且订单状态未知（{unknown}），需人工核对挂单: {exc}",
+                        confirmed_orders=confirmed_orders,
+                    ) from exc
                 # 两步反转的第二步（开新仓）失败：账户停在对冲归零状态（审计 P1-7）。
                 # 无论瞬时错误是否伴随落地挂单，同轮都尝试补偿一次——把仓位推向
                 # 目标方向，避免裸暴露到下一轮。补偿失败如实报告。

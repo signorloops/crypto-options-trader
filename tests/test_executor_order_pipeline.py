@@ -520,5 +520,94 @@ class RiskReducingBarrierTest(unittest.TestCase):
         self.assertFalse(result.executed)
 
 
+class OrderStateUnknownTest(unittest.TestCase):
+    """specs/tla OrderLifecycle F6：订单可能仍挂着时必须如实上报（中止），不得当作无挂单。"""
+
+    def test_reconcile_lookup_failure_is_unknown_not_empty(self) -> None:
+        """F6：查挂单失败 ≠ 无挂单——旧实现返回 []，腿判 SKIPPED，挂单成孤儿。"""
+        from execution.orders import OrderStateUnknown, reconcile_after_transient
+
+        class Rest:
+            def private_get(self, method, params):
+                raise TransientError("502")
+
+        with self.assertRaises(OrderStateUnknown):
+            reconcile_after_transient(Rest(), instrument=SHORT, label="L1")
+
+    def test_reconcile_cancel_failure_with_live_order_is_unknown(self) -> None:
+        from execution.orders import OrderStateUnknown, reconcile_after_transient
+
+        class Rest:
+            def private_get(self, method, params):
+                if method == "private/get_open_orders_by_instrument":
+                    return [{"order_id": "x1", "label": "L1"}]
+                if method == "private/get_order_state":
+                    return {"order_id": "x1", "order_state": "open"}
+                raise TransientError(method)
+
+        with self.assertRaises(OrderStateUnknown):
+            reconcile_after_transient(Rest(), instrument=SHORT, label="L1")
+
+    def test_reconcile_cancel_race_with_filled_order_is_resolved(self) -> None:
+        from execution.orders import reconcile_after_transient
+
+        class Rest:
+            def private_get(self, method, params):
+                if method == "private/get_open_orders_by_instrument":
+                    return [{"order_id": "x1", "label": "L1"}]
+                if method == "private/get_order_state":
+                    return {"order_id": "x1", "order_state": "filled", "filled_amount": 1.0}
+                raise RuntimeError("not_open_order")
+
+        self.assertEqual(reconcile_after_transient(Rest(), instrument=SHORT, label="L1"), ["x1"])
+
+    def test_cancel_and_recheck_failure_is_unknown(self) -> None:
+        from execution.orders import OrderStateUnknown, wait_for_order_fill
+
+        class Rest:
+            def private_get(self, method, params):
+                raise TransientError(method)
+
+        with self.assertRaisesRegex(OrderStateUnknown, "自动取消失败"):
+            wait_for_order_fill(
+                Rest(), {"order": {"order_id": "o1", "order_state": "open"}},
+                timeout_seconds=0.0, poll_interval_seconds=0.0,
+            )
+
+    def _submit_timeout_rest(self, history, *, lookup_fails=False):
+        class Rest(_BaseRest):
+            order_history_by_instrument = history
+
+            def __init__(self) -> None:
+                self.submitted: list[str] = []
+
+            def private_get(self, method, params):
+                if method in ("private/buy", "private/sell"):
+                    self.submitted.append(params["instrument_name"])
+                    if params["instrument_name"] == SHORT:
+                        raise TransientError("read timeout")
+                    return {"order": {"order_id": "ok", "order_state": "filled",
+                                      "filled_amount": params["amount"], "average_price": 0.05}}
+                if method == "private/get_open_orders_by_instrument" and lookup_fails:
+                    raise TransientError("502")
+                return super().private_get(method, params)
+
+        return Rest()
+
+    def test_unknown_state_aborts_round_even_for_reduce_only_leg(self) -> None:
+        """F6：查挂单失败 → ABORTED（旧实现 SKIPPED 后继续，后续腿与孤儿单并存）。"""
+        rest = self._submit_timeout_rest([], lookup_fails=True)
+        plan = _plan([
+            _order(instrument=SHORT, action="buy", reduce_only=True, phase="A"),
+            _order(instrument=HEDGE, action="buy", reduce_only=False, phase="B",
+                   label="test-b"),
+        ])
+        successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual(rest.submitted, [SHORT])
+        self.assertEqual((successes, failures), (0, 1))
+        self.assertTrue(any("订单状态未知" in m for m in plan.messages))
+
+
 if __name__ == "__main__":
     unittest.main()

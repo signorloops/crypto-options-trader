@@ -17,7 +17,12 @@ from deribit.orders_common import OrderPlan, RebalanceResult
 from deribit.planner import RebalancePlanner, _dedupe
 from deribit.rest import DeribitRest, TransientError
 from execution.live_state import position_residuals, positions_match
-from execution.orders import OrderNotConfirmed, reconcile_after_transient, wait_for_order_fill
+from execution.orders import (
+    OrderNotConfirmed,
+    OrderStateUnknown,
+    reconcile_after_transient,
+    wait_for_order_fill,
+)
 from models.fees import FeeSchedule
 
 logger = logging.getLogger(__name__)
@@ -266,10 +271,13 @@ class OptionsRebalancer(RebalancePlanner):
         order: OrderPlan,
         exc: Exception,
     ) -> OrderOutcome:
-        """三种异常恢复路径，返回该腿结果（均计失败，不影响调用方计数语义）。
+        """异常恢复路径，返回该腿结果（均计失败，不影响调用方计数语义）。
 
+        - OrderStateUnknown：订单可能仍挂着（查挂单或撤单失败）→ ABORTED，中止本轮
+          并拉下屏障（F6）。
         - TransientError：提交侧瞬时错误，订单可能已落地但未拿到 order_id。按 label
-          对账取消可能落地的挂单，满足「成交或取消」，再跳过该腿。
+          对账取消可能落地的挂单，满足「成交或取消」，再跳过该腿；对账失败走
+          OrderStateUnknown 路径。
         - OrderNotConfirmed：限价单超时/轮询失败后已干净取消（契约已满足）：跳过该腿。
           取消前若已部分成交，真实成交已落地（持仓已变），必须记录进 confirmed_orders，
           否则权利金与 entry_mark 永久丢失（审计 D4）。
@@ -277,10 +285,15 @@ class OptionsRebalancer(RebalancePlanner):
           ——账户会停在更高风险状态；开新仓腿失败则中止（后续新仓可能建立在错误
           前提上，审计 P1-6）。
         """
+        if isinstance(exc, OrderStateUnknown):
+            return self._abort_unknown(plan, order, exc)
         if isinstance(exc, TransientError):
-            cancelled = reconcile_after_transient(
-                self.rest, instrument=order.instrument, label=order.label,
-            )
+            try:
+                cancelled = reconcile_after_transient(
+                    self.rest, instrument=order.instrument, label=order.label,
+                )
+            except OrderStateUnknown as unknown:
+                return self._abort_unknown(plan, order, unknown)
             note = f"已取消可能落地的挂单 {cancelled}" if cancelled else "未发现可取消的挂单"
             plan.messages.append(f"瞬时错误，跳过 {order.instrument}: {exc}（{note}）")
             if order.phase in BARRIER_PHASES:
@@ -297,6 +310,14 @@ class OptionsRebalancer(RebalancePlanner):
             return outcome
         plan.messages.append(f"下单失败 {order.instrument}: {exc}")
         return OrderOutcome.FAILED if order.reduce_only else OrderOutcome.ABORTED
+
+    @staticmethod
+    def _abort_unknown(plan: RebalanceResult, order: OrderPlan, exc: Exception) -> OrderOutcome:
+        plan.messages.append(
+            f"订单状态未知 {order.instrument}: {exc}；中止本轮（降风险屏障拉下），"
+            "请核对该合约挂单与成交后再运行"
+        )
+        return OrderOutcome.ABORTED
 
     def _handle_not_confirmed(
         self,
