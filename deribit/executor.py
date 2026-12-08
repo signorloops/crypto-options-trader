@@ -7,6 +7,7 @@ Deribit 期权组合调仓执行器
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -20,6 +21,7 @@ from execution.live_state import position_residuals, positions_match
 from execution.orders import (
     OrderNotConfirmed,
     OrderStateUnknown,
+    fills_by_label,
     reconcile_after_transient,
     wait_for_order_fill,
 )
@@ -60,6 +62,10 @@ _PHASE_PRIORITY = {"A": 0, "B": 1, "C": 2, "D": 3}
 # 返回 True = 足额确认。run_trade 用它把 Perp 减仓放在 B 之前、Perp 加仓放在
 # C 之前（F3：先期权后 Perp 会留下裸空 Call / 无覆盖 Put）。
 PhaseHook = Callable[[], bool]
+
+# 提交响应丢失后按 label 清扫成交时，只认提交前这么久之内创建的订单：
+# 覆盖本地与交易所时钟偏差（DeribitRest.assert_clock_synced 容忍 60s）。
+_LABEL_SWEEP_SKEW_MS = 60_000
 
 
 def _barrier_kind(order: OrderPlan) -> str:
@@ -270,14 +276,17 @@ class OptionsRebalancer(RebalancePlanner):
         plan: RebalanceResult,
         order: OrderPlan,
         exc: Exception,
+        *,
+        submitted_ms: int | None = None,
     ) -> OrderOutcome:
-        """异常恢复路径，返回该腿结果（均计失败，不影响调用方计数语义）。
+        """异常恢复路径，返回该腿结果。
 
-        - OrderStateUnknown：订单可能仍挂着（查挂单或撤单失败）→ ABORTED，中止本轮
-          并拉下屏障（F6）。
+        - OrderStateUnknown：订单可能仍挂着 / 成交量未知（查询或撤单失败）→ ABORTED，
+          中止本轮并拉下屏障（F5/F6）。
         - TransientError：提交侧瞬时错误，订单可能已落地但未拿到 order_id。按 label
-          对账取消可能落地的挂单，满足「成交或取消」，再跳过该腿；对账失败走
-          OrderStateUnknown 路径。
+          对账取消可能落地的挂单，满足「成交或取消」；再按 label 清扫本腿成交并记录
+          （可成交限价常在提交瞬间成交，响应丢失时它已不在挂单里，F5）。足额 →
+          FILLED，否则跳过该腿。对账/清扫失败 → OrderStateUnknown 路径。
         - OrderNotConfirmed：限价单超时/轮询失败后已干净取消（契约已满足）：跳过该腿。
           取消前若已部分成交，真实成交已落地（持仓已变），必须记录进 confirmed_orders，
           否则权利金与 entry_mark 永久丢失（审计 D4）。
@@ -288,13 +297,29 @@ class OptionsRebalancer(RebalancePlanner):
         if isinstance(exc, OrderStateUnknown):
             return self._abort_unknown(plan, order, exc)
         if isinstance(exc, TransientError):
+            since = (
+                submitted_ms if submitted_ms is not None else int(time.time() * 1000)
+            ) - _LABEL_SWEEP_SKEW_MS
             try:
                 cancelled = reconcile_after_transient(
                     self.rest, instrument=order.instrument, label=order.label,
                 )
+                swept = fills_by_label(
+                    self.rest, instrument=order.instrument, label=order.label, since_ms=since,
+                )
             except OrderStateUnknown as unknown:
                 return self._abort_unknown(plan, order, unknown)
             note = f"已取消可能落地的挂单 {cancelled}" if cancelled else "未发现可取消的挂单"
+            swept_amount = sum(_filled_amount_of(fill) for fill in swept)
+            for fill in swept:
+                self._record_fill(plan, order=order, fill=fill, swept_after_transient=True)
+            if swept and swept_amount + 1e-9 >= order.amount:
+                plan.messages.append(
+                    f"瞬时错误但订单已成交 {order.instrument}: {swept_amount:.6g}（按 label 清扫记录）: {exc}"
+                )
+                return OrderOutcome.FILLED
+            if swept:
+                note += f"；按 label 清扫到部分成交 {swept_amount:.6g}/{order.amount:.6g} 已记录"
             plan.messages.append(f"瞬时错误，跳过 {order.instrument}: {exc}（{note}）")
             if order.phase in BARRIER_PHASES:
                 plan.messages.append(
@@ -341,10 +366,11 @@ class OptionsRebalancer(RebalancePlanner):
 
     def _run_single_leg(self, plan: RebalanceResult, order: OrderPlan) -> OrderOutcome:
         """执行单腿并把成交/异常落到 plan（消息 + confirmed_orders），返回结果。"""
+        submitted_ms = int(time.time() * 1000)
         try:
             outcome, filled = self._execute_single_order(order)
         except (TransientError, OrderNotConfirmed, RuntimeError) as exc:
-            return self._handle_order_exception(plan, order, exc)
+            return self._handle_order_exception(plan, order, exc, submitted_ms=submitted_ms)
         self._on_fill_outcome(plan, order=order, outcome=outcome, fill=filled)
         return outcome
 

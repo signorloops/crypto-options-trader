@@ -39,11 +39,15 @@ class OrderStateUnknown(RuntimeError):
 
 
 def _capture_partial_fill(rest, order_id: Any) -> dict | None:
-    """取消后 best-effort 取最终订单状态，提取已成交部分量。失败返回 None。"""
+    """撤单成功后取最终订单状态，提取已成交部分量。
+
+    查询失败抛 OrderStateUnknown：返回 None 会被调用方当成零成交跳过，
+    撤单前的部分成交就此漏记（F5）。
+    """
     try:
         st = rest.private_get("private/get_order_state", {"order_id": order_id}) or {}
-    except RuntimeError:
-        return None
+    except RuntimeError as exc:
+        raise OrderStateUnknown(f"订单 {order_id} 已撤单，但成交量查询失败: {exc}") from exc
     return {
         "order_id": str(order_id),
         "order_state": str(st.get("order_state", "")),
@@ -154,6 +158,45 @@ def reconcile_after_transient(
     return cancelled
 
 
+def fills_by_label(
+    rest,
+    *,
+    instrument: str,
+    label: str,
+    since_ms: int,
+) -> list[dict]:
+    """按 label 取本腿在 since_ms 之后已有成交的订单（提交响应丢失后的成交清扫）。
+
+    可成交限价（ask×(1+offset)）常在提交瞬间成交：响应丢失时订单已不在挂单里，
+    reconcile_after_transient 找不到它，旧实现记零成交跳过——权利金漏记（F5）。
+    label 是确定性的（同合约 / 方向 / 数量 / 目标），since_ms 排除更早运行的同名订单。
+    查询失败抛 OrderStateUnknown。返回字段与 _capture_partial_fill 一致。
+    """
+    try:
+        history = rest.private_get(
+            "private/get_order_history_by_instrument",
+            {"instrument_name": instrument, "count": 20},
+        ) or []
+    except RuntimeError as exc:
+        raise OrderStateUnknown(f"{instrument} 订单历史查询失败，label={label} 成交未知: {exc}") from exc
+    fills: list[dict] = []
+    for order in history:
+        if not isinstance(order, dict) or order.get("label") != label:
+            continue
+        if int(order.get("creation_timestamp", 0) or 0) < since_ms:
+            continue
+        amount = float(order.get("filled_amount", 0.0) or 0.0)
+        if amount <= 0.0:
+            continue
+        fills.append({
+            "order_id": str(order.get("order_id", "")),
+            "order_state": str(order.get("order_state", "")),
+            "filled_amount": amount,
+            "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
+        })
+    return fills
+
+
 def wait_for_order_fill(
     rest,
     result: dict[str, Any] | None,
@@ -169,7 +212,7 @@ def wait_for_order_fill(
     then OrderNotConfirmed is raised; transient get_order_state failures are
     retried a bounded number of times and, if persistent, the order is cancelled
     then OrderNotConfirmed is raised. A failed cancel (order may still be live)
-    raises OrderStateUnknown.
+    or a failed post-cancel fill lookup raises OrderStateUnknown.
     """
     order = (result or {}).get("order") or {}
     order_id = order.get("order_id")

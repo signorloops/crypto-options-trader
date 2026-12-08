@@ -82,6 +82,8 @@ class FakeDeribitRest:
     positions: ClassVar[list] = []
     open_orders_by_currency: ClassVar[list] = []
     open_orders_by_instrument: ClassVar[list] = []
+    # 提交瞬时错误后按 label 清扫成交（execution.orders.fills_by_label）
+    order_history_by_instrument: ClassVar[list] = []
     instrument: ClassVar[dict] = {"min_trade_amount": 0.1, "tick_size": 0.0005}
     book: ClassVar[dict] = {"best_bid_price": 0.049, "best_ask_price": 0.051, "mark_price": 0.05}
 
@@ -100,6 +102,8 @@ class FakeDeribitRest:
             return list(self.open_orders_by_currency)
         if method == "private/get_open_orders_by_instrument":
             return list(self.open_orders_by_instrument)
+        if method == "private/get_order_history_by_instrument":
+            return list(self.order_history_by_instrument)
         raise RuntimeError(method)
 
     def public_get(self, method, params):

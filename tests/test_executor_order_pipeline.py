@@ -521,7 +521,7 @@ class RiskReducingBarrierTest(unittest.TestCase):
 
 
 class OrderStateUnknownTest(unittest.TestCase):
-    """specs/tla OrderLifecycle F6：订单可能仍挂着时必须如实上报（中止），不得当作无挂单。"""
+    """specs/tla OrderLifecycle F5/F6：状态未知必须如实上报（中止），成交按 label 清扫入账。"""
 
     def test_reconcile_lookup_failure_is_unknown_not_empty(self) -> None:
         """F6：查挂单失败 ≠ 无挂单——旧实现返回 []，腿判 SKIPPED，挂单成孤儿。"""
@@ -561,6 +561,22 @@ class OrderStateUnknownTest(unittest.TestCase):
 
         self.assertEqual(reconcile_after_transient(Rest(), instrument=SHORT, label="L1"), ["x1"])
 
+    def test_capture_failure_after_cancel_is_unknown(self) -> None:
+        """F5：撤单成功但成交量查询失败——旧实现 partial_fill=None 按零成交跳过。"""
+        from execution.orders import OrderStateUnknown, wait_for_order_fill
+
+        class Rest:
+            def private_get(self, method, params):
+                if method == "private/cancel":
+                    return {}
+                raise TransientError(method)
+
+        with self.assertRaises(OrderStateUnknown):
+            wait_for_order_fill(
+                Rest(), {"order": {"order_id": "o1", "order_state": "open"}},
+                timeout_seconds=0.0, poll_interval_seconds=0.0,
+            )
+
     def test_cancel_and_recheck_failure_is_unknown(self) -> None:
         from execution.orders import OrderStateUnknown, wait_for_order_fill
 
@@ -573,6 +589,26 @@ class OrderStateUnknownTest(unittest.TestCase):
                 Rest(), {"order": {"order_id": "o1", "order_state": "open"}},
                 timeout_seconds=0.0, poll_interval_seconds=0.0,
             )
+
+    def test_fills_by_label_filters_label_time_and_zero_fills(self) -> None:
+        from execution.orders import fills_by_label
+
+        class Rest:
+            def private_get(self, method, params):
+                return [
+                    {"order_id": "a", "label": "L1", "creation_timestamp": 2_000,
+                     "filled_amount": 0.5, "average_price": 0.05, "order_state": "cancelled"},
+                    {"order_id": "old", "label": "L1", "creation_timestamp": 500,
+                     "filled_amount": 1.0, "order_state": "filled"},
+                    {"order_id": "b", "label": "L2", "creation_timestamp": 2_000,
+                     "filled_amount": 1.0, "order_state": "filled"},
+                    {"order_id": "c", "label": "L1", "creation_timestamp": 2_000,
+                     "filled_amount": 0.0, "order_state": "cancelled"},
+                ]
+
+        fills = fills_by_label(Rest(), instrument=SHORT, label="L1", since_ms=1_000)
+        self.assertEqual([f["order_id"] for f in fills], ["a"])
+        self.assertEqual(fills[0]["filled_amount"], 0.5)
 
     def _submit_timeout_rest(self, history, *, lookup_fails=False):
         class Rest(_BaseRest):
@@ -593,6 +629,39 @@ class OrderStateUnknownTest(unittest.TestCase):
                 return super().private_get(method, params)
 
         return Rest()
+
+    def _now_ms(self) -> int:
+        import time
+        return int(time.time() * 1000)
+
+    def test_submit_timeout_but_filled_is_recorded_as_filled(self) -> None:
+        """F5：可成交限价提交瞬间成交、响应丢失——旧实现 SKIPPED 且不记成交。"""
+        rest = self._submit_timeout_rest([{
+            "order_id": "lost-1", "label": "test-abc", "creation_timestamp": self._now_ms(),
+            "filled_amount": 1.0, "average_price": 0.06, "order_state": "filled",
+        }])
+        plan = _plan([_order(instrument=SHORT, action="buy", reduce_only=True, phase="A")])
+        successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual((successes, failures), (1, 0))
+        self.assertEqual(plan.confirmed_order_ids, ["lost-1"])
+        self.assertTrue(plan.confirmed_orders[0]["swept_after_transient"])
+
+    def test_submit_timeout_partial_fill_is_recorded_and_trips_barrier(self) -> None:
+        rest = self._submit_timeout_rest([{
+            "order_id": "lost-1", "label": "test-abc", "creation_timestamp": self._now_ms(),
+            "filled_amount": 0.4, "average_price": 0.06, "order_state": "cancelled",
+        }])
+        plan = _plan([
+            _order(instrument=SHORT, action="buy", reduce_only=True, phase="A"),
+            _order(instrument=NEW_SHORT, action="sell", reduce_only=False, phase="D",
+                   label="test-d"),
+        ])
+        _successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual(plan.confirmed_orders[0]["filled_amount"], 0.4)
+        self.assertNotIn(NEW_SHORT, rest.submitted)
+        self.assertEqual(failures, 2)
 
     def test_unknown_state_aborts_round_even_for_reduce_only_leg(self) -> None:
         """F6：查挂单失败 → ABORTED（旧实现 SKIPPED 后继续，后续腿与孤儿单并存）。"""

@@ -168,6 +168,8 @@ class DeribitExecutionTest(unittest.TestCase):
                     return {"order": {"order_id": "open-1", "order_state": "open"}}
                 if method == "private/cancel":
                     return {"order_id": "open-1"}
+                if method == "private/get_order_state":  # 撤单后成交量复查：零成交
+                    return {"order_id": "open-1", "order_state": "cancelled", "filled_amount": 0.0}
                 return super().private_get(method, params)
 
         rebalancer = make_rebalancer(FillThenOpenRest())
@@ -336,8 +338,14 @@ class DeribitExecutionTest(unittest.TestCase):
         class FakeRest:
             def private_get(self, method, params):
                 if method == "private/cancel":
+                    self.cancelled = True
                     return {"order_id": "open-1"}
+                if method == "private/get_order_state" and self.cancelled:
+                    # 撤单后成交量复查：零成交（复查失败会是 OrderStateUnknown）
+                    return {"order_id": "open-1", "order_state": "cancelled", "filled_amount": 0.0}
                 raise RuntimeError(method)
+
+            cancelled = False
 
         with self.assertRaises(OrderNotConfirmed):
             wait_for_order_fill(
