@@ -20,11 +20,32 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any
 
 logger = logging.getLogger(__name__)
+
+
+def durable_fsync(fd: int) -> None:
+    """把 fd 的数据真正写到存储介质。
+
+    macOS 的 fsync(2) 只把数据交给磁盘，盘内缓存仍可能在掉电时丢失或乱序写回；
+    要落盘需 fcntl(F_FULLFSYNC)（specs/tla/AtomicSave.tla F7：只用 os.fsync 时，
+    save() 返回后掉电，主文件与 .bak 可能同时不可读）。文件系统不支持时回退 os.fsync。
+    """
+    if sys.platform == "darwin":
+        import fcntl
+
+        full = getattr(fcntl, "F_FULLFSYNC", None)
+        if full is not None:
+            try:
+                fcntl.fcntl(fd, full)
+                return
+            except OSError:
+                pass
+    os.fsync(fd)
 
 
 def atomic_replace(path: Path, writer: Callable[[IO[bytes]], None]) -> Path:
@@ -36,14 +57,19 @@ def atomic_replace(path: Path, writer: Callable[[IO[bytes]], None]) -> Path:
        （load_with_bak）可无损回退到上一检查点；
     3) 目录项 fsync：保证 rename 本身落盘（掉电后目录不回到旧状态）；
        某些文件系统不支持目录 fsync，静默忽略——文件级 fsync 已兜底。
+    所有 fsync 走 durable_fsync（macOS 用 F_FULLFSYNC）；.bak 也落盘，否则掉电后
+    它可能是截断的拷贝，主文件损坏时无从回退。
     """
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "wb") as fh:
         writer(fh)
         fh.flush()
-        os.fsync(fh.fileno())
+        durable_fsync(fh.fileno())
     if path.exists():
-        shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+        bak = path.with_suffix(path.suffix + ".bak")
+        shutil.copy2(path, bak)
+        with open(bak, "rb") as bak_fh:
+            durable_fsync(bak_fh.fileno())
     tmp.replace(path)
     try:
         dir_fd = os.open(path.parent, os.O_RDONLY)
@@ -51,7 +77,7 @@ def atomic_replace(path: Path, writer: Callable[[IO[bytes]], None]) -> Path:
         dir_fd = None
     if dir_fd is not None:
         try:
-            os.fsync(dir_fd)
+            durable_fsync(dir_fd)
         except OSError:
             pass  # 某些文件系统不支持目录 fsync；文件级 fsync 已兜底
         finally:
