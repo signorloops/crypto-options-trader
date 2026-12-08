@@ -66,11 +66,16 @@ def _terminal_failure(order_id: Any, state: str, order: dict) -> Exception:
 
     市价单部分成交后剩余被撤 / MMP 撤单都会直接落到终态 cancelled：真实成交
     已落地（持仓已变），必须让调用方记录（审计 D4 同族），否则权利金/entry_mark
-    漏记、开仓腿还被判 ABORTED 中止整轮。零成交维持普通 RuntimeError 行为。
-    字段格式与 _capture_partial_fill 一致。
+    漏记、开仓腿还被判 ABORTED 中止整轮。字段格式与 _capture_partial_fill 一致。
+
+    零成交：cancelled 是干净终态（交易所侧撤单如 MMP、撤单竞态中先被撤），
+    「成交或取消」契约已满足，返回不带成交的 OrderNotConfirmed，调用方跳过
+    该腿而不是中止整轮；rejected 仍是普通 RuntimeError（下单被拒，按硬失败处理）。
     """
     amount = float(order.get("filled_amount", 0.0) or 0.0)
     if amount <= 0.0:
+        if state == "cancelled":
+            return OrderNotConfirmed(f"订单 {order_id} 状态为 {state}（零成交）")
         return RuntimeError(f"订单 {order_id} 状态为 {state}")
     return OrderNotConfirmed(
         f"订单 {order_id} 状态为 {state}（已部分成交 {amount:g}）",

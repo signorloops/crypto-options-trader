@@ -501,6 +501,36 @@ class CancelFillRaceTest(unittest.TestCase):
                 poll_interval_seconds=0.0,
             )
 
+    def test_race_resolving_cancelled_zero_fill_is_clean_skip(self) -> None:
+        """撤单失败、复查为 cancelled 且零成交（交易所侧已撤，如 MMP）：契约已满足，
+        是 OrderNotConfirmed（跳过该腿），不是让开仓腿中止整轮的硬失败。"""
+        from execution.orders import OrderNotConfirmed
+
+        rest = self._RaceRest({"order_id": "race-1", "order_state": "cancelled",
+                               "filled_amount": 0.0})
+        with self.assertRaises(OrderNotConfirmed) as ctx:
+            wait_for_order_fill(
+                rest,
+                {"order": {"order_id": "race-1", "order_state": "open"}},
+                timeout_seconds=0.0,
+                poll_interval_seconds=0.0,
+            )
+        self.assertIsNone(ctx.exception.partial_fill)
+
+    def test_executor_skips_open_leg_cancelled_with_zero_fill(self) -> None:
+        from deribit.executor import OrderOutcome
+
+        rest = self._RaceRest({"order_id": "race-1", "order_state": "cancelled",
+                               "filled_amount": 0.0})
+        rebalancer = make_rebalancer(rest)
+        plan = rebalancer.plan_rebalance({"BTC-260717-80000-P": -1.0})
+        self.assertEqual(len(plan.orders), 1)
+        with self.assertRaises(RuntimeError) as ctx:
+            rebalancer._execute_single_order(plan.orders[0])
+        outcome = rebalancer._handle_order_exception(plan, plan.orders[0], ctx.exception)
+        self.assertEqual(outcome, OrderOutcome.SKIPPED)  # 旧实现：开仓腿 ABORTED
+        self.assertEqual(plan.confirmed_order_ids, [])
+
     def test_executor_records_fill_won_in_cancel_race(self) -> None:
         rest = self._RaceRest({"order_id": "race-1", "order_state": "filled",
                                "filled_amount": 1.0, "average_price": 0.049})
