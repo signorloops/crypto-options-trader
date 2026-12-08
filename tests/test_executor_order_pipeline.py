@@ -365,5 +365,79 @@ class ExecuteOrdersPhaseBBarrierTest(unittest.TestCase):
         self.assertEqual(plan.blocked_dependents, [])
 
 
+class _ScriptedRest(_BaseRest):
+    """按合约脚本化下单结果：fail 集合内的合约抛 TransientError，partial 内的只成交 40%。"""
+
+    def __init__(self, *, fail=(), partial=()) -> None:
+        self.fail = set(fail)
+        self.partial = set(partial)
+        self.events: list[str] = []
+
+    def private_get(self, method, params):
+        if method in ("private/buy", "private/sell"):
+            sym = params["instrument_name"]
+            self.events.append(f"{method.split('/')[1]}:{sym}")
+            if sym in self.fail:
+                raise TransientError("timeout")
+            amount = params["amount"] * (0.4 if sym in self.partial else 1.0)
+            return {"order": {
+                "order_id": f"o-{len(self.events)}", "order_state": "filled",
+                "filled_amount": amount, "average_price": 0.05,
+            }}
+        if method == "private/get_open_orders_by_instrument":
+            return []
+        return super().private_get(method, params)
+
+
+OLD_SHORT = "BTC-10JUL26-90000-P"
+NEW_SHORT = "BTC-17JUL26-88000-P"
+OLD_TAIL = "BTC-25SEP26-60000-P"
+NEW_TAIL = "BTC-25DEC26-55000-P"
+
+
+def _abcd_plan() -> RebalanceResult:
+    return _plan([
+        _order(instrument=OLD_SHORT, action="buy", reduce_only=True, phase="A"),
+        _order(instrument=NEW_TAIL, action="buy", reduce_only=False, phase="B"),
+        _order(instrument=OLD_TAIL, action="sell", reduce_only=True, phase="C"),
+        _order(instrument=NEW_SHORT, action="sell", reduce_only=False, phase="D"),
+    ])
+
+
+class RiskReducingBarrierTest(unittest.TestCase):
+    """specs/tla RebalanceOrdering F1：A/B 任一未确认 → 阻止 C/D。"""
+
+    def _run(self, rest, plan):
+        return _rebalancer(rest)._execute_orders(plan)
+
+    def test_buyback_failure_blocks_new_short_and_hedge_sale(self) -> None:
+        """F1 / TP_RESELL：买回旧短腿失败时，不得再卖新短腿或旧保护（双倍短腿 / 裸奔）。"""
+        rest = _ScriptedRest(fail={OLD_SHORT})
+        plan = _abcd_plan()
+        successes, failures = self._run(rest, plan)
+
+        self.assertEqual(rest.events, [f"buy:{OLD_SHORT}", f"buy:{NEW_TAIL}"],
+                         "A 失败后 B（只降风险）继续，C/D 必须阻止")
+        self.assertEqual((successes, failures), (1, 3))
+        self.assertEqual(plan.blocked_dependents, [OLD_TAIL, NEW_SHORT])
+
+    def test_buyback_partial_fill_blocks_dependents_and_is_recorded(self) -> None:
+        rest = _ScriptedRest(partial={OLD_SHORT})
+        plan = _abcd_plan()
+        self._run(rest, plan)
+
+        self.assertNotIn(f"sell:{NEW_SHORT}", rest.events)
+        self.assertNotIn(f"sell:{OLD_TAIL}", rest.events)
+        self.assertTrue(plan.confirmed_orders[0]["partial_buyback"])
+        self.assertAlmostEqual(plan.confirmed_orders[0]["filled_amount"], 0.4)
+
+    def test_partial_buyback_outcome(self) -> None:
+        rest = _FilledRest(filled_amount=0.4)
+        outcome, _ = _rebalancer(rest)._execute_single_order(
+            _order(instrument=OLD_SHORT, phase="A", reduce_only=True),
+        )
+        self.assertIs(outcome, OrderOutcome.PARTIAL_BUYBACK)
+
+
 if __name__ == "__main__":
     unittest.main()

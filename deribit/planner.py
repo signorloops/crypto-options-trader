@@ -1,8 +1,8 @@
 """期权调仓规划域：目标持仓 → 订单计划（审计 #2 自 executor.py 拆出）。
 
 RebalancePlanner 负责「想下什么单」：行情/合约规则读取、张数与价格的
-网格量化、A→B→C→D 四阶段排序、对冲依赖门（Phase B mandatory hedge
-未确认则阻止依赖它的短腿）。下单与成交确认（「怎么下」）在
+网格量化、A→B→C→D 四阶段排序、降风险依赖门（A 买回短腿 / B mandatory
+hedge 不可执行则阻止依赖它们的 C/D 腿，specs/tla F1/F2）。下单与成交确认（「怎么下」）在
 deribit/executor.py 的 OptionsRebalancer 执行域——继承本类获得规划
 能力，方法名与拆分前逐一同名（测试 pin 不动）。
 
@@ -173,6 +173,7 @@ class RebalancePlanner:
         skip = self._order_skip_reason(
             amount, min_amount=min_amount, mid=mid, symbol=symbol, label=label,
             order_delta=order_delta,
+            buyback=is_close and order_delta > 0,
         )
         if skip:
             return None, skip
@@ -204,12 +205,17 @@ class RebalancePlanner:
         symbol: str,
         label: str,
         order_delta: float,
+        buyback: bool = False,
     ) -> str | None:
         """量化后不可下单的跳过原因；可执行返回 None。
 
         两道闸：最小下单量（amount ≤ 0 或 < min_amount，1e-12 容差吸收步长
         网格浮点残渣）与名义金额门槛 min_order_value（便宜的保护/尾部腿可能被
         跳过导致无套保——属配置权衡，消息中提示调整入口）。
+
+        buyback（Phase A：reduce_only 买回短腿）不受名义门槛约束：买回只降风险，
+        而跳过它会触发降风险屏障、连带阻止本轮全部 C/D 腿（TLA+ F1），
+        近乎归零的短腿会让策略在到期前一直无法开新短腿。
         """
         if amount <= 0 or amount + 1e-12 < min_amount:
             return (
@@ -217,7 +223,7 @@ class RebalancePlanner:
                 f"{amount:.6f} < 最小 {min_amount:g}"
             )
         notional = amount * mid
-        if notional < self.min_order_value:
+        if not buyback and notional < self.min_order_value:
             return (
                 f"跳过 {symbol} {label}: 名义金额 {notional:.6f} < 配置门槛 min_order_value "
                 f"{self.min_order_value:g}（便宜的保护/尾部腿可能被跳过、导致无套保；"
@@ -295,23 +301,26 @@ class RebalancePlanner:
     def _order_priority(order: OrderPlan) -> int:
         return {"A": 0, "B": 1, "C": 2, "D": 3}.get(order.phase, 3)
 
-    def _required_phase_b_instruments(
+    def _required_risk_reducing_legs(
         self,
         current_dict: dict[str, float],
         target_positions: dict[str, float],
         threshold: float,
-    ) -> list[str]:
-        """需要新开/加仓 long（mandatory hedge）的合约。"""
-        required: list[str] = []
+    ) -> list[tuple[str, str]]:
+        """目标要求、且属于降风险屏障的腿：(合约, 阶段)。
+
+        A = reduce_only 买回短腿，B = 新开/加仓 long（mandatory hedge）。
+        二者都是 C（卖旧保护）/ D（开新短腿）的前提（specs/tla F1/F2）。
+        """
+        required: list[tuple[str, str]] = []
         for sym in sorted(set(current_dict) | set(target_positions)):
             current = float(current_dict.get(sym, 0.0))
             target = float(target_positions.get(sym, 0.0))
             if abs(target - current) < threshold:
                 continue
             for order_delta, _label, is_close in self._order_slices(current, target):
-                if order_delta > 0 and not is_close:
-                    required.append(sym)
-                    break
+                if order_delta > 0:
+                    required.append((sym, "A" if is_close else "B"))
         return required
 
     def _apply_hedge_dependency_gate(
@@ -323,28 +332,27 @@ class RebalancePlanner:
         threshold: float,
         messages: list[str],
     ) -> tuple[list[OrderPlan], list[str], list[str], list[str]]:
-        """Phase B mandatory hedge 不可执行时，从计划中移除依赖它的 C（卖旧 long
-        保护）与 D（开新短腿）。
+        """降风险腿（A 买回短腿 / B mandatory hedge）不可执行时，从计划中移除
+        依赖它们的 C（卖旧 long 保护）与 D（开新短腿）。
 
         旧实现只移除 D：尾部滚动时新保护（B）被规划期丢弃，旧保护（C）照卖，
-        短 Put 裸奔（specs/tla F2，HEDGE_ROLL 反例）。
+        短 Put 裸奔；A 被丢弃时 C/D 也照常执行（specs/tla F1/F2，HEDGE_ROLL /
+        TP_RESELL 反例）。A/B 本身保留——它们只降风险。
         """
-        required_hedges = self._required_phase_b_instruments(
+        required = self._required_risk_reducing_legs(
             current_dict, target_positions, threshold,
         )
-        planned_hedges = {
-            order.instrument
-            for order in orders
-            if order.phase == "B"
-        }
-        unexecutable = [sym for sym in required_hedges if sym not in planned_hedges]
+        planned = {(order.instrument, order.phase) for order in orders}
+        missing = [(sym, phase) for sym, phase in required if (sym, phase) not in planned]
+        unexecutable = _dedupe([sym for sym, _phase in missing])
         planning_errors: list[str] = []
         blocked: list[str] = []
-        if not unexecutable:
+        if not missing:
             return orders, planning_errors, unexecutable, blocked
 
-        for sym in unexecutable:
-            err = f"mandatory hedge 不可执行: {sym}"
+        for sym, phase in missing:
+            kind = "mandatory hedge" if phase == "B" else "买回短腿"
+            err = f"{kind} 不可执行: {sym}"
             planning_errors.append(err)
             messages.append(err)
 
@@ -355,13 +363,12 @@ class RebalancePlanner:
                 kind = "dependent short" if order.phase == "D" else "long 保护卖出"
                 msg = (
                     f"阻止 {kind} {order.instrument}: "
-                    f"mandatory hedge 未进入可执行计划 ({', '.join(unexecutable)})"
+                    f"降风险腿未进入可执行计划 ({', '.join(unexecutable)})"
                 )
                 messages.append(msg)
                 planning_errors.append(msg)
                 continue
             kept.append(order)
-        # 去重但保序
         return kept, planning_errors, unexecutable, _dedupe(blocked)
 
     def plan_rebalance(
