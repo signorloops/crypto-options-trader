@@ -663,6 +663,44 @@ class OrderStateUnknownTest(unittest.TestCase):
         self.assertNotIn(NEW_SHORT, rest.submitted)
         self.assertEqual(failures, 2)
 
+    def test_sweep_ignores_fill_already_recorded_for_same_label(self) -> None:
+        """同量反转 -1 → +1：A 买回与 B 买入同 label。B 提交超时且未落地时，
+        清扫不得把 A 的成交算成 B 的——否则 B 判 FILLED、屏障不拉下，A 也被记两次。"""
+        now = self._now_ms()
+
+        class Rest(_BaseRest):
+            def __init__(self) -> None:
+                self.order_history_by_instrument = [{
+                    "order_id": "a-1", "label": "test-abc", "creation_timestamp": now,
+                    "filled_amount": 1.0, "average_price": 0.05, "order_state": "filled",
+                }]
+                self.submitted: list[tuple[str, str]] = []
+
+            def private_get(self, method, params):
+                if method in ("private/buy", "private/sell"):
+                    self.submitted.append((params["instrument_name"], params["label"]))
+                    if len(self.submitted) == 1:
+                        return {"order": {"order_id": "a-1", "order_state": "filled",
+                                          "filled_amount": 1.0, "average_price": 0.05}}
+                    if len(self.submitted) == 2:
+                        raise TransientError("read timeout")
+                    return {"order": {"order_id": "x", "order_state": "filled",
+                                      "filled_amount": params["amount"], "average_price": 0.05}}
+                return super().private_get(method, params)
+
+        rest = Rest()
+        plan = _plan([
+            _order(instrument=SHORT, action="buy", reduce_only=True, phase="A"),
+            _order(instrument=SHORT, action="buy", reduce_only=False, phase="B"),
+            _order(instrument=NEW_SHORT, action="sell", reduce_only=False, phase="D",
+                   label="test-d"),
+        ])
+        _successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual(plan.confirmed_order_ids, ["a-1"])
+        self.assertNotIn(NEW_SHORT, [inst for inst, _label in rest.submitted])
+        self.assertGreaterEqual(failures, 1)
+
     def test_unknown_state_aborts_round_even_for_reduce_only_leg(self) -> None:
         """F6：查挂单失败 → ABORTED（旧实现 SKIPPED 后继续，后续腿与孤儿单并存）。"""
         rest = self._submit_timeout_rest([], lookup_fails=True)

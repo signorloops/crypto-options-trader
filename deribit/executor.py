@@ -309,6 +309,10 @@ class OptionsRebalancer(RebalancePlanner):
                 )
             except OrderStateUnknown as unknown:
                 return self._abort_unknown(plan, order, unknown)
+            # label 只由（合约, 方向, 数量, 目标）决定：同量反转（-1 → +1）的 A 买回与
+            # B 买入同名。已记录的订单是别的腿的成交，不能再算作本腿的。
+            recorded = set(plan.confirmed_order_ids)
+            swept = [fill for fill in swept if str(fill.get("order_id", "")) not in recorded]
             note = f"已取消可能落地的挂单 {cancelled}" if cancelled else "未发现可取消的挂单"
             swept_amount = sum(_filled_amount_of(fill) for fill in swept)
             for fill in swept:
