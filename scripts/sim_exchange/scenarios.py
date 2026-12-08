@@ -189,6 +189,88 @@ def ordering_and_barrier(ctx: Context) -> list[dict]:
     return results
 
 
+def _book_depth(ctx: Context, name: str, side: str, limit: float) -> float:
+    """盘口 side（asks / bids）上价格不劣于 limit 的总量。"""
+    book = ctx.rest.public_get("public/get_order_book", {"instrument_name": name, "depth": 20})
+    better = (lambda p: p <= limit + 1e-12) if side == "asks" else (lambda p: p >= limit - 1e-12)
+    return sum(float(size) for price, size in book.get(side) or [] if better(float(price)))
+
+
+def check_books_by_history(ctx: Context, since_ms: int, instruments: list[str]) -> list[str]:
+    """fills 账本 vs 交易所订单历史（模拟交易所 / 真实 testnet 通用）：since_ms 之后本 label
+    前缀下每笔有成交的订单都在 fills 里、数量一致、无重复；落盘仓位 = 交易所。"""
+    problems = []
+    state = json.loads(LIVE_STATE_PATH.read_text(encoding="utf-8"))
+    fills = {str(f["order_id"]): f for f in state.get("fills", [])}
+    for name in instruments:
+        for order in _labelled_history(ctx, name, since_ms):
+            oid, filled = str(order["order_id"]), float(order.get("filled_amount") or 0)
+            if filled <= 0:
+                continue
+            fill = fills.get(oid)
+            if fill is None:
+                problems.append(f"漏记 {oid}：{order['direction']} {filled:g} {name}")
+            elif abs(float(fill["filled_amount"]) - filled) > 1e-9:
+                problems.append(f"数量不符 {oid}：fills {fill['filled_amount']} / 交易所 {filled}")
+    ids = [str(f["order_id"]) for f in state.get("fills", [])]
+    if len(ids) != len(set(ids)):
+        problems.append(f"fills 有重复 order_id：{ids}")
+    actual, saved = ctx.actual(), state.get("actual_positions", {})
+    for key in set(actual) | set(saved):
+        if abs(actual.get(key, 0.0) - saved.get(key, 0.0)) > 1e-9:
+            problems.append(f"落盘仓位 {key}={saved.get(key)}，交易所 {actual.get(key)}")
+    return problems
+
+
+PARTIAL_MAX_CONTRACTS = 50.0  # 真实 testnet 上愿意吃下的最大张数（权利金约 ≤ 3 BTC）
+
+
+def partial_fill(ctx: Context) -> list[dict]:
+    """真实盘口上的部分成交 → 超时撤单 → partial：买入量 = 限价内卖盘总量 + 0.5 张。
+
+    限价由执行器自己算（plan_rebalance），只挑卖盘吃得下、买盘也足够平仓的合约。
+    盘口若在等待期间被补满（全部成交），记为 note，不算失败——账本一致性照样核对。
+    要求账户起步为空；结束时平掉建的仓位。
+    """
+    if ctx.actual():
+        raise RuntimeError(f"账户已有仓位 {sorted(ctx.actual())}：部分成交场景需要空账户起步")
+    choice = None
+    for name in ctx.names.values():
+        orders = ctx.rebalancer.plan_rebalance({name: AMOUNT}).orders
+        if not orders or orders[0].limit_price is None:
+            continue
+        reachable = _book_depth(ctx, name, "asks", float(orders[0].limit_price))
+        if not 0 < reachable <= PARTIAL_MAX_CONTRACTS:
+            continue
+        sell_limit = ctx.rebalancer.plan_rebalance({name: -AMOUNT}).orders
+        if not sell_limit or _book_depth(ctx, name, "bids", float(sell_limit[0].limit_price or 0)) < reachable:
+            continue  # 买盘接不住，平仓会留残仓
+        choice = (name, reachable)
+        break
+    if choice is None:
+        return [{"name": "部分成交", "problems": [], "note": "没有合适的合约（卖盘超出上限或买盘太薄），跳过"}]
+    name, reachable = choice
+    amount = round(reachable + 0.5, 1)
+    t0 = int(time.time() * 1000)
+    rc, _ = run_target(ctx, tag="partial", option_target={name: amount}, perp_target=0)
+    got = ctx.actual().get(name, 0.0)
+    problems = check_books_by_history(ctx, t0, [name])
+    result = {"name": "部分成交", "instrument": name, "ordered": amount, "filled": got, "rc": rc,
+              "status": _live_status()}
+    if got < amount - 1e-9:
+        if rc != 1 or result["status"] != "partial":
+            problems.append(f"成交 {got}/{amount} 但返回码 {rc}、状态 {result['status']}，期望 1 / partial")
+        if ctx.rest.private_get("private/get_open_orders_by_currency", {"currency": "BTC"}):
+            problems.append("超时后仍有挂单未撤")
+    else:
+        result["note"] = "等待期间盘口被补满，全部成交，未形成部分成交"
+    result["problems"] = problems
+    cleanup(ctx)
+    if ctx.actual():
+        problems.append(f"清理后仍有仓位 {ctx.actual()}")
+    return [result]
+
+
 def cleanup(ctx: Context) -> None:
     left = ctx.actual()
     if left:
@@ -298,6 +380,11 @@ def run_all(ctx: Context) -> list[dict]:
     ctx.exchange.reset()
     shutil.rmtree(LIVE_STATE_PATH.parent, ignore_errors=True)
     for result in ordering_and_barrier(ctx):
+        ctx.log(f"==> {'OK ' if not result['problems'] else 'BAD'} {result['name']} {result['problems'] or ''}")
+        results.append(result)
+    ctx.exchange.reset()
+    shutil.rmtree(LIVE_STATE_PATH.parent, ignore_errors=True)
+    for result in partial_fill(ctx):
         ctx.log(f"==> {'OK ' if not result['problems'] else 'BAD'} {result['name']} {result['problems'] or ''}")
         results.append(result)
     return results

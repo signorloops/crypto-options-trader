@@ -106,7 +106,7 @@ class SimExchangeMatchingTest(unittest.TestCase):
 
 
 class SimExchangeScenariosTest(unittest.TestCase):
-    """离线行情上跑全部端到端场景（故障注入 8 个 + 顺序 + 屏障）。"""
+    """离线行情上跑全部端到端场景（故障注入 8 个 + 顺序 + 屏障 + 部分成交）。"""
 
     def test_offline_scenarios_all_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,8 +121,11 @@ class SimExchangeScenariosTest(unittest.TestCase):
             # 场景确实写在临时目录里，而不是 output/live/
             self.assertTrue((Path(tmp) / "live" / "execution_state.json").exists())
         self.assertEqual(proc.returncode, 0, proc.stdout[-3000:] + proc.stderr[-3000:])
-        self.assertEqual(len(results), 10)
+        self.assertEqual(len(results), 11)
         self.assertEqual([r["name"] for r in results if r["problems"]], [])
+        partial = results[-1]
+        self.assertEqual((partial["name"], partial["status"]), ("部分成交", "partial"))
+        self.assertLess(partial["filled"], partial["ordered"])
 
 
 if __name__ == "__main__":

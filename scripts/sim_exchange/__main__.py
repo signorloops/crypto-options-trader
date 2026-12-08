@@ -114,6 +114,10 @@ def main() -> int:
         ctx = scenarios.make_context(cfg, rest)
         ctx.log(f"合约：{ctx.names}")
         results = scenarios.ordering_and_barrier(ctx)
+        if not any(r["problems"] for r in results):
+            results += scenarios.partial_fill(ctx)
+        for r in results:
+            ctx.log(f"==> {'OK ' if not r['problems'] else 'BAD'} {r['name']} {r['problems'] or ''} {r.get('note', '')}")
     else:  # scenarios
         market = StaticMarket() if args.offline else TestnetMarket()
         exchange = SimExchange(state_path, market)

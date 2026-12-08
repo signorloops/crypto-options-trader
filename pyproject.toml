@@ -46,6 +46,8 @@ config = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 仓库根进 sys.path：`uv run pytest`（入口脚本）也能导入 scripts.sim_exchange，与 `python -m pytest` 一致
+pythonpath = ["."]
 addopts = "-q"
 
 [tool.ruff]

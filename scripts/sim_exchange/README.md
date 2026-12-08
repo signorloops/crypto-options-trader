@@ -29,11 +29,11 @@ uv run python -m scripts.sim_exchange run --adopt-state
 # 给接下来第 N 笔下单挂一次性故障（1 = 下一笔），再跑 run --execute 观察
 uv run python -m scripts.sim_exchange fault lost_response 1
 
-# 全部场景：8 个故障注入 + 下单顺序 + 降风险屏障；全部通过时退出码 0
+# 全部场景：8 个故障注入 + 下单顺序 + 降风险屏障 + 部分成交；全部通过时退出码 0
 uv run python -m scripts.sim_exchange scenarios             # 行情取自 testnet（部分成交场景要等满限价超时，比离线慢）
 uv run python -m scripts.sim_exchange scenarios --offline   # 离线，约 1 秒
 
-# 真实 testnet 账户上的下单顺序与屏障（需要 DERIBIT_API_KEY / DERIBIT_API_SECRET，账户须空仓）
+# 真实 testnet 账户上的下单顺序、屏障与部分成交（需要 DERIBIT_API_KEY / DERIBIT_API_SECRET，账户须空仓）
 uv run python -m scripts.sim_exchange testnet-ordering
 
 uv run python -m scripts.sim_exchange reset                 # 清空 --dir
@@ -69,6 +69,7 @@ uv run python -m scripts.sim_exchange reset                 # 清空 --dir
 | Perp 市价单部分成交 | d6c56da：部分成交量随异常落入 partial |
 | 下单顺序 | F3：A → Perp 平仓 → B → Perp 开仓 → C → D |
 | 降风险屏障 | F1 / F3：Perp 加仓 hook 失败后，C、D 不提交 |
+| 部分成交 | 买入量 = 执行器限价内的卖盘总量 + 0.5 张：先吃到的成交记账，剩余超时撤单，落 partial，不留挂单。按订单历史核对账本，所以真实 testnet 上也能跑 |
 
 `tests/test_sim_exchange.py` 有两部分：
 
