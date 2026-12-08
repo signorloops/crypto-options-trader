@@ -125,6 +125,33 @@ class PerpReversalRecoveryTest(unittest.TestCase):
         self.assertGreaterEqual(len(rest.placed), 2)
 
 
+    def test_split_reversal_open_failure_still_triggers_recovery(self) -> None:
+        """F3 把反转拆成减仓（hook B）/ 加仓（hook C）两个子计划后，加仓子计划只有
+        一步；开新仓失败仍须同轮补偿，不能停在 Perp 归零。"""
+        from deribit.perp import PerpExecutionError
+        from run_trade.executor import _split_perp_plan
+
+        rest = _ReversalPerpRest()
+        rest.pos = 100000.0  # 多 10000 张（10 USD / 张），与计划一致：平完恰为 0
+        executor = _make_perp_executor(rest)
+        plan = {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": -5000.0,
+            "target_btc": -0.05,
+            "steps": [
+                {"action": "sell", "amount": 10000.0, "reduce_only": True, "reason": "平旧仓"},
+                {"action": "sell", "amount": 5000.0, "reduce_only": False, "reason": "开新仓"},
+            ],
+        }
+        reduce_plan, increase_plan = _split_perp_plan(plan)
+        executor.execute_plan(reduce_plan, dry_run=False, order_type="market")
+        placed_before = len(rest.placed)
+        with self.assertRaisesRegex(PerpExecutionError, "补偿"):
+            executor.execute_plan(increase_plan, dry_run=False, order_type="market")
+        # 失败的开新仓 + 补偿单
+        self.assertEqual(len(rest.placed) - placed_before, 2)
+
+
 # ---------- 缺陷 4: 多步调仓失败携带已成交订单 ----------
 
 

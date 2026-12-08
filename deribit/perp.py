@@ -172,11 +172,15 @@ class PerpExecutor:
                 # 两步反转的第二步（开新仓）失败：账户停在对冲归零状态（审计 P1-7）。
                 # 无论瞬时错误是否伴随落地挂单，同轮都尝试补偿一次——把仓位推向
                 # 目标方向，避免裸暴露到下一轮。补偿失败如实报告。
+                # run_trade 把反转拆成减仓 / 加仓两个子计划（F3），加仓子计划只有
+                # 一步，由 reversal_open 标记它是已确认平仓之后的开新仓。
+                second_leg = (len(steps) > 1 and bool(confirmed_orders)) or bool(
+                    plan.get("reversal_open")
+                )
                 if (
                     index == len(steps) - 1
-                    and len(steps) > 1
+                    and second_leg
                     and not step.get("reduce_only", False)
-                    and confirmed_orders
                 ):
                     recovery = self._recover_reversal(plan, order_type, limit_offset_pct)
                     raise PerpExecutionError(

@@ -345,6 +345,11 @@ def _split_perp_plan(plan: dict | None) -> tuple[dict | None, dict | None]:
     reduce_target = 0.0 if increase_steps else target
     reduce_plan = sub(reduce_steps, reduce_target, None)
     increase_plan = sub(increase_steps, target, reduce_target if reduce_steps else None)
+    if reduce_plan and increase_plan:
+        # 反转的后半段：hook C 只在减仓子计划足额确认后运行（屏障），开新仓失败时
+        # 账户停在 Perp 归零。拆分后子计划只剩一步，PerpExecutor 据此标记仍做
+        # 同轮补偿（审计 P1-7）。
+        increase_plan["reversal_open"] = True
     return reduce_plan, increase_plan
 
 
