@@ -7,6 +7,11 @@ from typing import Any
 
 TERMINAL_FAILURE_STATES = {"cancelled", "rejected"}
 
+# 提交响应丢失后按 label 清扫成交时，只认提交前这么久之内创建的订单：覆盖本地与
+# 交易所的时钟偏差（DeribitRest.assert_clock_synced 默认容忍 30s，这里留一倍余量），
+# 同时排除更早运行留下的同名订单。
+LABEL_SWEEP_SKEW_MS = 60_000
+
 
 class OrderNotConfirmed(RuntimeError):
     """Order reached a known-clean terminal state (cancelled on timeout, or after

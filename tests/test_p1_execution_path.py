@@ -68,7 +68,8 @@ class _ReversalPerpRest:
     def private_get(self, method, params):
         if method == "private/get_position":
             return {"size": self.pos}  # usd size
-        if method == "private/get_open_orders_by_instrument":
+        if method in ("private/get_open_orders_by_instrument",
+                      "private/get_order_history_by_instrument"):
             return []
         if method == "private/get_instrument":
             return {"contract_size": 10, "settlement_currency": "BTC", "tick_size": 0.5}
@@ -166,7 +167,8 @@ class _StagedPerpRest:
     def private_get(self, method, params):
         if method == "private/get_position":
             return {"size": self.final_contracts * 10}
-        if method == "private/get_open_orders_by_instrument":
+        if method in ("private/get_open_orders_by_instrument",
+                      "private/get_order_history_by_instrument"):
             return []
         if method == "private/get_order_state":
             return {"order_id": params.get("order_id"), "order_state": "filled",
@@ -371,6 +373,92 @@ class Http400RpcErrorTest(unittest.TestCase):
         exc = _call_with_http_400(10009, "not_enough_funds", status=502)
         self.assertIsInstance(exc, TransientError)
 
+
+
+class _LandedPerpRest:
+    """单步 Perp 计划桩：submit 行为可配，记录订单历史以供按 label 清扫。"""
+
+    def __init__(self, *, mode: str):
+        self.mode = mode
+        self.pos_usd = 0.0
+        self.history: list[dict] = []
+        self.placed: list[dict] = []
+
+    def private_get(self, method, params):
+        import time as _time
+
+        if method == "private/get_position":
+            return {"size": self.pos_usd}
+        if method in ("private/buy", "private/sell"):
+            self.placed.append(params)
+            now = int(_time.time() * 1000)
+            if self.mode == "lost_response_then_cancel_race":
+                # 订单已挂上、响应丢失；稍后撤单时恰好成交
+                self.history.append({"order_id": "lost-1", "label": params["label"],
+                                     "creation_timestamp": now, "order_state": "open",
+                                     "filled_amount": 0.0, "direction": "sell"})
+                raise TransientError("read timeout")
+            # partial：限价单挂着，部分成交 30 USD 后超时被撤
+            self.history.append({"order_id": "part-1", "label": params["label"],
+                                 "creation_timestamp": now, "order_state": "open",
+                                 "filled_amount": 30.0, "average_price": 100000.0,
+                                 "direction": "sell"})
+            self.pos_usd = -30.0
+            return {"order": {"order_id": "part-1", "order_state": "open"}}
+        if method == "private/get_open_orders_by_instrument":
+            return [o for o in self.history if o["order_state"] == "open"]
+        if method == "private/cancel":
+            order = self.history[-1]
+            if self.mode == "lost_response_then_cancel_race":
+                order.update(order_state="filled", filled_amount=100.0, average_price=100000.0)
+                self.pos_usd = -100.0
+                raise ApiError("not_open_order")
+            order["order_state"] = "cancelled"
+            return {}
+        if method == "private/get_order_state":
+            order = next(o for o in self.history if o["order_id"] == params["order_id"])
+            return dict(order)
+        if method == "private/get_order_history_by_instrument":
+            return [dict(o) for o in reversed(self.history)]
+        raise RuntimeError(method)
+
+    def public_get(self, method, params):
+        return {"contract_size": 10, "settlement_currency": "BTC", "tick_size": 0.5}
+
+
+class PerpLandedFillsTest(unittest.TestCase):
+    """Perp 步骤失败时，已落地的真实成交必须进 confirmed_orders（否则 partial 的
+    fills 账本与交易所不一致）。"""
+
+    @staticmethod
+    def _plan() -> dict:
+        return {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": -10.0,
+            "steps": [{"action": "sell", "amount": 10.0, "reduce_only": False, "reason": "开仓"}],
+        }
+
+    def test_lost_response_filled_during_cancel_race_counts_as_filled(self) -> None:
+        rest = _LandedPerpRest(mode="lost_response_then_cancel_race")
+        result = _make_perp_executor(rest).execute_plan(
+            self._plan(), dry_run=False, order_type="market",
+        )
+        self.assertEqual([o["order_id"] for o in result["orders"]], ["lost-1"])
+        self.assertEqual(result["orders"][0]["direction"], "sell")
+        self.assertEqual(result["confirmed_contracts"], -10.0)
+
+    def test_partial_fill_before_timeout_cancel_is_carried(self) -> None:
+        from deribit.perp import PerpExecutionError
+
+        rest = _LandedPerpRest(mode="partial")
+        with self.assertRaises(PerpExecutionError) as ctx:
+            _make_perp_executor(rest).execute_plan(
+                self._plan(), dry_run=False, order_type="market",
+            )
+        orders = ctx.exception.confirmed_orders
+        self.assertEqual([o["order_id"] for o in orders], ["part-1"])
+        self.assertEqual(orders[0]["filled_amount"], 30.0)
+        self.assertEqual(orders[0]["direction"], "sell")
 
 if __name__ == "__main__":
     unittest.main()

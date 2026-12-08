@@ -2092,7 +2092,6 @@ JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh                  # current 行为 F1
 
 遗留 / 有意未做：
 - `LATE_LANDING`（提交请求在网关排队、客户端超时后才进撮合）客户端对账无法消除（label 不是幂等键），依赖轮末挂单检查与 `--monitor`；
-- Perp 腿提交超时后只做挂单对账、不做成交清扫（Perp 成交不进权利金池，由 `execute_plan` 末尾仓位核对兜底）；
 - 尚未在 testnet 上跑一轮完整的 `--plan` → `--execute`，确认新执行顺序与屏障在真实交易所上的行为；
 - `run_tlc.sh` 未接入 CI（需要 Java 与 tla2tools.jar）。
 

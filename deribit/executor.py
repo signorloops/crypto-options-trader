@@ -19,6 +19,7 @@ from deribit.planner import RebalancePlanner, _dedupe
 from deribit.rest import DeribitRest, TransientError
 from execution.live_state import position_residuals, positions_match
 from execution.orders import (
+    LABEL_SWEEP_SKEW_MS,
     OrderNotConfirmed,
     OrderStateUnknown,
     fills_by_label,
@@ -62,11 +63,6 @@ _PHASE_PRIORITY = {"A": 0, "B": 1, "C": 2, "D": 3}
 # 返回 True = 足额确认。run_trade 用它把 Perp 减仓放在 B 之前、Perp 加仓放在
 # C 之前（F3：先期权后 Perp 会留下裸空 Call / 无覆盖 Put）。
 PhaseHook = Callable[[], bool]
-
-# 提交响应丢失后按 label 清扫成交时，只认提交前这么久之内创建的订单：
-# 覆盖本地与交易所时钟偏差（DeribitRest.assert_clock_synced 容忍 60s）。
-_LABEL_SWEEP_SKEW_MS = 60_000
-
 
 def _barrier_kind(order: OrderPlan) -> str:
     return "mandatory hedge" if order.phase == "B" else "买回短腿"
@@ -299,7 +295,7 @@ class OptionsRebalancer(RebalancePlanner):
         if isinstance(exc, TransientError):
             since = (
                 submitted_ms if submitted_ms is not None else int(time.time() * 1000)
-            ) - _LABEL_SWEEP_SKEW_MS
+            ) - LABEL_SWEEP_SKEW_MS
             try:
                 cancelled = reconcile_after_transient(
                     self.rest, instrument=order.instrument, label=order.label,

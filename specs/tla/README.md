@@ -179,7 +179,7 @@ JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh -v                                  
 行为变化与剩余项：
 - 测试替身需要提供 `private/get_order_history_by_instrument`（`conftest.FakeDeribitRest` 已加空槽位），撤单后需要能查到 `get_order_state`；旧替身靠「查询失败当零成交」的漏洞通过。
 - Perp 两步反转（先平后开）现在拆成两个子计划：减仓在 hook `B`，开新仓在 hook `C`。加仓子计划带 `reversal_open` 标记，开新仓失败时 `_recover_reversal` 仍做同轮补偿；补偿后仍按失败处理，屏障阻止 C/D、落 partial。两种 Wheel 的 Perp 都不跨零，这条路径实际很少走到。
-- Perp 腿提交超时后只做挂单对账，不做成交清扫：Perp 成交不进权利金池，仓位由 `execute_plan` 末尾的仓位核对兜底。
+- Perp 腿失败时也按 label 清扫成交（`PerpExecutor._landed_fills`）：撤单前的部分成交、撤单竞态中的成交、提交响应丢失但已成交的订单都随 `PerpExecutionError.confirmed_orders` 落进 partial 的 fills；清扫到足额成交则这一步按成功继续。
 - `fills_by_label` 依赖 Deribit 订单历史返回已成交 / 部分成交订单的 `label` 与 `creation_timestamp`。2026-12-08 已在 testnet 上确认（默认参数、count=20）：全部成交、部分成交后撤单的订单都会返回，字段齐全，清扫量与交易所成交量一致；零成交撤单默认不返回，不影响清扫；结果按新到旧排序，提交后 0.2 秒内可见。
 - `LATE_LANDING`（网关排队后才进撮合）仍是剩余风险，见 F6。
 

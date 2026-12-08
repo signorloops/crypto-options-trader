@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import time
+
 from deribit.orders_common import make_order_label, slices
 from deribit.pricing import DEFAULT_PERP_TICK, round_to_tick
 from deribit.rest import DeribitRest
-from execution.orders import OrderStateUnknown, reconcile_after_transient, wait_for_order_fill
+from execution.orders import (
+    LABEL_SWEEP_SKEW_MS,
+    OrderStateUnknown,
+    fills_by_label,
+    reconcile_after_transient,
+    wait_for_order_fill,
+)
 from models.perp import (
     PERP_INSTRUMENT,
     InversePerpSpec,
@@ -148,6 +156,7 @@ class PerpExecutor:
         steps = plan.get("steps", [plan])
         for index, step in enumerate(steps):
             params = self._order_params(step, plan, order_type, limit_offset_pct, index=index)
+            submitted_ms = int(time.time() * 1000)
             try:
                 result = self.rest.private_get(f"private/{step['action']}", params)
                 confirmed_orders.append(wait_for_order_fill(
@@ -163,12 +172,22 @@ class PerpExecutor:
                     cancelled = reconcile_after_transient(
                         self.rest, instrument=self.symbol, label=params.get("label"),
                     )
+                    landed = self._landed_fills(
+                        exc, step=step, label=params.get("label"),
+                        since_ms=submitted_ms - LABEL_SWEEP_SKEW_MS, known=confirmed_orders,
+                    )
                 except OrderStateUnknown as unknown:
-                    # 挂单查询 / 撤单失败：订单可能仍挂着，不做反转补偿（可能叠加下单）。
+                    # 挂单查询 / 撤单 / 成交查询失败：订单可能仍挂着或成交量未知，
+                    # 不做反转补偿（可能叠加下单）。
                     raise PerpExecutionError(
                         f"{self.symbol} 步骤失败且订单状态未知（{unknown}），需人工核对挂单: {exc}",
                         confirmed_orders=confirmed_orders,
                     ) from exc
+                # 已落地的成交（撤单前部分成交、撤单竞态中成交、提交响应丢失但已成交）
+                # 先并入 confirmed_orders，否则 partial 状态的 fills 账本漏记。
+                confirmed_orders.extend(landed)
+                if any(str(f.get("order_state", "")).lower() == "filled" for f in landed):
+                    continue  # 这一步其实已足额成交，照常执行下一步
                 # 两步反转的第二步（开新仓）失败：账户停在对冲归零状态（审计 P1-7）。
                 # 无论瞬时错误是否伴随落地挂单，同轮都尝试补偿一次——把仓位推向
                 # 目标方向，避免裸暴露到下一轮。补偿失败如实报告。
@@ -209,6 +228,38 @@ class PerpExecutor:
             "order": confirmed_orders[-1] if confirmed_orders else {},
             "confirmed_contracts": confirmed_contracts,
         }
+
+    def _landed_fills(
+        self,
+        exc: Exception,
+        *,
+        step: dict,
+        label: str | None,
+        since_ms: int,
+        known: list[dict],
+    ) -> list[dict]:
+        """失败步骤已落地的成交：OrderNotConfirmed.partial_fill + 按 label 清扫。
+
+        与期权执行器的 F5 清扫同一机制：label 含步骤序号，since_ms 排除更早运行的
+        同名订单；已在 known 里的订单不重复记录。查询失败抛 OrderStateUnknown。
+        """
+        seen = {str(order.get("order_id", "")) for order in known}
+        candidates: list[dict] = []
+        partial = getattr(exc, "partial_fill", None)
+        if partial:
+            candidates.append(partial)
+        if label:
+            candidates.extend(
+                fills_by_label(self.rest, instrument=self.symbol, label=label, since_ms=since_ms)
+            )
+        landed: list[dict] = []
+        for fill in candidates:
+            order_id = str(fill.get("order_id", ""))
+            if float(fill.get("filled_amount", 0.0) or 0.0) <= 0.0 or order_id in seen:
+                continue
+            seen.add(order_id)
+            landed.append({**fill, "direction": fill.get("direction") or step["action"]})
+        return landed
 
     def _recover_reversal(
         self,
