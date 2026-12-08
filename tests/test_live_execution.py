@@ -74,18 +74,24 @@ class LiveExecutionTest(unittest.TestCase):
         self.assertEqual(cfg["perp"]["contract_size_usd"], 10.0)
         self.assertEqual(perp.spec.contract_size_usd, 10.0)
 
-    def test_live_execution_opens_options_before_perp_when_exposure_increases(self) -> None:
-        """B2：风险增加时也必须先确认期权（含保护腿），再开 Perp。"""
+    def test_live_execution_routes_perp_increase_before_new_shorts(self) -> None:
+        """F3（specs/tla）：Perp 加仓走 hook "C"——B 保护之后、C/D 新短腿之前。
+
+        旧顺序「期权全部 → Perp」在接管日先卖备兑 Call 再买 Perp，Perp 失败
+        留下裸空 Call。hook 在期权腿之间的实际调度由 _execute_orders 测试覆盖。
+        """
         calls: list[str] = []
 
         class FakePerp:
-            def execute_plan(self, *args, **kwargs):
-                calls.append("perp")
+            def execute_plan(self, plan, *args, **kwargs):
+                calls.append(f"perp:{plan['target_contracts']:.0f}")
                 return {"orders": [{"order_id": "perp-1"}]}
 
         class FakeRebalancer:
-            def execute_rebalance(self, target, **kwargs):
-                calls.append("options")
+            def execute_rebalance(self, target, *, phase_hooks=None, **kwargs):
+                calls.append(f"hooks:{','.join(sorted(phase_hooks or {}))}")
+                for key in sorted(phase_hooks or {}):
+                    phase_hooks[key]()
                 return type("Result", (), {"confirmed_order_ids": [], "executed": True})()
 
         target = {PERP_COL: 100.0, "BTC-260731-100000-C": -1.0}
@@ -98,7 +104,9 @@ class LiveExecutionTest(unittest.TestCase):
                 rebalancer=FakeRebalancer(),
                 perp=FakePerp(),
                 option_target={"BTC-260731-100000-C": -1.0},
-                perp_plan={"target_contracts": 100.0},
+                perp_plan={"target_contracts": 100.0, "steps": [
+                    {"action": "buy", "amount": 100.0, "reduce_only": False},
+                ]},
                 target=target,
                 actual={},
                 decision_date="2026-07-10",
@@ -107,7 +115,7 @@ class LiveExecutionTest(unittest.TestCase):
             )
 
         self.assertEqual(result, 0)
-        self.assertEqual(calls, ["options", "perp"])
+        self.assertEqual(calls, ["hooks:C", "perp:100"])
 
     def test_live_execution_skips_risk_increasing_perp_when_options_fail(self) -> None:
         """B2：期权未达标时不得开方向 Perp。"""
@@ -178,12 +186,13 @@ class LiveExecutionTest(unittest.TestCase):
                 )
 
         class FakeRebalancer:
-            def execute_rebalance(self, target, **kwargs):
+            def execute_rebalance(self, target, *, phase_hooks=None, **kwargs):
+                ok = all(phase_hooks[key]() for key in sorted(phase_hooks or {}))
                 return type(
                     "Result",
                     (),
                     {"confirmed_order_ids": ["opt-1"], "confirmed_orders": [option_fill],
-                     "executed": True},
+                     "executed": ok},
                 )()
 
         target = {"BTC-260731-100000-C": -1.0}

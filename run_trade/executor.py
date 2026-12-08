@@ -271,6 +271,42 @@ def _perp_fill_records(result: dict | None, symbol: str) -> list[dict]:
     ]
 
 
+def _split_perp_plan(plan: dict | None) -> tuple[dict | None, dict | None]:
+    """Perp 计划 → (减仓子计划, 加仓子计划)，按 |仓位| 方向切分。
+
+    切分树（orders_common.slices）给出的 reduce_only 步骤（减仓 / 反转先平）
+    只降 Perp 风险，非 reduce_only 步骤（开仓 / 反转后开）增加 Perp 风险。
+    反转时减仓子计划的目标为 0，加仓子计划从 0 开到最终目标。
+    """
+    if not plan:
+        return None, None
+    if not plan.get("steps"):  # 单步旧格式：整体归入一侧
+        return (plan, None) if plan.get("reduce_only", False) else (None, plan)
+    steps = list(plan["steps"])
+    reduce_steps = [step for step in steps if step.get("reduce_only", False)]
+    increase_steps = [step for step in steps if not step.get("reduce_only", False)]
+    target = float(plan["target_contracts"])
+
+    def sub(part: list[dict], sub_target: float, current: float | None) -> dict | None:
+        if not part:
+            return None
+        out = dict(plan)
+        out.update(
+            steps=part,
+            amount=sum(float(step.get("amount", 0.0)) for step in part),
+            action=part[0]["action"] if len(part) == 1 else "rebalance",
+            target_contracts=sub_target,
+        )
+        if current is not None:
+            out["current_contracts"] = current
+        return out
+
+    reduce_target = 0.0 if increase_steps else target
+    reduce_plan = sub(reduce_steps, reduce_target, None)
+    increase_plan = sub(increase_steps, target, reduce_target if reduce_steps else None)
+    return reduce_plan, increase_plan
+
+
 def _execute_live_target(
     cfg: dict,
     *,
@@ -292,32 +328,58 @@ def _execute_live_target(
     exec_cfg = cfg["execution"]
     perp_order_type = exec_cfg.get("perp_order_type", exec_cfg.get("order_type", "market"))
     perp_offset = exec_cfg.get("perp_limit_offset_pct", exec_cfg.get("limit_offset_pct", 0.002))
-    try:
-        # 先期权后 Perp：保护腿 / 短腿依赖屏障必须先确认，再开方向风险（审计 B2）。
-        # 旧逻辑在 perp 风险增加时先开 Perp，保护失败会留下裸方向敞口。
-        # option_plan（审计 #7）：把 run_strategy 已规划并展示给操作员的 plan
-        # 直接传入——execute_rebalance 不再二次规划，审阅的 plan 即执行的 plan。
-        option_result = rebalancer.execute_rebalance(
-            option_target, valuation_date=decision_date, plan=option_plan,
-        )
-        order_ids.extend(option_result.confirmed_order_ids)
-        fills.extend(getattr(option_result, "confirmed_orders", []))
-        option_fills_collected = True
-        if not option_result.executed:
-            raise RuntimeError("期权实际仓位未达到目标")
+    perp_symbol = getattr(perp, "symbol", PERP_INSTRUMENT)
+    perp_errors: list[Exception] = []
 
-        if perp_plan:
+    def perp_hook(sub_plan: dict) -> bool:
+        """在期权腿之间执行一段 Perp 子计划；成交落入 fills，异常留待落 partial。"""
+        try:
             perp_result = perp.execute_plan(
-                perp_plan,
+                sub_plan,
                 dry_run=False,
                 order_type=perp_order_type,
                 limit_offset_pct=perp_offset,
             )
-            order_ids.extend(
-                str(order.get("order_id", ""))
-                for order in (perp_result or {}).get("orders", [])
-            )
-            fills.extend(_perp_fill_records(perp_result, getattr(perp, "symbol", PERP_INSTRUMENT)))
+        except Exception as exc:
+            prior_orders = getattr(exc, "confirmed_orders", None)
+            if prior_orders:
+                # PerpExecutionError：已成交步骤并入 fills，否则权利金/仓位账目丢失。
+                fills.extend(_perp_fill_records({"orders": prior_orders}, perp_symbol))
+                order_ids.extend(str(order.get("order_id", "")) for order in prior_orders)
+            perp_errors.append(exc)
+            return False
+        order_ids.extend(
+            str(order.get("order_id", ""))
+            for order in (perp_result or {}).get("orders", [])
+        )
+        fills.extend(_perp_fill_records(perp_result, perp_symbol))
+        return True
+
+    # 降风险屏障顺序（specs/tla RebalanceOrdering FIX，F3）：
+    #   A 买回短腿 → Perp 减仓 → B 买保护 → Perp 加仓 → C 卖旧保护 → D 开新短腿
+    # 旧顺序「期权全部 → executed 才跑 Perp」在 Wheel 接管/行权当日先卖新短腿：
+    # 备兑 Call 先于 Perp 多头 / BTC 本位下 Put 先于 USD 覆盖，Perp 失败即裸空到下一轮。
+    # 保护腿仍先于 Perp 加仓（审计 B2 的约束保留）。
+    reduce_plan, increase_plan = _split_perp_plan(perp_plan)
+    phase_hooks = {}
+    if reduce_plan:
+        phase_hooks["B"] = lambda: perp_hook(reduce_plan)
+    if increase_plan:
+        phase_hooks["C"] = lambda: perp_hook(increase_plan)
+    try:
+        # option_plan（审计 #7）：把 run_strategy 已规划并展示给操作员的 plan
+        # 直接传入——execute_rebalance 不再二次规划，审阅的 plan 即执行的 plan。
+        option_result = rebalancer.execute_rebalance(
+            option_target, valuation_date=decision_date, plan=option_plan,
+            phase_hooks=phase_hooks,
+        )
+        order_ids.extend(option_result.confirmed_order_ids)
+        fills.extend(getattr(option_result, "confirmed_orders", []))
+        option_fills_collected = True
+        if perp_errors:
+            raise perp_errors[0]
+        if not option_result.executed:
+            raise RuntimeError("期权实际仓位未达到目标")
 
         confirmed = _actual_positions(rebalancer, perp)
         matched, mismatches = positions_match(
@@ -338,16 +400,7 @@ def _execute_live_target(
             # 期权成交与权利金现金流丢失。
             order_ids.extend(option_plan.confirmed_order_ids)
             fills.extend(option_plan.confirmed_orders)
-        prior_orders = getattr(exc, "confirmed_orders", None)
-        if prior_orders:
-            # PerpExecutionError：多步调仓前序步骤已成交的订单并入 fills 再落盘，
-            # 否则第一步成交不进 fills（权利金/仓位账目与交易所不一致）。
-            fills.extend(
-                _perp_fill_records({"orders": prior_orders}, getattr(perp, "symbol", PERP_INSTRUMENT))
-            )
-            order_ids.extend(
-                str(order.get("order_id", "")) for order in prior_orders
-            )
+        # PerpExecutionError 的前序成交已由 perp_hook 并入 fills（同一异常不重复并入）。
         try:
             confirmed = _actual_positions(rebalancer, perp)
         except Exception:

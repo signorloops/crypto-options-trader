@@ -7,6 +7,7 @@ Deribit 期权组合调仓执行器
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -43,10 +44,17 @@ def _filled_amount_of(fill: dict) -> float:
 
 
 # 降风险屏障（specs/tla/RebalanceOrdering.tla FIX 分支）：
-#   A（买回短腿）/ B（mandatory hedge）未足额确认 → 屏障拉下；
-#   拉下后只继续 A/B（只降风险），C/D 腿一律阻止。
+#   执行顺序 A → [hook "B"] → B → [hook "C"] → C → D
+#   A（买回短腿）/ B（mandatory hedge）/ 任一 hook 未足额确认 → 屏障拉下；
+#   拉下后只继续 A/B（只降风险），C/D 腿与尚未运行的 hook 一律阻止。
 BARRIER_PHASES = frozenset({"A", "B"})
 DEPENDENT_PHASES = frozenset({"C", "D"})
+_PHASE_PRIORITY = {"A": 0, "B": 1, "C": 2, "D": 3}
+
+# 阶段钩子：在第一笔 >= 该阶段的订单之前运行（无此类订单则在期权腿之后运行），
+# 返回 True = 足额确认。run_trade 用它把 Perp 减仓放在 B 之前、Perp 加仓放在
+# C 之前（F3：先期权后 Perp 会留下裸空 Call / 无覆盖 Put）。
+PhaseHook = Callable[[], bool]
 
 
 def _barrier_kind(order: OrderPlan) -> str:
@@ -322,18 +330,47 @@ class OptionsRebalancer(RebalancePlanner):
     def _execute_orders(
         self,
         plan: RebalanceResult,
+        *,
+        phase_hooks: Mapping[str, PhaseHook] | None = None,
     ) -> tuple[int, int]:
         """薄编排：遍历 plan.orders，维护降风险屏障，逐腿调 _run_single_leg，
         按 OrderOutcome 计数/拉屏障/中止。返回 (successes, failures)。
 
-        屏障（specs/tla F1）：A/B 任一腿未足额确认（部分成交/瞬时错误/未确认/
-        硬失败）→ 阻止后续 C/D 腿。旧实现只由 B 拉屏障：A 买回失败时照卖新短腿
+        屏障（specs/tla F1–F3）：A/B 任一腿未足额确认（部分成交/瞬时错误/未确认/
+        硬失败）、规划期已有降风险腿不可执行、或 phase_hooks 失败 → 阻止后续
+        C/D 腿与尚未运行的 hook。旧实现只由 B 拉屏障：A 买回失败时照卖新短腿
         （双倍短腿），照卖旧保护（短腿裸奔）。
+
+        successes 只数期权腿（调用方以 successes == len(plan.orders) 判足额）；
+        hook 失败 / 被阻止计入 failures。
         """
         successes = 0
         failures = 0
-        barrier_ok = True
+        barrier_ok = not plan.unexecutable_instruments
+        pending_hooks = sorted(
+            (phase_hooks or {}).items(), key=lambda item: _PHASE_PRIORITY[item[0]],
+        )
+
+        def run_hooks_until(priority: int) -> None:
+            nonlocal barrier_ok, failures
+            while pending_hooks and _PHASE_PRIORITY[pending_hooks[0][0]] <= priority:
+                phase, hook = pending_hooks.pop(0)
+                if not barrier_ok:
+                    plan.messages.append(f"阻止 {phase} 前置步骤：降风险屏障已拉下")
+                    failures += 1
+                    continue
+                try:
+                    ok = bool(hook())
+                except Exception as exc:  # hook 自行落账；此处只保证屏障语义
+                    plan.messages.append(f"{phase} 前置步骤异常: {type(exc).__name__}: {exc}")
+                    ok = False
+                if not ok:
+                    plan.messages.append(f"{phase} 前置步骤未确认，阻止后续 C/D 腿")
+                    barrier_ok = False
+                    failures += 1
+
         for order in plan.orders:
+            run_hooks_until(_PHASE_PRIORITY.get(order.phase, 3))
             if order.phase in DEPENDENT_PHASES and not barrier_ok:
                 plan.blocked_dependents.append(order.instrument)
                 plan.messages.append(
@@ -347,10 +384,11 @@ class OptionsRebalancer(RebalancePlanner):
                 successes += 1
             else:
                 failures += 1
-                if order.phase in BARRIER_PHASES:
+                if order.phase in BARRIER_PHASES or outcome is OrderOutcome.ABORTED:
                     barrier_ok = False
                 if outcome is OrderOutcome.ABORTED:
                     break
+        run_hooks_until(len(_PHASE_PRIORITY))
         plan.blocked_dependents = _dedupe(plan.blocked_dependents)
         return successes, failures
 
@@ -384,6 +422,7 @@ class OptionsRebalancer(RebalancePlanner):
         *,
         valuation_date: str = "",
         plan: RebalanceResult | None = None,
+        phase_hooks: Mapping[str, PhaseHook] | None = None,
     ) -> RebalanceResult:
         """执行调仓到目标仓位。
 
@@ -392,6 +431,9 @@ class OptionsRebalancer(RebalancePlanner):
         +逐合约 ticker/instrument，重复规划不仅双倍行情延迟，还会让
         「操作员审阅过的 plan」与「实际执行的 plan」来自两个不同时刻的
         盘口快照。None 时保持旧行为（内部自行规划）。
+
+        phase_hooks：{"B": fn, "C": fn}，见 _execute_orders。仅在真正下单时运行；
+        任一 hook 失败或被屏障阻止 → executed=False。dry_run / 存在挂单时不运行。
         """
         vd = valuation_date or datetime.now(UTC).date().isoformat()
         if plan is None:
@@ -411,18 +453,20 @@ class OptionsRebalancer(RebalancePlanner):
             return plan
 
         if not plan.orders:
+            _ok, hook_failures = self._execute_orders(plan, phase_hooks=phase_hooks)
             plan.confirmed_positions = self.get_positions().to_dict()
-            plan.executed, _ = positions_match(
+            matched, _ = positions_match(
                 plan.confirmed_positions,
                 plan.target_positions,
                 valuation_date=vd,
                 option_tolerance=float(self.rebalance_threshold),
             )
-            plan.messages.append("无需调仓" if plan.executed else "无可执行订单，但实际仓位未达到目标")
+            plan.executed = matched and hook_failures == 0
+            plan.messages.append("无需调仓" if matched else "无可执行订单，但实际仓位未达到目标")
             return plan
 
         # blocked_dependents 去重由 _execute_orders 内部完成
-        successes, failures = self._execute_orders(plan)
+        successes, failures = self._execute_orders(plan, phase_hooks=phase_hooks)
 
         try:
             plan.confirmed_positions = self.get_positions().to_dict()

@@ -405,10 +405,10 @@ def _abcd_plan() -> RebalanceResult:
 
 
 class RiskReducingBarrierTest(unittest.TestCase):
-    """specs/tla RebalanceOrdering F1：A/B 任一未确认 → 阻止 C/D。"""
+    """specs/tla RebalanceOrdering F1/F3：A/B/hook 任一未确认 → 阻止 C/D 与后续 hook。"""
 
-    def _run(self, rest, plan):
-        return _rebalancer(rest)._execute_orders(plan)
+    def _run(self, rest, plan, hooks=None):
+        return _rebalancer(rest)._execute_orders(plan, phase_hooks=hooks)
 
     def test_buyback_failure_blocks_new_short_and_hedge_sale(self) -> None:
         """F1 / TP_RESELL：买回旧短腿失败时，不得再卖新短腿或旧保护（双倍短腿 / 裸奔）。"""
@@ -437,6 +437,87 @@ class RiskReducingBarrierTest(unittest.TestCase):
             _order(instrument=OLD_SHORT, phase="A", reduce_only=True),
         )
         self.assertIs(outcome, OrderOutcome.PARTIAL_BUYBACK)
+
+    def test_hooks_run_between_phases(self) -> None:
+        """F3：A → hook B（Perp 减仓）→ B → hook C（Perp 加仓）→ C → D。"""
+        rest = _ScriptedRest()
+
+        def hook(name):
+            def run():
+                rest.events.append(f"hook:{name}")
+                return True
+            return run
+
+        plan = _abcd_plan()
+        successes, failures = self._run(rest, plan, {"C": hook("C"), "B": hook("B")})
+
+        self.assertEqual(rest.events, [
+            f"buy:{OLD_SHORT}", "hook:B", f"buy:{NEW_TAIL}", "hook:C",
+            f"sell:{OLD_TAIL}", f"sell:{NEW_SHORT}",
+        ])
+        self.assertEqual((successes, failures), (4, 0))
+
+    def test_failed_perp_increase_blocks_new_shorts(self) -> None:
+        """F3 / TAKEOVER_CC：Perp 加仓失败 → 不得卖出备兑 Call（否则裸空 Call）。"""
+        rest = _ScriptedRest()
+        plan = _abcd_plan()
+        successes, failures = self._run(rest, plan, {"C": lambda: False})
+
+        self.assertEqual(rest.events, [f"buy:{OLD_SHORT}", f"buy:{NEW_TAIL}"])
+        self.assertEqual((successes, failures), (2, 3))
+
+    def test_buyback_failure_blocks_perp_hooks(self) -> None:
+        """备兑 Call 未买回时不得先平 Perp（TLC 在第一版修复里找到的反例）。"""
+        rest = _ScriptedRest(fail={OLD_SHORT})
+        ran: list[str] = []
+        plan = _abcd_plan()
+        _s, failures = self._run(rest, plan, {
+            "B": lambda: ran.append("B") or True,
+            "C": lambda: ran.append("C") or True,
+        })
+
+        self.assertEqual(ran, [])
+        self.assertEqual(failures, 1 + 2 + 2)  # A + 两个 hook + C/D
+
+    def test_raising_hook_counts_as_failure(self) -> None:
+        def boom():
+            raise ValueError("perp down")
+
+        rest = _ScriptedRest()
+        plan = _abcd_plan()
+        _s, failures = self._run(rest, plan, {"B": boom})
+
+        self.assertNotIn(f"sell:{NEW_SHORT}", rest.events)
+        self.assertIn(f"buy:{NEW_TAIL}", rest.events)
+        self.assertEqual(failures, 3)
+
+    def test_hooks_run_after_options_when_no_later_phase(self) -> None:
+        rest = _ScriptedRest()
+        plan = _plan([_order(instrument=OLD_SHORT, action="buy", reduce_only=True, phase="A")])
+        self._run(rest, plan, {"C": lambda: rest.events.append("hook:C") or True})
+        self.assertEqual(rest.events, [f"buy:{OLD_SHORT}", "hook:C"])
+
+    def test_planning_unexecutable_leg_blocks_hooks(self) -> None:
+        plan = _plan([_order(instrument=NEW_SHORT, action="sell", phase="D")])
+        plan.unexecutable_instruments = [NEW_TAIL]
+        ran: list[str] = []
+        rest = _ScriptedRest()
+        self._run(rest, plan, {"C": lambda: ran.append("C") or True})
+        self.assertEqual(ran, [])
+        self.assertEqual(rest.events, [])
+
+    def test_execute_rebalance_runs_hooks_without_option_orders(self) -> None:
+        ran: list[str] = []
+        result = _rebalancer(_ScriptedRest()).execute_rebalance(
+            {}, plan=_plan([]), phase_hooks={"C": lambda: ran.append("C") or True},
+        )
+        self.assertEqual(ran, ["C"])
+        self.assertTrue(result.executed)
+
+        result = _rebalancer(_ScriptedRest()).execute_rebalance(
+            {}, plan=_plan([]), phase_hooks={"C": lambda: False},
+        )
+        self.assertFalse(result.executed)
 
 
 if __name__ == "__main__":

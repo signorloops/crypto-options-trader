@@ -737,7 +737,9 @@ class ExecutionExceptionDurabilityTest(unittest.TestCase):
                 raise KeyError("perp-boom")
 
         class FakeRebalancer:
-            def execute_rebalance(self, target, **kwargs):
+            def execute_rebalance(self, target, *, phase_hooks=None, **kwargs):
+                for key in sorted(phase_hooks or {}):
+                    phase_hooks[key]()
                 return type(
                     "Result",
                     (),
