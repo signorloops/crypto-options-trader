@@ -2,7 +2,9 @@
 
 ## Status
 
-accepted；2026-12 由 D-6（持有期崩盘深度 + 预算语义）与 D-7（perp 紧急缩减）修订。
+accepted；2026-12 由 D-6（持有期崩盘深度 + 预算语义）与 D-7（perp 紧急缩减）修订；
+2026-12 理论审查 #2 后 D-5 的定仓算法被 `btc-base-wheel.md` D-6（对组合总压力精确二分）
+取代，floor 计入 perp 盈亏，D-7 扩展为两种 perp 符号 + 缩减后买回失覆盖 Put。
 D-2/D-3 中「固定 −90% 网格 `DEFAULT_SPOT_SHOCKS`」与「未覆盖腿 `qty×K/S_min`」两处
 已被取代（`DEFAULT_SPOT_SHOCKS` 已删除），其余推理（1/S 发散、floor 独立于网格、
 width 降序贪心、kink 二分）不变。
@@ -117,6 +119,10 @@ span 是逐腿计价，floor 是全局配对。）
 
 ### D-5：sizing 必须跨过 cover 耗尽的 kink（P0-1 对抗复审回归）
 
+> **2026-12 已被取代**：`size_short_leg` 现对组合总压力直接二分（压力对新增张数凸 →
+> 可行集为含 0 的区间 → 二分是精确解），见 `btc-base-wheel.md` D-6。下文保留作为
+> kink 回归的历史推理；`test_sizing_respects_cover_exhaustion_kink` 仍钉住不变量。
+
 **历史 bug：P0-1 cover-exhaustion kink 回归**。`delivery_risk_floor_btc`
 落地后，对抗复审发现 `size_short_leg` 的新回归：
 
@@ -192,6 +198,10 @@ floor 从 max 里掉队。
 
 ### D-7（2026-12 硬伤审查 #2）：perp-only 组合超紧急线时缩减 perp
 
+> **2026-12 理论审查 #2 更新**：BTC 本位下 perp 是空头（持 USD），本节的「Put 行权
+> 转多头 perp」路径已删除；缩减逻辑对两种符号通用，lot 按 USD FIFO 消耗，缩减空
+> perp 后买回失去 USD 覆盖的 Put（`btc-base-wheel.md` D-7）。
+
 默认运行点端到端测试（`tests/test_default_operating_point.py`）发现：Put 被行权
 转为多头 perp 后，小额尾部翼到期、溢价池为负无法滚动，裸 perp 在续跌中压力
 损失升到 ~100% 权益；而 force-reduce 只会买回短期权，对 perp-only 组合什么都
@@ -223,6 +233,8 @@ floor 从 max 里掉队。
 - 贪心配对假设 long put 之间可互换（同 (strike, expiry) 聚合），跨 expiry
   的组合配对由到期守卫保证合法性，但未对「保留更远到期 long 应对后续
   rollover」做组合优化；
+- floor 计入 perp 在 S_min 处的盈亏（`perp_contracts` / `spec` 参数，与场景网格
+  同一深度）：空 perp（持 USD）覆盖的 Put 不再按裸 Put 计 floor（btc-base-wheel D-6）；
 - `span_lite` 对多头腿已不计 MM（审计 C1），但 floor 只覆盖 put 侧的
   delivery 风险；call 侧深崩（S→∞）在 inverse 计价下不发散（USD 损失
   有限、BTC 计价反而缩小），无需对称 floor——这是 inverse 结构的数学

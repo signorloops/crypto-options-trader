@@ -121,12 +121,12 @@ class AuditResidualA3A9Test(unittest.TestCase):
         """A9: 回滚后 premium_summary / pool / ledger 三者一致。"""
         date = pd.Timestamp("2026-07-10 09:00:00")
         quote = OptionQuote(
-            "BTC-260717-90000-P", "BTC", "20260717", 90_000, "P",
-            mark_price=0.02, mark_iv=0.50, delta=-0.25, index_price=100_000,
+            "BTC-260717-110000-C", "BTC", "20260717", 110_000, "C",
+            mark_price=0.02, mark_iv=0.50, delta=0.25, index_price=100_000,
             timestamp=datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
         )
         snap = OptionChainSnapshot("test", "BTC", quote.timestamp, [quote])
-        state = WheelState()
+        state = WheelState()  # 全币账户 → 卖备兑 Call
         cfg = WheelConfig(
             iv_rank_min=0.0,
             margin=MarginConfig(max_mm_pct_calm=1.0, new_risk_limit_calm=1.0),

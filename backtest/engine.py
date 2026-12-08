@@ -10,7 +10,7 @@ import pandas as pd
 from accounting.ledger import EventType, Ledger, LedgerEvent
 from accounting.portfolio import PositionBook
 from config.schema import DEFAULTS
-from models.fees import FeeSchedule, is_daily_option_expiry_by_creation
+from models.fees import FeeSchedule, is_daily_option_expiry_by_creation, option_tick_btc
 from models.instruments import PERP_COL
 from models.option_math import (
     DEFAULT_DECISION_HOUR_UTC,
@@ -91,6 +91,11 @@ class BacktestEngine:
         # 调用方会静默拿到零滑点。改读 DEFAULTS（与 yaml 逐值一致，有 parity 测试）。
         self.option_slippage_pct = float(
             backtest_cfg.get("option_slippage_pct", DEFAULTS["backtest"]["option_slippage_pct"])
+        )
+        # 理论审查 #5：按 mark 百分比的滑点对便宜价外期权偏乐观——Deribit 一档 tick
+        # （<0.005 BTC 为 0.0001）就可能是 mark 的 5–20%。成交价至少差 N 个 tick。
+        self.option_slippage_ticks = float(
+            backtest_cfg.get("option_slippage_ticks", DEFAULTS["backtest"]["option_slippage_ticks"])
         )
         # 回测行的决策时刻：与 step3 一致取 Deribit 08:00 UTC 交割之后（默认 09:00）。
         # 唯一事实源是 wheel.decision_hour_utc；backtest 段同名键仅为旧配置
@@ -688,10 +693,16 @@ class BacktestEngine:
         return float(ledger.cash_btc or 0.0) + book.option_value_btc(marks.to_dict(), exclude={self.perp_col})
 
     def _trade_price(self, mark_price: float, delta: float) -> float:
-        if mark_price <= 0 or self.option_slippage_pct <= 0:
+        """买入 mark + 冲击、卖出 mark − 冲击；冲击 = max(百分比 × mark, N × tick)。"""
+        if mark_price <= 0:
             return mark_price
-        multiplier = 1.0 + self.option_slippage_pct if delta > 0 else 1.0 - self.option_slippage_pct
-        return max(mark_price * multiplier, 0.0)
+        impact = max(
+            self.option_slippage_pct * mark_price,
+            self.option_slippage_ticks * option_tick_btc(mark_price),
+        )
+        if impact <= 0:
+            return mark_price
+        return mark_price + impact if delta > 0 else max(mark_price - impact, 0.0)
 
     def _is_expiry(self, symbol: str, date: str) -> bool:
         """date (YYYY-MM-DD) 是否为该期权合约的到期日（到期现金结算无手续费）。"""

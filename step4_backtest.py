@@ -87,9 +87,13 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
         f"最大回撤 BTC/USD: {report.max_drawdown_btc:.2%} / {report.max_drawdown_usd:.2%}"
     )
     logger.info(
-        f"尾部损失(5%%) BTC/USD: {report.tail_loss_btc:.4%} / {report.tail_loss_usd:.4%}"
+        f"日收益 VaR(5%) BTC/USD: {report.tail_loss_btc:.4%} / {report.tail_loss_usd:.4%}"
     )
-    logger.info(f"Sharpe (BTC, 365d): {report.sharpe_btc:.2f}")
+    logger.info(
+        f"日收益 ES(5%) / ES(1%) / 最差日 BTC: {report.es_5_btc:.4%} / {report.es_1_btc:.4%} / "
+        f"{report.worst_day_btc:.4%}  偏度 {report.skew_btc:.2f}"
+    )
+    logger.info(f"Sharpe (BTC, 365d): {report.sharpe_btc:.2f}（负偏策略的 Sharpe 会高估，先看 ES/回撤）")
     logger.info(
         f"Buy&Hold CAGR BTC/USD: {report.buy_hold_cagr_btc:.2%} / {report.buy_hold_cagr_usd:.2%}"
     )

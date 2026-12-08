@@ -16,7 +16,13 @@ from models.symbols import OptionQuote
 from risk.limits import RiskManager
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.intents import intents_from_target_positions
-from strategy.lots import close_lots_when_perp_flat, reduce_lots_on_itm_call
+from strategy.lots import (
+    close_lots_when_perp_flat,
+    reduce_lots_usd,
+    short_perp_usd,
+    uncovered_put_contracts,
+    weighted_basis_usd,
+)
 from strategy.tail import TailConfig, choose_tail_side, normalize_tail_sides
 from strategy.tail_engine.helpers import (
     _action_maps,
@@ -61,7 +67,7 @@ def _manage_tail(
     _settle_expired_wings(context, transition, delivery_price=delivery_price)
     for side in list(transition.wings):
         _roll_expiring_wing(context, transition, side)
-    exposure = _exposure(st)
+    exposure = _exposure(st, get_perp_spec(PERP_INSTRUMENT, cfg))
     side = choose_tail_side(exposure)
     sides = normalize_tail_sides(side)
     _drop_unneeded_wings(context, transition, sides)
@@ -202,11 +208,6 @@ def _rollback_rejected_opens(
                 st.premium.reverse_credit(
                     credit, f"风控拒绝回滚 {action.symbol}", ds,
                 )
-            if st.lots and action.metadata.get("option_type") == "C":
-                from strategy.lots import OPTION_CONTRACT_SIZE_BTC, release_call_cover
-                release_call_cover(
-                    st.lots, abs(float(action.quantity_delta)) * OPTION_CONTRACT_SIZE_BTC,
-                )
         elif action.action_type == StrategyActionType.SELL_TAIL:
             credit = float(action.cashflow_btc or 0.0)
             if credit > 0:
@@ -302,8 +303,14 @@ def _force_reduce_margin(
         extra_longs=extra_longs, limit_kind="reduce",
     )
     while mm_pct > mm_limit and st.shorts:
+        # 只买回「移除后压力确实下降」的腿：BTC 本位下 USD 阶段的压力常来自空 perp
+        # 的上涨情景，买回有覆盖的 OTM Put 不降压力、白付权利金（同理旧设计里
+        # 多头 perp 的下跌情景下买回 Call 无用）。
+        reducing = [s for s in st.shorts if _stress_without(st, s, spot, tail, opt_size, wcfg, regime, extra_longs) < mm_btc - 1e-12]
+        if not reducing:
+            break
         leg = max(
-            st.shorts,
+            reducing,
             key=lambda s: (
                 1 if s.tenor == "daily" else 0,
                 _symbol_price_btc(s.quote.raw_symbol, snap, spot, date) * s.contracts,
@@ -338,19 +345,77 @@ def _force_reduce_margin(
             st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
             extra_longs=extra_longs, limit_kind="reduce",
         )
-    if mm_pct > mm_limit and st.perp_contracts > 0:
+    if mm_pct > mm_limit and st.perp_contracts != 0:
         perp_actions, perp_logs = _force_reduce_perp(
             st, spot, ds, tail, opt_size if tail else 0.0, wcfg, regime,
             extra_longs=extra_longs, mm_pct=mm_pct, mm_limit=mm_limit,
         )
         actions.extend(perp_actions)
         logs.extend(perp_logs)
+        if perp_actions and not getattr(wcfg, "allow_naked_puts", False):
+            _buy_back_uncovered_puts(st, snap, spot, date, ds, wcfg, actions, logs)
     # 返回给 RiskManager 的仍是 new_risk 上限
     mm_btc, mm_pct, new_risk_limit = portfolio_margin_btc(
         st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
         extra_longs=extra_longs, limit_kind="new_risk",
     )
     return actions, logs, mm_btc, mm_pct, new_risk_limit
+
+
+def _buy_back_uncovered_puts(st: WheelState, snap, spot, date, ds, wcfg, actions, logs) -> None:
+    """缩减空 perp（花掉 USD）后，买回失去 USD 覆盖的 short Put（BTC 本位不变量）。
+
+    Put 是「用 K 的 USD 买回币」的承诺；USD 被强平用掉后，这部分 Put 在币本位下
+    亏损 (K−S)/S 无界。按 uncovered_put_contracts 的口径（USD 先覆盖高行权价）从
+    最低行权价开始买回超额张数，可部分买回。
+    """
+    spec = wcfg.perp_spec or get_perp_spec(PERP_INSTRUMENT)
+    excess = uncovered_put_contracts(st.shorts, st.perp_contracts, spec)
+    if excess <= 1e-9:
+        return
+    puts = sorted((s for s in st.shorts if s.option_type == "P"), key=lambda s: float(s.quote.strike))
+    for leg in puts:
+        if excess <= 1e-9:
+            break
+        qty = min(leg.contracts, excess)
+        price = _symbol_price_btc(leg.quote.raw_symbol, snap, spot, date)
+        cost = price * qty
+        reason = f"USD 缩减后买回失覆盖 Put {leg.quote.raw_symbol}"
+        st.premium.force_debit(cost, reason, ds)
+        remaining = leg.contracts - qty
+        if remaining <= 1e-9:
+            _remove_leg(st, leg)
+            remaining = 0.0
+        else:
+            leg.contracts = remaining
+        actions.append(StrategyAction(
+            date=ds,
+            action_type=StrategyActionType.BUY_TO_CLOSE_OPTION,
+            symbol=leg.quote.raw_symbol,
+            quantity_delta=qty,
+            target_quantity=-remaining,
+            price_btc=price,
+            cashflow_btc=-cost,
+            reason=reason,
+            metadata={"risk_control": "force_reduce_margin", "option_type": "P", "tenor": leg.tenor},
+        ))
+        logs.append(f"{reason} ×{qty:.2f}（USD 覆盖不足）")
+        excess -= qty
+    sync_phase(st)
+
+
+def _stress_without(st: WheelState, leg, spot, tail, opt_size, wcfg, regime, extra_longs) -> float:
+    """移除某条短腿后的压力损失（BTC）；只读，不改 st。"""
+    original = st.shorts
+    st.shorts = [s for s in original if s is not leg]
+    try:
+        mm, _, _ = portfolio_margin_btc(
+            st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
+            extra_longs=extra_longs, limit_kind="reduce",
+        )
+    finally:
+        st.shorts = original
+    return mm
 
 
 def _force_reduce_perp(
@@ -366,13 +431,11 @@ def _force_reduce_perp(
     mm_pct: float,
     mm_limit: float,
 ) -> tuple[list[StrategyAction], list[str]]:
-    """短腿已全部买回、压力损失仍超紧急线 → 缩减多头 perp 至恰好不超线（止损）。
+    """买回短腿已无法降压、压力损失仍超紧急线 → 把 perp 向 0 缩减至恰好不超线。
 
-    硬伤审查 #2 的默认运行点端到端测试发现：Put 被行权转成多头 perp 后，尾部翼
-    到期且溢价池为负无法滚动，裸 perp 在续跌中压力损失升到 ~100% 权益——而旧
-    force-reduce 只会买回短期权，对 perp-only 组合什么都不做，emergency_reduce_limit
-    形同虚设。现按二分找「保留张数上限」，只平超出部分；lot 合成敞口同步按 BTC
-    名义缩减（复用 ITM Call 平 perp 的 lot 口径），全平时关闭所有 lot。
+    BTC 本位下 perp 是空头（= 持有的 USD）：缩减即「提前用 USD 买回币」，lot 按
+    USD FIFO 消耗。按二分找「保留比例上限」，只平超出部分；全平时关闭所有 lot。
+    旧设计（多头 perp）同一路径即止损，两种符号共用。
     """
     spec = wcfg.perp_spec or get_perp_spec(PERP_INSTRUMENT)
     original = st.perp_contracts
@@ -391,25 +454,25 @@ def _force_reduce_perp(
     if stress_pct(0.0) > mm_limit:
         kept = 0.0
     else:
-        lo, hi = 0.0, original
+        lo, hi = 0.0, 1.0
         for _ in range(60):
             mid = (lo + hi) / 2
-            if stress_pct(mid) <= mm_limit:
+            if stress_pct(original * mid) <= mm_limit:
                 lo = mid
             else:
                 hi = mid
-        kept = lo
+        kept = original * lo
     cut = original - kept
-    if cut <= 1e-9:
+    if abs(cut) <= 1e-9:
         return [], []
-    cut_btc = btc_exposure_from_contracts(cut, spot, spec)
-    if st.lots:
-        reduce_lots_on_itm_call(st.lots, cut_btc)
+    cut_btc = abs(btc_exposure_from_contracts(cut, spot, spec))
+    if st.lots and original < 0:
+        reduce_lots_usd(st.lots, short_perp_usd(original, spec) - short_perp_usd(kept, spec))
     st.perp_contracts = kept
-    if st.perp_contracts <= 1e-9:
+    if abs(st.perp_contracts) <= 1e-9:
         st.perp_contracts = 0.0
-        st.basis_strike = 0.0
         close_lots_when_perp_flat(st.lots)
+    st.basis_strike = weighted_basis_usd(st.lots)
     sync_phase(st)
     reason = "压力损失超紧急线强制缩减 perp"
     action = StrategyAction(
@@ -427,4 +490,4 @@ def _force_reduce_perp(
             "closed_synthetic_btc": cut_btc,
         },
     )
-    return [action], [f"{reason} {cut:.0f} 张（≈{cut_btc:.4f} BTC），压力 {mm_pct:.1%} > {mm_limit:.0%}"]
+    return [action], [f"{reason} {abs(cut):.0f} 张（≈{cut_btc:.4f} BTC），压力 {mm_pct:.1%} > {mm_limit:.0%}"]

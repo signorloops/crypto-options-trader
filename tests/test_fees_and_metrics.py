@@ -69,6 +69,7 @@ class BacktestFeeIntegrationTest(unittest.TestCase):
             "backtest": {
                 "option_fee_btc_per_contract": 0.0,
                 "option_slippage_pct": 0.0,
+                "option_slippage_ticks": 0.0,
                 "perp_funding_rate_daily": 0.0,
                 "option_delivery_rate": 0.00015,
                 "allow_delivery_price_proxy": True,
@@ -103,6 +104,7 @@ class BacktestFeeIntegrationTest(unittest.TestCase):
                 "option_trade_fee_btc": 0.0003,
                 "option_trade_fee_cap_pct": 0.125,
                 "option_slippage_pct": 0.0,
+                "option_slippage_ticks": 0.0,
                 "perp_funding_rate_daily": 0.0,
             },
         }

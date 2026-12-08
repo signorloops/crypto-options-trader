@@ -38,9 +38,9 @@ from models.margin import (
     size_short_leg,
 )
 from models.option_math import option_payoff_btc
-from models.perp import InversePerpSpec, btc_exposure_from_contracts
+from models.perp import InversePerpSpec
 from models.symbols import OptionQuote
-from strategy.lots import OPTION_CONTRACT_SIZE_BTC, open_synthetic_lot
+from strategy.lots import OPTION_CONTRACT_SIZE_BTC, coin_btc, short_perp_usd
 from strategy.tail_engine.lifecycle import _wing_quantity_for_side
 from strategy.wheel import ShortLeg, WheelConfig, WheelState
 from strategy.wheel_lifecycle import _settle_expired_legs
@@ -94,103 +94,70 @@ class StressMultiplierSymmetryTest(unittest.TestCase):
         self.assertAlmostEqual(mm_far, expected)
 
 
-class ItmCallCloseReservesCoverTest(unittest.TestCase):
-    """修复 2：ITM 周 Call 结算不得把其余 short Call 的 perp cover 平掉。"""
+class ItmCallAssignmentKeepsRemainingCallsCoveredTest(unittest.TestCase):
+    """修复 2（BTC 本位重述）：周 Call ITM 卖币换 USD 后，其余 short Call 仍由余币覆盖。
 
-    def test_close_leaves_cover_for_remaining_calls(self) -> None:
-        # 90k 接管 1 张 Put → lot 1.0 BTC，perp 9000 张；rally 到 150k 后
-        # perp BTC 敞口 = 0.6 < 到期周 Call 名义 0.7。旧逻辑全平 → 0.3 日 Call 变裸卖。
+    旧设计里这条不变量靠「平 perp 时保留 cover」维持；BTC 本位下 Call 由币覆盖，
+    现金结算 + c×K USD 空 perp 精确复制实物交割，剩余的币恰好等于未到期 Call 张数。
+    """
+
+    def test_remaining_calls_stay_covered_by_coin(self) -> None:
         weekly_call = _quote("BTC-260710-120000-C", 120_000, "C", 0.05, 0.9, expiry="20260710")
         daily_call = _quote("BTC-260713-140000-C", 140_000, "C", 0.01, 0.5, expiry="20260713")
-        state = WheelState(
-            shorts=[
-                ShortLeg(weekly_call, 0.05, "weekly", "C", 0.7),
-                ShortLeg(daily_call, 0.01, "daily", "C", 0.3),
-            ],
-            perp_contracts=9_000.0,
-            basis_strike=90_000.0,
-        )
-        state.lots.append(open_synthetic_lot(
-            source_put_symbol="BTC-260703-90000-P",
-            settlement_event_id="settle:test",
-            option_contracts=1.0,
-            perp_instrument=SPEC.symbol,
-            perp_contracts=9_000.0,
-            perp_reference_price=90_000.0,
-            basis_strike_usd=90_000.0,
-        ))
+        state = WheelState(shorts=[
+            ShortLeg(weekly_call, 0.05, "weekly", "C", 0.7),
+            ShortLeg(daily_call, 0.01, "daily", "C", 0.3),
+        ])
         actions: list = []
 
         _settle_expired_legs(
-            state,
-            pd.Timestamp("2026-07-10 09:00:00"),
-            150_000.0,
-            WheelConfig(),
-            SPEC,
-            "2026-07-10",
-            actions,
+            state, pd.Timestamp("2026-07-10 09:00:00"), 150_000.0, WheelConfig(), SPEC, "2026-07-10", actions,
         )
 
-        remaining_call_btc = 0.3 * OPTION_CONTRACT_SIZE_BTC
-        self.assertGreater(state.perp_contracts, 0.0, "仍有未对冲 short Call 时 perp 不得全平")
-        perp_btc = btc_exposure_from_contracts(state.perp_contracts, 150_000.0, SPEC)
-        self.assertGreaterEqual(
-            perp_btc, remaining_call_btc - 1e-12,
-            f"剩余 perp 敞口 {perp_btc:.4f} BTC 必须覆盖残余 short Call {remaining_call_btc} BTC",
-        )
+        equity_after = 1.0 - state.premium.total_spent_btc
+        coin = coin_btc(equity_after, state.perp_contracts, 150_000.0, SPEC)
         self.assertEqual(len(state.shorts), 1)
-        self.assertEqual(state.shorts[0].option_type, "C")
+        self.assertGreaterEqual(coin, 0.3 * OPTION_CONTRACT_SIZE_BTC - 1e-9, "剩余日 Call 必须仍有币覆盖")
+        self.assertAlmostEqual(short_perp_usd(state.perp_contracts, SPEC), 0.7 * 120_000)
 
-    def test_full_close_when_no_remaining_calls(self) -> None:
-        # 无其他 short Call：维持旧行为，ITM 结算后 perp 全平。
+    def test_assignment_converts_exactly_contracts_times_strike(self) -> None:
         weekly_call = _quote("BTC-260710-120000-C", 120_000, "C", 0.05, 0.9, expiry="20260710")
-        state = WheelState(
-            shorts=[ShortLeg(weekly_call, 0.05, "weekly", "C", 0.7)],
-            perp_contracts=9_000.0,
-            basis_strike=90_000.0,
-        )
-        actions: list = []
+        state = WheelState(shorts=[ShortLeg(weekly_call, 0.05, "weekly", "C", 0.7)])
 
         _settle_expired_legs(
-            state,
-            pd.Timestamp("2026-07-10 09:00:00"),
-            150_000.0,
-            WheelConfig(),
-            SPEC,
-            "2026-07-10",
-            actions,
+            state, pd.Timestamp("2026-07-10 09:00:00"), 150_000.0, WheelConfig(), SPEC, "2026-07-10", [],
         )
 
-        self.assertEqual(state.perp_contracts, 0.0)
+        self.assertAlmostEqual(state.perp_contracts, -0.7 * 120_000 / 10.0)
 
 
-class WingQuantityMatchesPerpExposureTest(unittest.TestCase):
-    """修复 3：仅持 perp 多头时 P wing 按实际敞口匹配。"""
+class WingQuantityMatchesExposureTest(unittest.TestCase):
+    """修复 3（BTC 本位）：wing 张数按该方向的实际风险名义匹配。"""
 
-    def test_perp_only_state_sizes_wing_by_exposure(self) -> None:
-        state = WheelState(perp_contracts=30_000.0)  # 100k 时 = 3 BTC 敞口
-
-        qty = _wing_quantity_for_side(state, "P", fallback=1.0, spot=100_000.0, spec=SPEC)
-
-        self.assertAlmostEqual(qty, 3.0, "P wing 张数须等于 perp BTC 敞口，而非固定回退 1 张")
-
-    def test_aggregate_short_leg_still_wins(self) -> None:
-        put = _quote("BTC-260717-90000-P", 90_000, "P", 0.01, -0.25, expiry="20260717")
-        state = WheelState(
-            shorts=[ShortLeg(put, 0.01, "weekly", "P", 2.0)],
-            perp_contracts=30_000.0,
-        )
-
-        qty = _wing_quantity_for_side(state, "P", fallback=1.0, spot=100_000.0, spec=SPEC)
-
-        self.assertAlmostEqual(qty, 2.0, "有同向短腿时 wing 仍按聚合短腿匹配")
-
-    def test_call_side_unaffected_by_perp(self) -> None:
-        state = WheelState(perp_contracts=30_000.0)
+    def test_usd_only_state_sizes_call_wing_by_usd_held(self) -> None:
+        state = WheelState(perp_contracts=-30_000.0)  # 持 300,000 USD @100k = 3 BTC 名义
 
         qty = _wing_quantity_for_side(state, "C", fallback=1.0, spot=100_000.0, spec=SPEC)
 
-        self.assertAlmostEqual(qty, 1.0, "C 侧无短腿时仍回退配置张数")
+        self.assertAlmostEqual(qty, 3.0, "C wing 张数须等于持有 USD 的 BTC 名义")
+
+    def test_put_wing_counts_only_uncovered_puts(self) -> None:
+        put = _quote("BTC-260717-90000-P", 90_000, "P", 0.01, -0.25, expiry="20260717")
+        state = WheelState(
+            shorts=[ShortLeg(put, 0.01, "weekly", "P", 2.0)],
+            perp_contracts=-9_000.0,  # 90,000 USD 覆盖 1 张
+        )
+
+        qty = _wing_quantity_for_side(state, "P", fallback=1.0, spot=100_000.0, spec=SPEC)
+
+        self.assertAlmostEqual(qty, 1.0, "有 USD 覆盖的 Put 不计入 P wing")
+
+    def test_put_side_falls_back_when_no_downside_exposure(self) -> None:
+        state = WheelState(perp_contracts=-30_000.0)
+
+        qty = _wing_quantity_for_side(state, "P", fallback=1.0, spot=100_000.0, spec=SPEC)
+
+        self.assertAlmostEqual(qty, 1.0, "P 侧无裸 Put / 多 perp 时回退配置张数")
 
 
 _TS_P0 = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)

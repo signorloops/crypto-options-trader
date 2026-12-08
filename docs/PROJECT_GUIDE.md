@@ -34,11 +34,11 @@
 
 **Crypto Options Trader** 是面向 **Deribit BTC inverse options + 币本位永续（BTC-PERPETUAL）** 的量化交易系统。产品定位是：
 
-> **BTC inverse synthetic short-vol**：以 BTC 为抵押与结算单位的短波动组合——卖出短期限期权获取 carry，用 inverse Perpetual 表达/管理由到期 Put 触发的合成方向敞口，并用更远期限、足量匹配的 Put/Call wings 限制尾部风险。
+> **BTC 本位 Wheel**：以 BTC 为计价、抵押与结算单位的短波动组合——在账户的两种「现金」之间轮转：**币**覆盖卖出的 Call，**USD**（用空头 inverse perp 持有）覆盖卖出的 Put；Call 行权 = 以 K 卖币换 USD，Put 行权 = 用 USD 以 K 买回币；用更远期限、按风险侧匹配的 Put/Call wings 限制尾部风险。
 
-这不是美股式 Wheel（Cash-Secured Put → 实物接货 → Covered Call）。Deribit BTC 期权是**现金结算**的反向期权；ITM Put 到期以 BTC 支付损益，不会交割现货。Perp 是结算之后另行建立的杠杆合成敞口。
+这不是美股式 Wheel 的照搬。旧实现（卖裸 Put → 行权后开**多头** perp「接货」→ 不低于接货价卖 Call）以 BTC 计每一步都在放大风险：inverse 裸 Put 每张亏 `(K−S)/S` BTC、S→0 时无界；全币账户再加多头 perp 是 2 倍杠杆；接货价下限是沉没成本规则（理论审查 #2，ADR `docs/design/btc-base-wheel.md`）。Deribit BTC 期权是**现金结算**的反向期权；现金结算 + 开/平 `c·K` USD 空 perp 精确复制实物交割。
 
-兼容层仍保留 `strategy/wheel.py` / `WheelState` 等历史命名；新文档与日志优先使用：`short_vol`、`synthetic exposure lot`、`short premium leg`、`protective wing`、`settlement event`。
+兼容层仍保留 `strategy/wheel.py` / `WheelState` 等历史命名；新文档与日志优先使用：`USD lot`、`short premium leg`、`protective wing`、`settlement event`。
 
 项目采用 **「数据 → 因子 → 策略 → 执行/回测」** 四步流水线；工程结构与 `us_equity_trader` 相似，Deribit REST 由本项目自行封装。
 
@@ -50,7 +50,7 @@
 | 实盘可部署 | `run_trade.py` 拉真链、算目标持仓、Deribit 调仓（`--plan` 干跑 / `--execute` 实盘） |
 | 贴合个人交易习惯 | 权利金门槛；平时周权；波动期日权+双边；日权止盈随腿持久 |
 | 保证金可控 | MM = max(span_lite, scenario_shock, delivery_risk_floor)；volatile 更低开仓限额 |
-| 数量守恒 | Put 到期按合约数开 Perp；Call cover 封顶；wing 按聚合短腿匹配，仅持 Perp 时按实际 perp 敞口匹配 |
+| 数量守恒 | Call 行权开 `c·K` USD 空 perp、Put 行权平 `c·K_p` USD；Call ≤ 余币、Put 的 `Σc·K` ≤ 持有 USD（裸 Put 默认禁止）；wing 按该侧风险名义匹配 |
 
 ### 1.2 技术栈
 
@@ -62,31 +62,38 @@
 
 ## 2. 策略思想
 
-### 2.1 Synthetic short-vol（兼容名：Wheel 状态机）
+### 2.1 BTC 本位 Wheel（币 ⇄ USD）
 
 经济循环（现金结算语义）：
 
 ```
-CASH ──卖 Put──► SHORT_PUT ──Put 到期 ITM 结算──► 开 synthetic Perp lot
-  ▲                                                      │
-  │                                                      ▼
-  └──────── Call ITM 结算按比例关 Perp ──────── SHORT_CALL（cover 封顶）
+CASH（全币）──卖周 Call（余币覆盖）──► SHORT_CALL
+  ▲                                         │ Call 到期 ITM：现金结算 + 开 c·K USD 空 perp
+  │                                         ▼   （= 以 K 卖出 c BTC）
+SHORT_PUT ◄──卖周 Put（USD 覆盖）── HOLD_USD（币 + USD）
+  │ Put 到期 ITM：现金结算 + 平 c·K_p USD 空 perp（= 用 USD 以 K_p 买回 c BTC）
+  └──► USD 用完回到 CASH，否则留在 HOLD_USD
 ```
+
+相位每天由持仓推导（`sync_phase`）：perp < 0 → 有周 Put 为 `SHORT_PUT`、否则 `HOLD_USD`；否则有周 Call 为 `SHORT_CALL`、否则 `CASH`。
 
 **关键术语**：
 
 - **Short premium leg**：短期限卖出期权，收取权利金。
-- **Synthetic exposure lot**：由某笔到期 Put 对应开出的 Perp 批次；后续 Call 必须分配到具体 lot。
-- **Protective wing**：与风险腿数量/方向/期限匹配的远端保护期权（非固定一张假装全覆盖）。
+- **覆盖**：Call 可卖张数 = 权益 − 空 perp USD / spot − 已卖 Call；Put 可卖 USD = 空 perp USD − Σ 已卖 Put 张数 × 行权价。由持仓现场推导，无分配状态（`strategy/lots.py`）。
+- **USD lot**：一次「以 K 卖币换 USD」的来源记录（Call 行权或冷启动接管），只记卖出价与剩余 USD，**不约束** Call 行权价。
+- **裸 Put**：超出 USD 覆盖的 Put；默认禁止（`wheel.allow_naked_puts: false`），到期 ITM 只现金结算、绝不开多头 perp。
+- **Protective wing**：在按 BTC 计会亏的一侧买的远端保护期权（§10.2）。
 - **Settlement**：交易所交割事件；不要写成 assignment / 接货。
 
-**波动期双边卖权**：`volatile` 时可同时卖 Put + Call（日权 + 周权），这是 short-strangle 式收租，与「先有底仓再备兑」不是同一概念。
+**波动期双边卖权**：`volatile` 时在覆盖范围内同时卖 Put + Call（日权 + 周权）。
 
-### 2.2 为什么用 Inverse Perp
+### 2.2 为什么用 Inverse Perp 持有 USD
 
-- 期权以 BTC 现金结算；ITM Put 产生 BTC 损益，不产生现货库存。
-- 用 **BTC-PERPETUAL（$10/张）** 延续方向敞口：`contracts = btc_amount × spot / 10`。
-- 多头 PnL（BTC）：`contracts × 10 × (1/P₀ − 1/P₁)`。
+- 期权以 BTC 现金结算；ITM 期权只产生 BTC 损益。
+- **空头** BTC-PERPETUAL（$10/张）N USD 名义在 BTC 计价下锁定 N USD 价值：`contracts = −usd / 10`。
+- 空头 PnL（BTC）：`N × (1/P₁ − 1/P₀)`——暴涨中亏损有界（≤ N/P₀），暴跌中盈利发散，恰好抵消同名义 Put 的 `(K−S)/S`。
+- USD 敞口不随 spot 漂移，账本按 USD 记（旧「多头 perp 合成 BTC lot」按 BTC 记，rally 后产生幽灵 cover）。
 
 ### 2.3 双引擎：短端收租 + 尾部保护
 
@@ -106,12 +113,12 @@ CASH ──卖 Put──► SHORT_PUT ──Put 到期 ITM 结算──► 开 s
 
 | 维度 | 平时 (`normal`) | 急剧波动 (`volatile`) |
 |------|-----------------|----------------------|
-| 卖什么 | 周 Put 或周 Call（有 Perp 时） | Put + Call，日权 ≤3D + 周权 |
+| 卖什么 | 持币卖周 Call、持 USD 卖周 Put | 覆盖内 Put + Call，日权 ≤3D + 周权 |
 | 开仓风险 | new_risk_limit 较高 | 更低 new_risk_limit |
-| 平仓 | 持有至到期；ITM 结算切换阶段 / lot | 日权止盈按腿上持久阈值 |
+| 平仓 | 持有至到期；ITM 结算做币 ⇄ USD 转换 | 日权止盈按腿上持久阈值 |
 | 额外逻辑 | — | 趋势减逆风腿、捡尸体、IV 档位加仓 |
 
-**趋势与代码一致**：上涨平/不开逆风 **Call**；下跌平/不开逆风 **Put**（与 `_trim_wind_legs` / `_sell_candidates` 一致）。
+**趋势与代码一致**：上涨平/不开逆风 **Call**（主周 Call 保留）；下跌平/不开逆风 **Put**（主周 Put 保留；下跌分批卖 Put 同样受趋势过滤，避免同日先平后卖的来回交易，理论审查 #4）。
 
 ---
 
@@ -227,7 +234,7 @@ crypto_options_trader/
 │   ├── actions.py          # 策略动作事件：开仓、平仓、尾部、Perp 切换
 │   ├── intents.py          # 目标仓位差分 → TradeIntent
 │   ├── calendar.py         # 选合约
-│   ├── lots.py             # SyntheticExposureLot 记账 + Call cover 容量
+│   ├── lots.py             # UsdLot 记账 + 币/USD 覆盖容量（现场推导）
 │   ├── tail.py             # 尾部选型
 │   ├── premium.py          # 溢价池账本（force_debit_capped 透支封顶）
 │   ├── regime.py           # normal / volatile
@@ -272,13 +279,14 @@ crypto_options_trader/
 | `synthetic`（默认） | 离线研究 | 生成 90 个交易日标的序列 + 每日全链快照 |
 | `deribit` | 实盘 / 真链研究 | REST 拉当前期权链 + index 价 |
 
-### 5.2 合成数据细节
+### 5.2 合成数据细节（理论审查 #1）
 
-- 标的：几何布朗运动，日波动 ~2.5%，初始价 BTC ≈ 95,000
-- 到期日 DTE 列表：`1,2,3,7,10,14,21,30,45,60,90`
-- 行权价：ATM ±4 档，步长 2,500 USD（仅覆盖 ~±10%；合成数据下 60D put 最深只到 ~0.28Δ，无法触达配置的 `tail.put_delta=0.12`，故合成回测里调低该值无效——实盘不受限，因 Deribit 提供完整行权价范围）
-- 定价：Black-Scholes + 近似 Delta
-- **大波动日**：前一日 |return| > 2.5% 时 IV +15%，便于触发 `volatile` 路径
+- 标的：GARCH(1,1)（α=0.10、β=0.87，长期日波动 3%）+ 截尾标准化 Student-t(3) 新息 + Poisson 负跳跃；漂移逐日精确补偿（截尾 t 的数值 MGF + 跳跃解析 MGF），价格是鞅；初始价 BTC ≈ 95,000，结束日固定 `SYNTHETIC_END_DATE = 2026-01-01`（不随运行日期漂移）
+- IV：期限 T 的 ATM IV = √(365 × GARCH 预测的未来 T 内平均日方差 + 跳跃方差) × (1 + `vrp`)——IV 是模型自身的条件预测，`vrp = 0` 时 ATM 方差对未来实现方差无偏（`tests/test_theory_review_fixes.py`），`vrp`（默认 0.10）是唯一显式的卖方 edge。旧版「常波动 + IV = 过去实现波动 EWMA」让高 IV 必然回落，白送卖方优势
+- 微笑：`iv = atm × (1 + smile·x² − skew·x)`；**未**按生成过程校准，价外翼的定价 edge 未知
+- 时间：快照 09:00 UTC（决策时刻），到期 08:00 UTC，期限按精确小时数
+- 盘口：全价差 = max(4% × mark, 2 tick)（Deribit tick：<0.005 BTC 为 0.0001，否则 0.0005）
+- 到期 DTE：`1,2,3,7,10,14,21,30,45,60,90`；行权价按到期分档步长（≤3 天 1000、≤30 天 2500、更远 5000），覆盖 ±3σ√T
 
 ### 5.3 真链数据
 
@@ -318,7 +326,7 @@ crypto_options_trader/
 | 列名 | 计算方式 | 策略用途 |
 |------|----------|----------|
 | `atm_iv` | 30 天常数期限 ATM IV（相邻到期按总方差 σ²T 插值，`factor.iv_tenor_days`；0 = 旧「最近到期」口径） | IV 档位乘数 (`iv_sizing`) |
-| `iv_rank` | rank 序列在 20 日滚动窗口的分位数；rank 序列 = DVOL（实盘 cache 有覆盖最新日的 DVOL 回填时，`factor.iv_rank_source: auto`）否则快照 ATM IV——整条序列只用一个来源 | **卖单门控**：≥ 30% 才开新卖单 |
+| `iv_rank` | rank 序列在 60 日滚动窗口（`factor.iv_rank_window`）的分位数（至少 20 个点，否则 NaN → 不开卖）；rank 序列 = DVOL（实盘 cache 有覆盖最新日的 DVOL 回填时，`factor.iv_rank_source: auto`）否则快照 ATM IV——整条序列只用一个来源 | **卖单门控**：≥ 30% 才开新卖单 |
 | `sell_gate` | `iv_rank >= iv_rank_min` → 0/1 | 信号摘要 |
 | `regime` | `normal` 或 `volatile` | 卖周权 vs 双边日权；MM 上限 |
 
@@ -326,10 +334,12 @@ crypto_options_trader/
 
 满足 **任一** 条件 → `volatile`：
 
-- `iv_rank >= 0.65`（默认）
+- `iv_rank >= 0.95`（`factor.volatile_iv_rank`，60 日窗口的极端高位）
 - IV 单日涨幅 ≥ 12%
-- 标的单日涨跌幅 ≥ 3%
+- 标的单日涨跌 ≥ 2.5 × 此前 20 日日波动（`factor.volatile_move_sigmas`；σ 只用前一日为止的数据）
 - 5 日实现波动率 ≥ 20 日均值的 1.5 倍
+
+理论审查 #3：旧阈值 `iv_rank ≥ 0.65` 按构造就有 ~35% 天数触发（分位排名近似均匀），`|日收益| ≥ 3%` 在 BTC 上约 1σ，两者合起来 34–40% 天数是「急剧波动」；20 日窗口只反映 IV 的短期动量。新规则在合成路径上约 18–21%（`tests/test_default_operating_point.py` 断言 < 30%）。legacy 键 `factor.volatile_daily_move`（绝对阈值）显式配置时仍并入判定，并告警。
 
 ### 6.3 为什么单独一层因子
 
@@ -364,10 +374,11 @@ crypto_options_trader/
 **`WheelState`**：
 
 ```python
-phase: WheelPhase          # cash | short_put | long_perp | short_call
+phase: WheelPhase          # cash | short_call | hold_usd | short_put（由持仓推导）
 shorts: list[ShortLeg]     # 当前卖出的期权腿（可多条：周权+日权）
-perp_contracts: float      # Inverse Perp 张数
-basis_strike: float          # 接货成本行权价（备兑 Call 下限）
+perp_contracts: float      # Inverse Perp 张数；BTC 本位下 ≤ 0（空 perp = 持有的 USD）
+basis_strike: float          # open USD lot 的加权卖出价（仅展示，不约束行权价）
+lots: list[UsdLot]           # 「以 K 卖币换 USD」的来源记录
 premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 premium view 同步
 ```
 
@@ -395,21 +406,22 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 
 ### 8.1 PnL 计算
 
-- **期权**：`models/fees.py` 按生效日计 trade fee（`MIN(flat, cap×price)×amount`）与滑点；到期走独立 settlement 账本，非 daily 另扣 delivery fee
+- **期权**：`models/fees.py` 按生效日计 trade fee（`MIN(flat, cap×price)×amount`）与滑点（冲击 = max(`option_slippage_pct` × mark, `option_slippage_ticks` × Deribit tick)，便宜期权的价差由 tick 主导，理论审查 #5）；到期走独立 settlement 账本，非 daily 另扣 delivery fee
 - **Perp**：variation PnL + trade fee（bps×名义）+ funding（`rate_8h/8 × hours` 连续计提；旧 `perp_funding_rate_daily` 按 `/3` 换算）
 - **策略收益率**：`daily_pnl / 昨日账户权益`
 - **双计价 NAV**：BTC NAV = 现金 + 期权 mark；USD NAV = BTC NAV × spot（见 `backtest/metrics.py`）
 
 ### 8.2 输出指标
 
-- BTC/USD：累计收益、CAGR、最大回撤、尾部损失（5%）、Sharpe；以及 BTC buy-and-hold 对照
+- BTC/USD：累计收益、CAGR、最大回撤、日收益 VaR 5%（`tail_loss_*`）、**ES 5%/1%**、**最差单日**、**偏度**、Calmar、Sharpe；以及 BTC buy-and-hold 对照（理论审查 #7：卖波动收益负偏，VaR 与 Sharpe 低估尾部，先看 ES/最差日/回撤）
 - `data.source=synthetic` 时日志与报告标为 **smoke_test**，不得当作收益结论
 - `output/backtest/pnl.csv`（含 `equity_usd` 等）
 - `output/backtest/ledger.csv`：option trade/settlement/MTM、perp MTM/funding/rebalance、NAV snapshot
 
 ### 8.3 局限
 
-- synthetic 链无真实 funding/跳空/深度；正式 research 需历史 chain + funding 序列
+- synthetic 链无真实 funding/深度；正式 research 需历史 chain + funding 序列。funding 默认 0：BTC 本位策略只持空 perp，常态正 funding 是收入，0 是保守假设
+- historical 包的 `underlying_close` 必须是决策时刻指数价（08:00 交割价），加载时与快照 `index_price` 比对（`data/historical.py::validate_spot_alignment`，偏差中位数 > 1% 或任一日 > 8% 拒绝），防日 K 收盘价带来的 15 小时前视（理论审查 #6）
 - 期权日频 MTM；交割价默认要求显式 delivery（或 smoke 开启 proxy）
 - 双边 wing 已支持（可同时持有 Put+Call，见 §0.14 修复后的 `strategy/tail.py`）
 
@@ -425,7 +437,7 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 ```
 1. 检测捡尸体模式 (carcass)
 2. 检测趋势 (trend)、波动属性偏好 (tenor_bias)
-3. 到期期权现金结算，周 Put/Call 的 ITM 结算切换 Wheel 阶段
+3. 到期期权现金结算，周 Put/Call 的 ITM 结算做币 ⇄ USD 转换（先 Put 用旧 USD 买回币，再 Call 卖币换新 USD）
 4. 日权止盈检查 (_check_daily_take_profit)     ← 按腿上持久 exit policy（不随 regime 失效）
 5. 趋势平逆风腿 (_trim_wind_legs)              ← volatile + 单边
 6. 同步 phase (_sync_phase)
@@ -437,8 +449,8 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 
 | 事件 | 条件 | 动作 |
 |------|------|------|
-| 周 Put 到期 ITM | `date >= expiry` 且 `spot < strike` | BTC 现金结算 short put payoff，开多 Perp，`basis_strike = strike` |
-| 周 Call 到期 ITM | `date >= expiry` 且 `spot > strike` 且持 Perp | BTC 现金结算 short call payoff，平 Perp，回 CASH |
+| 周 Call 到期 ITM | 交割价 > strike | BTC 现金结算 short call payoff，开 `c·K` USD 空 perp + `UsdLot`（= 以 K 卖出 c BTC） |
+| 周 Put 到期 ITM | 交割价 < strike | BTC 现金结算 short put payoff，平 `min(c·K_p, 结算前持有 USD)` 的空 perp（= 用 USD 以 K_p 买回币）；无 USD 的部分（仅 `allow_naked_puts`）只现金结算，**绝不开多头 perp** |
 | 日权或非主腿到期 | `date >= expiry` | BTC 现金结算 payoff 后移除该腿 |
 
 `assignment_buffer` 已移除：欧式期权按到期日现金结算，不再用价格穿越提前触发，配置 schema 也不再含该键。
@@ -449,23 +461,25 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 
 | Phase | 可卖 |
 |-------|------|
-| CASH | 周 Put |
-| LONG_PERP | 周 Covered Call |
-| SHORT_PUT / SHORT_CALL | 无新开（等到期结算） |
+| CASH | 周 Call（余币覆盖） |
+| HOLD_USD | 周 Put（USD 覆盖） |
+| SHORT_CALL / SHORT_PUT | 无新开（等到期结算） |
 
 **波动 (`volatile`)**：
 
 | Phase | 可卖 |
 |-------|------|
-| CASH | 周/日 Put + 周/日 Call |
-| SHORT_PUT | 日 Put + 周/日 Call |
-| LONG_PERP | 周/日 Call + 周/日 Put |
-| SHORT_CALL | 日 Call + 周/日 Put |
+| CASH | 周 Call、周 Put、日 Call、日 Put |
+| SHORT_CALL | 日 Call、周 Put、日 Put |
+| HOLD_USD | 周 Put、日 Put、周 Call、日 Call |
+| SHORT_PUT | 日 Put、周 Call、日 Call |
+
+所有候选再经覆盖约束：Call 张数 ≤ 剩余余币，Put 张数 ≤ 剩余 USD / K（无覆盖时日志「无剩余余币/USD 覆盖」）。
 
 **趋势过滤**（与代码一致）：
 
 - `up`：去掉所有 **Call** 候选（保留 Put）；同时 `_trim_wind_legs` 平逆风 Call
-- `down`：去掉所有 **Put** 候选（保留 Call；备兑周 Call 在 Perp 多头时例外保留）；同时平逆风 Put
+- `down`：去掉所有 **Put** 候选（保留 Call）；同时平逆风 Put；下跌分批卖 Put 同样被过滤
 
 ### 9.4 选合约 `strategy/calendar.py`
 
@@ -477,15 +491,17 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 4. 过滤：`|delta| <= max_sell_delta`（默认 0.35）
 5. 在合格池中选最接近 `put_delta` / `call_delta`（默认 0.25）的合约
 
-**备兑约束**：`LONG_PERP` 卖周 Call 时，`strike >= basis_strike`。
+旧「备兑 Call 行权价 ≥ `basis_strike`」规则已删除（沉没成本谬误：下跌后 Call 卖不出去、仓位无退出路径）。
 
 ### 9.5 张数 `size_short_leg`（`models/margin.py`）
 
 ```
 target = leg_target_contracts() × iv_multiplier
        = 定仓权益 × leg_notional_pct × iv_multiplier   （leg_notional_pct=0 时 = contracts_per_leg × iv_multiplier）
-max_by_margin = stress_headroom / unit_stress
-size = min(target, max_by_margin)，再二分收缩到「开仓后压力损失 ≤ cap」
+上限 L = new_risk 预算（当前压力 ≤ 预算时）
+      = 当前压力（当前在预算与紧急线之间：只允许不增加最坏损失的腿，如 USD 覆盖的 Put）
+      = 0（已超紧急线，交给 force-reduce）
+size = 满足「开仓后组合压力 ≤ L」的最大张数（压力对新增张数凸 → 二分即精确解）
 ```
 
 定仓权益：实盘 = API 实时 equity；研究 = `NavTracker` 给出的当日决策前 NAV
@@ -527,21 +543,21 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 ### 10.2 尾部选型（`strategy/tail.py`）
 
-默认买 **Put**（`choose_tail_side`）：
+按「以 BTC 计会亏在哪一侧」选择（`choose_tail_side`）：
 
-| 持仓 | 尾部 |
-|------|------|
-| 双边 short Put+Call | Put+Call（两侧尾部均需匹配） |
-| 卖 Put | Put（压 MM + 防下行） |
-| 多 Perp | Put |
-| Perp + Covered Call | Put（上行被 Call 封顶，仍防崩盘） |
-| 纯裸卖 Call（无 Perp） | Call（本系统极少） |
+| 持仓 | 尾部 | 原因 |
+|------|------|------|
+| 裸 Put / 多 perp + 卖 Call / 持 USD | Put+Call | 两侧都会亏 |
+| 裸 Put（超出 USD 覆盖）/ 多 perp | Put | 币本位下跌亏损无界 |
+| 卖 Call（币覆盖）/ 持 USD（空 perp） | Call | 上涨按 BTC 计亏损（有界） |
+| 有 USD 覆盖的 Put | — | 空 perp 的崩盘盈利抵消，有界 |
+| 全币空仓 | 无 | 不买尾部 |
 
-选合约：`pick_tail_leg` → DTE ≈ `far_dte`（60），Delta ≈ `put_delta`（0.12）。
+张数（`_wing_quantity_for_side`）：Call 翼 = Call 张数 + 空 perp USD / spot；Put 翼 = 裸 Put 张数 + 多 perp BTC 敞口；都为 0 时回退配置张数。选合约：`pick_tail_leg` → DTE ≈ `far_dte`（60），Delta ≈ `put_delta` / `call_delta`（0.12）。
 
 ### 10.3 建仓条件 `should_buy_tail`
 
-1. **强制套保**：有卖 Put 且 `force_hedge_on_short_put=true` → 溢价池不足时可透支建仓，但透支额受 `tail.max_negative_premium_btc` 封顶（默认 0.0 = 严格预算不透支；超额时按实际扣款比例缩减 wing 张数或拒单，见 `strategy/premium_pool.py` 的 `force_debit_capped`）
+1. **强制套保**：有无界下跌风险（裸 Put / 多 perp）且 `force_hedge_on_short_put=true`（键名沿用） → 溢价池不足时可透支建仓，但透支额受 `tail.max_negative_premium_btc` 封顶（默认 0.0 = 严格预算不透支；超额时按实际扣款比例缩减 wing 张数或拒单，见 `strategy/premium_pool.py` 的 `force_debit_capped`）
 2. **常规**：溢价池 ≥ `min_premium_btc`（0.005 BTC）且存在需套保敞口
 3. **扣款**：一旦买入完整尾部仓位，溢价池按完整估算成本扣款；`premium_pct_to_tail` 只用于预算判断，不会只扣部分成本却记录完整仓位。
 
@@ -568,9 +584,11 @@ if profit_pct >= 80% → 买回平仓，记入溢价池支出
 
 对每条短腿计算压力 mark（价格冲击 + Vega 抬升 + contingency），求和：
 
-- **ITM 卖 Put**：MM × `itm_put_mm_factor`（0.45），近似 Deribit「≈ -F」
+- ~~ITM 卖 Put：MM × `itm_put_mm_factor`（0.45）~~ 已删除（理论审查 #7：价内 Put 风险更大，折扣方向反了；键保留为 legacy，配置了会告警并忽略）
 - **有远期长 Put 套保**：OTM 卖 Put 的 MM × `(1 - tail_mm_offset)`，默认减 35%
 - **Perp**：`|contracts| × 10 / spot × perp_mm_rate`
+
+场景损失与 delivery floor 都计入 perp 盈亏（floor 减去 perp 在 S_min 的盈亏、夹在 ≥ 0）：USD 覆盖的 Put 不按裸 Put 计。
 
 组合 MM = **max(span_lite, scenario_shock, delivery_risk_floor)** 三分量
 （`models/margin.py` 的 `estimate_portfolio_mm`；深度崩盘交付下限的完整论证见
@@ -591,7 +609,7 @@ floor 的未覆盖腿按真实负债 `(K − S_min)/S_min`（旧 `K/S_min` 恒�
 ```python
 normal   → new_risk_limit_calm     = 35%   # 新开风险预算
 volatile → new_risk_limit_volatile = 20%
-emergency_reduce_limit             = 75%   # strict：先买回短腿，不够再缩减 perp（D-7）
+emergency_reduce_limit             = 75%   # strict：只买回真正降压的短腿，不够再缩减 perp，缩减后买回失去 USD 覆盖的 Put
 exchange_mm_limit                  = 50%   # 实盘闸门：Deribit simulate MM / 权益（另一道独立检查）
 ```
 
@@ -735,7 +753,7 @@ margin:
   contracts_per_leg: 1.0        # leg_notional_pct=0 时的绝对张数
   min_contracts: 0.1            # 支持 0.25x / 0.5x IV sizing
   tail_mm_offset: 0.35         # 有远期 Put 时卖 Put MM 折扣
-  itm_put_mm_factor: 0.45
+  # itm_put_mm_factor 已删除（legacy，配置会告警并忽略）
 
 risk:
   strict: true                  # 超预算时阻止新增卖权；超紧急线强制买回短腿、再缩减 perp
@@ -745,11 +763,11 @@ risk:
 
 ```yaml
 factor:
-  iv_rank_window: 20
+  iv_rank_window: 60
   iv_rank_min: 0.30            # 卖单门控
-  volatile_iv_rank: 0.65
+  volatile_iv_rank: 0.95
   volatile_iv_jump: 0.12
-  volatile_daily_move: 0.03
+  volatile_move_sigmas: 2.5    # legacy 绝对阈值 volatile_daily_move 仍可显式配置
 ```
 
 ### 15.3 Wheel
@@ -762,6 +780,7 @@ wheel:
   volatile_daily_take_profit_pct: 0.80
   put_delta: 0.25
   call_delta: 0.25
+  allow_naked_puts: false      # BTC 本位：Put 只能在持有 USD 覆盖内卖出
 ```
 
 ### 15.4 尾部
@@ -803,12 +822,30 @@ backtest:
   option_trade_fee_btc: 0.0003
   option_trade_fee_cap_pct: 0.125
   option_slippage_pct: 0.02
+  option_slippage_ticks: 1.0            # 成交价至少差 mark 1 个 Deribit tick
   option_delivery_rate: 0.00015
   option_delivery_cap_pct: 0.125
   perp_trade_fee_bps: 5.0
-  perp_funding_rate_8h: 0.0
+  perp_funding_rate_8h: 0.0             # 只持空 perp：0 是保守假设
   allow_delivery_price_proxy: false     # 审计 DC2 默认 fail-closed；synthetic smoke 由入口显式开启
 ```
+
+### 15.7 数据与 walk-forward
+
+```yaml
+data:
+  spot_alignment_median_tol: 0.01       # historical 包 spot 与快照 index_price 偏差中位数容差
+  spot_alignment_max_tol: 0.08          # 单日最大偏差容差（防日 K 收盘价前视）
+
+walk_forward:
+  train_days: 60
+  test_days: 20
+  step_days: 20
+  param_grid: {}                        # {"wheel.call_delta": [0.15, 0.25]}：每折 train 段按 objective 选参
+  objective: sharpe_btc                 # sharpe_btc | cagr_btc | total_return_btc | calmar_btc
+```
+
+`param_grid` 为空时沿用配置参数——OOS 只防「整段一把梭」，不防「看过历史再定参数」；非空时 test 段的绩效才是真正的样本外（理论审查 #8）。每折选中的参数写入 `folds.csv` 的 `params` 列。
 
 > Legacy 键（schema 兼容注册，**不在 default.yaml**）：`backtest.option_fee_btc_per_contract`
 > （→ `option_trade_fee_btc`）、`backtest.perp_funding_rate_daily`（→ `8h = daily/3`）、

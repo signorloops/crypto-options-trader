@@ -1,4 +1,4 @@
-# 加密货币期权 — Wheel 收租 + 远期 Put 套保
+# 加密货币期权 — BTC 本位 Wheel 收租（币 ⇄ USD 轮转）+ 远期翼套保
 
 deribit:
   host: "https://www.deribit.com"
@@ -16,11 +16,11 @@ universe:
   - BTC
 
 factor:
-  iv_rank_window: 20
+  iv_rank_window: 60            # IV 分位回看（天）；20 天只反映短期动量
   iv_rank_min: 0.30
-  volatile_iv_rank: 0.65        # IV rank 高于此 → 急剧波动
+  volatile_iv_rank: 0.95        # IV 处于回看窗口极端高位 → 急剧波动（0.65 按构造 ~35% 天数触发）
   volatile_iv_jump: 0.12       # IV 单日跳升 12%+
-  volatile_daily_move: 0.03     # 标的单日涨跌 3%+
+  volatile_move_sigmas: 2.5     # 标的单日涨跌 ≥ 2.5 × 此前 20 日日波动
   write_detail_csv: false      # true 时 step2 落盘 output/factor/factor_detail.csv（人工审计产物，无程序化读者）
   iv_tenor_days: 30            # ATM IV 常数期限（天，总方差插值）；0 = 旧「最近到期」口径（1 天日权噪声大）
   iv_rank_source: auto         # auto：cache 有覆盖最新日的 DVOL 历史则 rank 用 DVOL，否则快照 ATM IV
@@ -45,7 +45,6 @@ margin:
   vol_shock_up: 0.45
   perp_mm_rate: 0.01
   tail_mm_offset: 0.35
-  itm_put_mm_factor: 0.45
   # 持有期崩盘情景：深度 = clamp(1 − exp(−k·σ·√T), min, max)，T=短腿剩余期限，
   # σ=max(stress_vol_floor, 腿 mark_iv)。默认 7 天 ≈ −42.5%、30 天 ≈ −67%；
   # 想复现旧「固定 −90%」口径：crash_min_shock = crash_max_shock = 0.9。
@@ -76,18 +75,21 @@ wheel:
   decision_hour_utc: 9                 # 日频决策时刻（Deribit 08:00 UTC 交割之后）
   min_hours_to_expiry: 0.0             # 开仓 cutoff：距交割不足该小时数不可开新腿
   max_entry_spread_pct: 0.15           # 新开短腿最大盘口价差；缺 bid/ask 则跳过
+  # BTC 本位：Call 由余币覆盖、Put 由持有的 USD（空 perp）覆盖；裸 Put 在币本位下
+  # 亏损 (K−S)/S 无界，默认禁止
+  allow_naked_puts: false
 
 tail:
   enabled: true
   put_delta: 0.12
-  call_delta: 0.12               # Call wing 目标 delta（裸短 Call 时对冲用）
+  call_delta: 0.12               # Call wing 目标 delta（BTC 本位下对冲上涨：卖出的 Call / 持有的 USD）
   far_dte: 60
   rollover_dte: 14
   roll_max_spread_pct: 0.12
   rollover_expensive_mult: 2.5         # 候选腿 mark 超过旧腿此倍数则判过贵不滚
   min_premium_btc: 0.005        # 溢价池达到此值才买尾部
   premium_pct_to_tail: 0.50     # 每次拨款不超过溢价池的 50%
-  force_hedge_on_short_put: true # 有卖 Put 时优先建套保（压保证金）
+  force_hedge_on_short_put: true # 有无界下跌风险（裸 Put / 多 perp）时强制建 Put 套保
   max_negative_premium_btc: 0.0  # 强制套保最大透支额（0=严格预算不透支）
   max_entry_spread_pct: 0.20     # 买 wing 最大盘口价差；缺盘口则跳过
 
@@ -110,11 +112,14 @@ backtest:
   option_trade_fee_btc: 0.0003
   option_trade_fee_cap_pct: 0.125
   option_slippage_pct: 0.02
+  option_slippage_ticks: 1.0           # 成交价至少差 mark 1 个 tick（<0.005 BTC 为 0.0001，否则 0.0005）
   # 交割费：daily=0；非 daily 按 rate×|amount|，受 cap_pct×payoff 限制
   option_delivery_rate: 0.00015
   option_delivery_cap_pct: 0.125
   perp_trade_fee_bps: 5.0              # 相对 BTC 名义
-  perp_funding_rate_8h: 0.0            # 正式回测应接入历史 8h rate
+  # 正式回测应接入历史 8h rate。BTC 本位策略只持空 perp（持 USD），正 funding
+  # 是收入——0 对本策略是保守假设
+  perp_funding_rate_8h: 0.0
   # 交割价缺失时允许用结算行 spot 作 proxy（metadata 标记 delivery_price_proxy）。
   # 默认关闭（审计 DC2）：正式回测缺失交割价应 fail-closed；synthetic smoke
   # 在 step4 / walk_forward 入口显式开启。
@@ -133,8 +138,16 @@ data:
   # deribit 源：回填 N 天交割价（价格历史 + 到期结算价）与 DVOL（IV rank 历史），
   # 新部署首日即可算 IV rank / 趋势；0 = 不回填（只用自己跑过的那些天，rank 需积累 iv_rank_window 天）
   history_backfill_days: 120
+  # historical 包的 underlying_close 必须是决策时刻（≈08:00 交割价）的指数价：与快照
+  # index_price 的相对偏差中位数 / 最大值超过容差即拒绝加载（日 K 收盘价 = 15h 前视）
+  spot_alignment_median_tol: 0.01
+  spot_alignment_max_tol: 0.08
 
 walk_forward:
   train_days: 60
   test_days: 20
   step_days: 20
+  # 训练段参数选择：每折在 train 段按 objective 选最优组合再跑 test 段；{} = 原样参数
+  # 例：{"wheel.call_delta": [0.15, 0.25], "wheel.put_delta": [0.15, 0.25]}
+  param_grid: {}
+  objective: sharpe_btc

@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pandas as pd
-from conftest import put_quote
+from conftest import call_quote
 
 from execution.fills import option_fill_cashflow
 from models.fees import FeeSchedule
@@ -29,7 +29,8 @@ NOW = pd.Timestamp("2026-08-27 09:00:00")
 def _snap(mark: float = 0.05):
     from models.symbols import OptionChainSnapshot
 
-    q = put_quote(mark=mark)
+    # BTC 本位：全币账户首腿是备兑 Call（无 USD 时不卖 Put）
+    q = call_quote(mark=mark)
     return OptionChainSnapshot(
         exchange="deribit", underlying="BTC",
         timestamp=NOW.to_pydatetime(), quotes=[q],
@@ -84,7 +85,7 @@ class PremiumPoolNetOfFeeTest(unittest.TestCase):
         contracts = st.shorts[0].contracts
         # 实盘侧：sell 0.05 成交 contracts 张，fee 按 mark 估算（同口径对照）
         live_cf = option_fill_cashflow({
-            "instrument": "BTC-20260731-90000-P",
+            "instrument": "BTC-20260731-110000-C",
             "action": "sell",
             "filled_amount": contracts,
             "average_price": 0.05,

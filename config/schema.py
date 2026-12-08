@@ -39,6 +39,9 @@ SCHEMA: dict[str, dict[str, str]] = {
         "iv_rank_min": "bounded",
         "volatile_iv_rank": "bounded",
         "volatile_iv_jump": "nonnegative",
+        # 单日涨跌超过 N × 此前 20 日日波动 → 急剧波动（理论审查 #3）
+        "volatile_move_sigmas": "positive",
+        # legacy：旧绝对涨跌阈值（BTC 上 ~1σ 即触发）；显式配置时与 sigma 规则并用
         "volatile_daily_move": "nonnegative",
         # 人工审计产物开关：true 时 step2 落盘 output/factor/factor_detail.csv
         #（无程序化读者，默认关闭避免每次全量重跑都写盘）。
@@ -64,6 +67,7 @@ SCHEMA: dict[str, dict[str, str]] = {
         "vol_shock_up": "nonnegative",
         "tail_mm_offset": "bounded",
         "perp_mm_rate": "nonnegative",
+        # legacy：价内卖 Put 的 span 折扣（方向反了，理论审查 #7 删除，键被忽略）
         "itm_put_mm_factor": "bounded",
         # 压力损失预算（持有期崩盘情景损失 / 权益，ADR D-6），非交易所保证金率
         "new_risk_limit_calm": "bounded",
@@ -105,6 +109,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         "decision_hour_utc": "nonnegative",
         "min_hours_to_expiry": "nonnegative",
         "max_entry_spread_pct": "nonnegative",
+        # BTC 本位：是否允许卖超出 USD 覆盖的裸 Put（亏损无界，默认 false）
+        "allow_naked_puts": "bool",
     },
     "tail": {
         "enabled": "bool",
@@ -141,6 +147,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         "option_trade_fee_btc": "nonnegative",
         "option_trade_fee_cap_pct": "pct_lt1",
         "option_slippage_pct": "pct_lt1",
+        # 期权成交价至少比 mark 差这么多个 Deribit tick（便宜期权的价差由 tick 主导）
+        "option_slippage_ticks": "nonnegative",
         "option_delivery_rate": "nonnegative",
         "option_delivery_cap_pct": "pct_lt1",
         "perp_trade_fee_bps": "nonnegative",
@@ -160,11 +168,17 @@ SCHEMA: dict[str, dict[str, str]] = {
         "fetch_funding_history": "bool",
         # deribit 源：回填多少天交割价（价格历史 + 结算价）与 DVOL（IV rank 历史）；0 = 不回填
         "history_backfill_days": "nonnegative",
+        # historical 包：underlying_close 与快照 index_price 的相对偏差容差（防前视，理论审查 #6）
+        "spot_alignment_median_tol": "nonnegative",
+        "spot_alignment_max_tol": "nonnegative",
     },
     "walk_forward": {
         "train_days": "positive_int",
         "test_days": "positive_int",
         "step_days": "positive_int",
+        # 训练段参数选择（理论审查 #8）：{"wheel.call_delta": [0.15, 0.25], ...}；空 = 不选
+        "param_grid": "grid",
+        "objective": "choice:sharpe_btc,cagr_btc,total_return_btc,calmar_btc",
     },
 }
 
@@ -191,11 +205,11 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "settle_ccy": "BTC",
     },
     "factor": {
-        "iv_rank_window": 20,
+        "iv_rank_window": 60,
         "iv_rank_min": 0.30,
-        "volatile_iv_rank": 0.65,
+        "volatile_iv_rank": 0.95,
         "volatile_iv_jump": 0.12,
-        "volatile_daily_move": 0.03,
+        "volatile_move_sigmas": 2.5,
         "write_detail_csv": False,
         "iv_tenor_days": 30,
         "iv_rank_source": "auto",
@@ -216,7 +230,6 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "vol_shock_up": 0.45,
         "perp_mm_rate": 0.01,
         "tail_mm_offset": 0.35,
-        "itm_put_mm_factor": 0.45,
         "stress_sigmas": 5.0,
         "stress_vol_floor": 0.80,
         "crash_min_shock": 0.30,
@@ -244,6 +257,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "decision_hour_utc": 9,
         "min_hours_to_expiry": 0.0,
         "max_entry_spread_pct": 0.15,
+        "allow_naked_puts": False,
     },
     "tail": {
         "enabled": True,
@@ -277,6 +291,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "option_trade_fee_btc": 0.0003,
         "option_trade_fee_cap_pct": 0.125,
         "option_slippage_pct": 0.02,
+        "option_slippage_ticks": 1.0,
         "option_delivery_rate": 0.00015,
         "option_delivery_cap_pct": 0.125,
         "perp_trade_fee_bps": 5.0,
@@ -291,11 +306,15 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "historical_path": "",
         "fetch_funding_history": False,
         "history_backfill_days": 120,
+        "spot_alignment_median_tol": 0.01,
+        "spot_alignment_max_tol": 0.08,
     },
     "walk_forward": {
         "train_days": 60,
         "test_days": 20,
         "step_days": 20,
+        "param_grid": {},
+        "objective": "sharpe_btc",
     },
 }
 
@@ -325,6 +344,21 @@ def _as_number(path: str, value: Any) -> float:
     return float(value)
 
 
+def _check_grid(path: str, value: Any) -> None:
+    """参数网格：{"section.key": [候选值, ...]}，键必须是 SCHEMA 里的数值键。"""
+    if not isinstance(value, dict):
+        raise ConfigError(f"{path} 必须是 mapping（\"section.key\": [值, ...]）")
+    for dotted, candidates in value.items():
+        section, _, key = str(dotted).partition(".")
+        kind = SCHEMA.get(section, {}).get(key)
+        if kind is None or kind in {"grid", "bool", "str", "str_nonempty"} or kind.startswith("choice:"):
+            raise ConfigError(f"{path}.{dotted} 不是可搜索的数值配置键")
+        if not isinstance(candidates, list) or not candidates:
+            raise ConfigError(f"{path}.{dotted} 必须是非空列表")
+        for i, candidate in enumerate(candidates):
+            _check_constraint(f"{path}.{dotted}[{i}]", candidate, kind)
+
+
 def _check_constraint(path: str, value: Any, kind: str) -> None:
     if kind == "bool":
         if not isinstance(value, bool):
@@ -337,6 +371,9 @@ def _check_constraint(path: str, value: Any, kind: str) -> None:
     if kind == "str_nonempty":
         if not isinstance(value, str) or not value.strip():
             raise ConfigError(f"{path} 必须是非空字符串")
+        return
+    if kind == "grid":
+        _check_grid(path, value)
         return
     if kind.startswith("choice:"):
         allowed = kind.split(":", 1)[1].split(",")

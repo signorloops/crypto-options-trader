@@ -18,10 +18,14 @@ from __future__ import annotations
 import copy
 import unittest
 
+import pandas as pd
+
 from config.loader import load_config
 from data.factors import build_factor_frame
 from models.instruments import PERP_COL
 from models.margin import margin_config_from_dict
+from models.option_math import parse_option_symbol
+from models.perp import PERP_INSTRUMENT, get_perp_spec
 from step1_data import generate_synthetic_option_chain
 from strategy.tail_engine.orchestrator import simulate_wheel_with_tail
 
@@ -33,6 +37,8 @@ class DefaultOperatingPointTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.cfg = copy.deepcopy(load_config())  # 出厂参数，不做任何覆盖
         cls.runs = []
+        cls.factors = []
+        cls.spots = {}
         for seed in SEEDS:
             close, snaps = generate_synthetic_option_chain(
                 trading_days=int(cls.cfg["data"]["trading_days"]), seed=seed,
@@ -43,6 +49,8 @@ class DefaultOperatingPointTest(unittest.TestCase):
                 delivery_prices=close.iloc[:, 0],
             )
             cls.runs.append((seed, positions, journal))
+            cls.spots[seed] = close.iloc[:, 0]
+            cls.factors.append((seed, factors))
 
     def test_default_config_is_not_overridden(self) -> None:
         mc = margin_config_from_dict(self.cfg)
@@ -58,9 +66,10 @@ class DefaultOperatingPointTest(unittest.TestCase):
     def test_tail_protection_is_bought(self) -> None:
         bought = 0
         for _seed, positions, _journal in self.runs:
-            longs = [c for c in positions.columns if c != PERP_COL and c.endswith("-P") and (positions[c] > 1e-9).any()]
+            # BTC 本位：卖 Call / 持 USD 的风险在上涨侧 → wing 多为远期 Call；裸 Put 才买 Put wing
+            longs = [c for c in positions.columns if c != PERP_COL and (positions[c] > 1e-9).any()]
             bought += bool(longs)
-        self.assertGreaterEqual(bought, 2, "多数路径上应买入 Put 尾部保护")
+        self.assertGreaterEqual(bought, 2, "多数路径上应买入尾部 wing 保护")
 
     def test_premium_is_collected(self) -> None:
         for seed, _positions, journal in self.runs:
@@ -79,6 +88,58 @@ class DefaultOperatingPointTest(unittest.TestCase):
         for seed, _positions, journal in self.runs:
             equities = {round(row["equity_btc"], 6) for row in journal}
             self.assertGreater(len(equities), 1, f"seed={seed}: 定仓权益恒定，NAV 未接入定仓")
+
+
+    # ---- BTC 本位不变量（ADR btc-base-wheel）：出厂参数下逐日成立 ----
+
+    def _short_option_rows(self, positions):
+        for col in positions.columns:
+            if col == PERP_COL:
+                continue
+            parsed = parse_option_symbol(col)
+            if parsed is None:
+                continue
+            yield col, parsed
+
+    def test_never_holds_long_perp(self) -> None:
+        for seed, positions, _journal in self.runs:
+            if PERP_COL in positions:
+                self.assertLessEqual(float(positions[PERP_COL].max()), 1e-9, f"seed={seed}: BTC 本位不得持多头 perp")
+
+    def test_short_puts_always_covered_by_usd(self) -> None:
+        spec = get_perp_spec(PERP_INSTRUMENT, self.cfg)
+        for seed, positions, _journal in self.runs:
+            perp = positions[PERP_COL] if PERP_COL in positions else 0.0 * positions.iloc[:, 0]
+            need = 0.0 * perp
+            for col, parsed in self._short_option_rows(positions):
+                if parsed.option_type == "P":
+                    need = need + (-positions[col]).clip(lower=0.0) * parsed.strike
+            usd = (-perp).clip(lower=0.0) * spec.contract_size_usd
+            gap = (need - usd).max()
+            self.assertLessEqual(float(gap), 1e-6, f"seed={seed}: 出现超出 USD 覆盖的裸 Put（{gap:,.0f} USD）")
+
+    def test_short_calls_always_covered_by_coin(self) -> None:
+        spec = get_perp_spec(PERP_INSTRUMENT, self.cfg)
+        for seed, positions, journal in self.runs:
+            equity = {pd.Timestamp(row["date"]): row["equity_btc"] for row in journal}
+            for day in positions.index:
+                if day not in equity:
+                    continue
+                calls = sum(
+                    max(-float(positions.at[day, col]), 0.0)
+                    for col, parsed in self._short_option_rows(positions) if parsed.option_type == "C"
+                )
+                perp = float(positions.at[day, PERP_COL]) if PERP_COL in positions else 0.0
+                spot = float(self.spots[seed].loc[day])
+                coin = equity[day] - max(-perp, 0.0) * spec.contract_size_usd / spot
+                # 容差 2%：equity 取决策时刻、spot 取当日收盘口径，两者有微小错位
+                self.assertLessEqual(calls, coin * 1.02 + 1e-6, f"seed={seed} {day.date()}: 卖 Call {calls:.3f} > 余币 {coin:.3f}")
+
+    def test_volatile_regime_is_a_minority_state(self) -> None:
+        """理论审查 #3：急剧波动应是少数状态，而非 1/3 以上的天数。"""
+        for seed, factors in self.factors:
+            frac = float((factors["regime"] == "volatile").mean())
+            self.assertLess(frac, 0.30, f"seed={seed}: volatile 占 {frac:.0%}")
 
 
 if __name__ == "__main__":

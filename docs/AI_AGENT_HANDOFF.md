@@ -4,7 +4,7 @@
 > 项目目录：`/Users/linus/Documents/crypto-options-trader`（历史小节中的 `/home/linus/Documents/crypto_options_trader` 为原 Linux 检出路径，已失效，以本行为准）<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层）+ 第三批结构性 7 项（paper 迁出/因子层迁移/common 归位/微模块合并/同名改名/Rebalancer 拆分/测试行为重组）——40 项发现全部处置，359 passed / ruff clean** + 第二十四轮（2026-10-17，§0.21）实盘执行路径 4 项 + **第二十五轮（2026-12-07，§0.22）：全项目硬伤审查 10 项全部修复（风险模型致策略空转→持有期压力预算 + perp 紧急缩减；默认运行点端到端测试；合成数据/walk-forward warm-up；HTTP 400 错误码分类；撤单-成交竞态；运行时刻守卫 + 逐腿交割价；30 天常数期限 IV + DVOL/交割价回填 + 实盘 cache 分离；冷启动改真实仓位单日决策；研究定仓跟随 NAV；主网确认 + --monitor），429 passed / coverage 89.25% / ruff clean，未 commit**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层）+ 第三批结构性 7 项（paper 迁出/因子层迁移/common 归位/微模块合并/同名改名/Rebalancer 拆分/测试行为重组）——40 项发现全部处置，359 passed / ruff clean** + 第二十四轮（2026-10-17，§0.21）实盘执行路径 4 项 + **第二十五轮（2026-12-07，§0.22）：全项目硬伤审查 10 项全部修复（风险模型致策略空转→持有期压力预算 + perp 紧急缩减；默认运行点端到端测试；合成数据/walk-forward warm-up；HTTP 400 错误码分类；撤单-成交竞态；运行时刻守卫 + 逐腿交割价；30 天常数期限 IV + DVOL/交割价回填 + 实盘 cache 分离；冷启动改真实仓位单日决策；研究定仓跟随 NAV；主网确认 + --monitor），429 passed / coverage 89.25% / ruff clean，commit 1df3dce（PR #1）** + **第二十六轮（2026-12-08，§0.23）：理论/数学审查 8 项全部修复——策略改为 BTC 本位 Wheel（币 ⇄ USD 轮转，取代「裸 Put → 多头 perp → 备兑 Call」，ADR `docs/design/btc-base-wheel.md`）、GARCH 合成生成器零 edge、regime 阈值、同日来回交易、tick 滑点、historical spot 时刻校验、ES/最差日/偏度、walk-forward 训练段选参，458 passed / coverage 89.09% / ruff clean，未 commit**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
 >
 > **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/session.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
@@ -846,6 +846,12 @@ git diff --stat                # (empty)
 ## 2. 已确认的产品定位
 
 ### 2.1 应当怎样描述这个策略
+
+> **2026-12-08 更新（§0.23 / ADR `docs/design/btc-base-wheel.md`）**：本节「用 inverse
+> Perpetual 延续由到期 Put 触发的方向敞口」的叙事已被取代。现在的策略是 **BTC 本位
+> Wheel**：币覆盖卖 Call，USD（空头 inverse perp）覆盖卖 Put；Call 行权 = 以 K 卖币换
+> USD（开空 perp），Put 行权 = 用 USD 以 K 买回币（平空 perp）。策略**不再持有多头 perp**，
+> `synthetic exposure lot` 被 `UsdLot` 取代，裸 Put 默认禁止。下文作为历史保留。
 
 这个项目不是传统意义上的美股 Wheel，也不是“卖 Put 后实物接货，再卖 Covered Call”。Deribit BTC inverse options 是现金结算的反向期权；到期 ITM Put 的经济损益以 BTC 支付，不会交割 BTC 现货。项目中的 Perpetual 是到期结算之后另行建立的杠杆衍生品头寸。
 
@@ -2009,4 +2015,42 @@ uv run python -m pytest -q --cov=. --cov-fail-under=86       # 376 passed（基�
 uv run ruff check .                                          # All checks passed!
 uv run python scripts/check_docs_test_refs.py                # docs/ 中的测试文件引用全部有效
 uv run python -m pytest -q --cov=. --cov-fail-under=86       # 429 passed（基线 376 + 新增/改写 53）, 89.25%
+```
+
+### 0.23 第二十六轮（2026-12-08）：理论/数学审查 8 项修复——BTC 本位 Wheel
+
+> 起因：用户问「整个项目的理论，算法，数学有没问题？」→ 报告 8 组问题 → 「策略都是以 BTC 本位的，全部修复」。改动横跨策略、风险模型、生成器、因子、回测、实盘状态与配置；**改动了 `config/default.yaml` 的 regime 阈值与新增键**（见 #3/#5/#6/#8），未 commit。
+
+- **#1 合成生成器白送卖方 edge**（`step1_data.py`）：旧版收益是常波动 i.i.d.、IV = 过去实现波动 EWMA——IV 对未来波动零预测力（corr ≈ 0.007），高 IV 必然回落，「IV rank 高才卖」在合成世界里必赚，docstring「vrp=0 即无 edge」是错的。改为 GARCH(1,1)（α=0.10、β=0.87）+ 截尾标准化 t(3) 新息 + Poisson 负跳跃，漂移逐日精确补偿（截尾 t 的数值 MGF 表 + 跳跃解析 MGF，`_t_innovation_law`）；IV = √(365 × GARCH 预测的期限内平均方差 + 跳跃方差) × (1+vrp)（`simulate_garch_returns` / `expected_mean_variance`）；快照 09:00 UTC、期限按精确小时；盘口 = max(4%·mark, 2 tick)；结束日固定 `SYNTHETIC_END_DATE = 2026-01-01`。验证（1500 seed × 400 天、按 seed 聚类的标准误）：各 IV 分位档方差溢价都在误差内 ≈ 0，E[eʳ] = 0.99991 ± 0.00004。截尾 t 在 ±10 截断会丢 ~13% 方差（伪造溢价），已用大样本均值/方差重新标准化。t(3)+跳跃下池化残差约方差的 3%（重尾估计量噪声量级），测试以 5% 守门。**中间一度看到「高分位档 +0.037」的残差，是统计口径错误**（按 seed 先平均再平均，等权了观测数不同的 seed），改成池化均值 + 聚类 SE 后消失。微笑参数**未**按生成器校准（价外 edge 未知，已写入 docstring/README）。测试：`tests/test_theory_review_fixes.py::SyntheticGeneratorZeroEdgeTest`。
+- **#2（核心）USD 式 Wheel 移植到 BTC 本位账户，风险结构反了**：裸 inverse Put 每张亏 `(K−S)/S` BTC（无界），行权后开多头 perp 是 2× BTC 杠杆，`basis_strike` 卖价下限是沉没成本规则、perp 多头无退出路径。改为 **BTC 本位 Wheel**（ADR `docs/design/btc-base-wheel.md` D-1–D-8）：
+  - `strategy/lots.py` 重写：`UsdLot`（USD 计账，不随 spot 漂移）、`call_cover_capacity_btc`（权益 − USD/spot − 已卖 Call）、`put_cover_capacity_usd`、`uncovered_put_contracts`、`reduce_lots_usd`、`weighted_basis_usd`；删除 `SyntheticExposureLot` / `allocate_call_cover` / `release_call_cover` / `reduce_lots_on_itm_call` / `open_synthetic_lot`——覆盖由持仓现场推导，旧 allocate/release 守恒 bug 类在结构上消失；
+  - `strategy/wheel.py`：相位 `CASH / SHORT_CALL / HOLD_USD / SHORT_PUT`（删 `LONG_PERP`），`sync_phase` 由持仓推导；候选按相位选侧，所有候选过 `_contracts_within_cover`；新增 `wheel.allow_naked_puts`（默认 false）；删 `_covered_call_below_basis`；
+  - `strategy/wheel_lifecycle.py`：Call ITM → `_sell_btc_for_usd`（开 c·K USD 空 perp + lot），Put ITM → `_buy_back_btc_with_usd`（只花结算前持有的 USD，绝不开多头 perp）；先 Put 后 Call，结果与腿顺序无关。现金结算 + perp 转换 ≡ 实物交割（`PhysicalDeliveryEquivalenceTest` 按任意后续价格校验恒等式）；
+  - `strategy/tail.py` / `tail_engine/*`：尾部按「以 BTC 计亏在哪侧」选——上涨风险（卖 Call、持 USD）→ C 翼，无界下跌（裸 Put、多 perp）→ P 翼；`force_hedge_on_short_put` 键名沿用、语义改为「有无界下跌风险」；
+  - `models/margin.py`：delivery floor 计入 perp 在 S_min 的盈亏（与场景同一深度）；`size_short_leg` 改为对组合总压力精确二分（压力凸 → 可行集为区间），超 new_risk 但未超紧急线时上限 = 当前压力（只允许不增加最坏损失的腿——否则 USD 阶段空 perp 占满预算，有覆盖的 Put 卖不出去，Wheel 卡死）；删死代码 `_tail_contracts_used`；
+  - `strategy/tail_engine/manager.py`：force-reduce 只买回「移除后压力确实下降」的腿；perp 缩减两种符号通用（空 perp 按 USD FIFO 消耗 lot）；**缩减空 perp 后买回失去 USD 覆盖的 Put**（`_buy_back_uncovered_puts`，部分买回，最低行权价起）——在写默认运行点不变量测试时推理出的漏洞；
+  - `execution/strategy_state.py`：序列化 `UsdLot`；旧合成 BTC lot 记录丢弃并告警，相位由 `sync_phase` 重推（旧 `long_perp`）；冷启动 adopt 空 perp → USD + lot，多头 perp 拒绝；对账不再 release cover。
+  测试：重写 `tests/test_wheel_settlement_phases.py`、`tests/test_call_cover_capacity.py`、`tests/test_quantity_conservation.py`，以及 `test_theory_fixes` / `test_short_vol_risk_invariants` / `test_live_state_reconciliation` / `test_sell_candidates_decomposed` / `test_wheel_strategy` / `test_expiry_settlement` / `test_wing_settlement` / `test_premium_pool*` / `test_walk_forward_overlap` 中依赖旧语义的用例（全币账户首腿改为备兑 Call）；`tests/test_default_operating_point.py` 新增出厂参数下的逐日不变量：从不持多头 perp、Put 全部有 USD 覆盖、Call ≤ 余币。
+- **#3 regime 34–40% 天数是「急剧波动」**（`strategy/regime.py`、`data/factors.py`）：`iv_rank ≥ 0.65` 按构造 ~35% 触发，`|ret| ≥ 3%` 在 BTC 上约 1σ，20 日 rank 窗口只反映短期动量。改：`iv_rank_window` 60（min_periods = min(window, 20)）、`volatile_iv_rank` 0.95、新键 `volatile_move_sigmas` 2.5（|ret| ≥ 2.5 × 此前 20 日日波动，σ shift(1)）；`volatile_daily_move` 降为 legacy（显式配置时并入并告警，parity INTENTIONALLY_ABSENT）。合成路径实测 18–21%。测试：`RegimeSigmaRuleTest`、`DefaultOperatingPointTest::test_volatile_regime_is_a_minority_state`。
+- **#4 同日来回交易**（seed 2026 / 2026-10-04：`_trim_wind_legs` 买回 Put 后 `_sell_drawdown_candidates` 又卖新 Put）：下跌分批卖 Put 先过 `_filter_by_trend`，被趋势挡住即不卖。
+- **#5 成本偏乐观**：`backtest/engine.py::_trade_price` 冲击 = max(`option_slippage_pct` × mark, `option_slippage_ticks` × tick)（新键默认 1.0；tick 规则移到 `models/fees.py::option_tick_btc`，生成器共用）。funding 维持默认 0，文档注明对只持空 perp 的策略是保守假设。零成本测试配置补 `option_slippage_ticks: 0`。测试：`TickAwareSlippageTest`。
+- **#6 historical 包 spot 时刻未定义（可前视）**：`data/historical.py::validate_spot_alignment`（偏差中位数 > `data.spot_alignment_median_tol` 1% 或任一日 > `spot_alignment_max_tol` 8% → `SpotAlignmentError`），step1 historical 加载与 `run_walk_forward.py` 入口调用；bundle 目录约定写明 `underlying_close` = 决策时刻指数价（08:00 交割价），不得用日 K 收盘（+15 小时）。测试：`SpotAlignmentTest`。
+- **#7 细节**：`itm_put_mm_factor` 0.45 方向反了（价内风险更大却打折）→ 删除（schema 保留为 legacy，配置会告警，parity INTENTIONALLY_ABSENT）；`tail_loss_*` 实为 VaR → 字段注释改名口径，新增 `es_5_btc` / `es_1_btc` / `es_5_usd` / `worst_day_btc` / `skew_btc` / `calmar_btc`（`backtest/metrics.py`，step4 日志同步）；Student-t 无 MGF → 数值 MGF 表（#1）；合成 T 按整天 → 精确小时（#1）；`end=today` → 固定结束日（#1）。测试：`TailMetricsTest`。
+- **#8 walk-forward 没有参数拟合**：`walk_forward.param_grid`（`{"section.key": [值...]}`，新 schema kind `grid`：只接受数值键、非空列表、逐值校验）+ `objective`（sharpe_btc / cagr_btc / total_return_btc / calmar_btc）；每折在 train 段逐组合跑、选最优再跑 test 段，`selected_params` 写入 metadata 与 `folds.csv` 的 `params` 列；网格为空时行为不变。测试：`WalkForwardParamGridTest`。
+
+文档：新增 ADR `docs/design/btc-base-wheel.md`；`deep-crash-margin-floor.md` 标注 D-5 被取代、D-7 扩展、floor 计入 perp；README.md / README.zh.md / `docs/PROJECT_GUIDE.md`（§1–2、5.2、6、7.2、8、9、10.2–10.3、11、15）改为 BTC 本位叙事；本文件 §2.1 加取代说明。
+
+默认配置合成 smoke（输出重定向到临时目录，未动 `output/`）：seed 42 / 90 天，累计收益 BTC +1.83% / USD +0.50%，最大回撤 BTC −3.45%，日收益 ES(5%) −0.86%、最差日 −3.26%、偏度 −6.81（负偏，正是卖波动该有的形状）；walk-forward（合成 140 天、4 折）跑通、spot 对齐校验通过。3 个 seed × 90 天里币 → USD 转换 0–1 次，Put 侧主要靠单元与不变量测试覆盖——仅为 smoke，不作收益结论。
+
+遗留 / 有意未做：
+- 收益结论仍缺真实数据：Deribit 历史期权链 → `data.historical_path` → `run_walk_forward.py --bundle`（可配 `param_grid`）；
+- 生成器的微笑（skew/smile）未按 GARCH+跳跃过程校准，价外翼的定价偏差未知；
+- 空 perp 的历史 funding 未接入（默认 0 = 对本策略保守，但极端负 funding 时期是成本）；
+- USD 阶段以 BTC 计跑输上涨是 Wheel 的本质代价，未做额外对冲；
+- 实盘若交易所已有旧设计遗留的**多头 perp**，冷启动会拒绝——需要人工先平仓或按新语义处理。
+
+```text
+uv run ruff check .                                          # All checks passed!
+uv run python scripts/check_docs_test_refs.py                # docs/ 中的测试文件引用全部有效
+uv run python -m pytest -q --cov=. --cov-fail-under=86       # 458 passed（429 + 新增/改写）, 89.09%
 ```

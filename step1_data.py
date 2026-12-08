@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -22,10 +23,103 @@ from data.cache import load_cache, save_cache
 from data.deribit_history import fetch_delivery_prices, fetch_dvol_history, index_name_for
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.rest import DeribitRest
-from models.option_math import black_scholes_delta, black_scholes_price_btc
+from models.fees import OPTION_TICK_SMALL_BTC, option_tick_btc
+from models.option_math import DERIBIT_SETTLEMENT_HOUR_UTC, black_scholes_delta, black_scholes_price_btc
 from models.symbols import OptionChainSnapshot, OptionQuote
 
 logger = logging.getLogger(__name__)
+
+
+# 合成数据的日期锚点：固定终点保证同一 seed 在任意运行日结果一致（理论审查 #9：
+# 旧 end=today 让星期分布随运行日漂移，3 天期权的日权/周权判定与交割费随之改变）。
+SYNTHETIC_END_DATE = "2026-01-01"
+# t 新息的截尾（标准化单位）：t 分布无矩母函数，E[e^{σz}] = ∞，未截尾时「鞅补偿」
+# 只是二阶近似；截尾后 MGF 有限，补偿项可数值精确计算（|z|>10 的概率 ~1e-4）。
+_T_CLIP = 10.0
+@lru_cache(maxsize=8)
+def _t_innovation_law(tail_df: float) -> tuple[float, float, np.ndarray, np.ndarray]:
+    """截尾 t 新息的标准化常数与对数矩母函数表。
+
+    返回 (mean, std, σ 网格, log E[exp(σ·z)])：路径新息 z = (clip(t·scale) − mean)/std，
+    保证 E[z]=0、Var[z]=1——t(3) 截在 ±10 会丢掉约 13% 的方差，不重新标准化则实现
+    方差系统性低于 GARCH 条件方差，IV 凭空多出 ~10% 的方差溢价。MGF 用固定种子的
+    大样本（与路径 RNG 独立）估计，σ 之间线性插值，用于逐日鞅补偿。
+    """
+    rng = np.random.default_rng(20260101)
+    scale = np.sqrt((tail_df - 2.0) / tail_df) if tail_df > 2 else 1.0
+    raw = np.clip(rng.standard_t(tail_df, 2_000_000) * scale, -_T_CLIP, _T_CLIP)
+    mean, std = float(raw.mean()), float(raw.std())
+    z = (raw - mean) / std
+    sigmas = np.geomspace(1e-4, 0.5, 300)
+    log_mgf = np.array([np.log(np.mean(np.exp(sig * z))) for sig in sigmas])
+    return mean, std, sigmas, log_mgf
+
+
+def simulate_garch_returns(
+    n: int,
+    rng: np.random.Generator,
+    *,
+    daily_vol: float = 0.03,
+    garch_alpha: float = 0.10,
+    garch_beta: float = 0.87,
+    tail_df: float = 3.0,
+    jump_prob: float = 0.01,
+    jump_mean: float = -0.10,
+    jump_std: float = 0.06,
+) -> tuple[np.ndarray, np.ndarray]:
+    """GARCH(1,1) + 截尾 t + Poisson 跳跃的日对数收益（鞅补偿后）。
+
+    返回 (log_ret[n], sigma2[n+1])：log_ret[0]=0（起点），sigma2[i] 是第 i 日收益的
+    条件方差（第 i−1 日收盘后已知），sigma2[i+1] 即第 i 日收盘后对下一日的预测。
+    ARCH 项用含跳跃的 rₜ²，崩盘后波动持续偏高；ω 使长期日方差恰为 daily_vol²。
+    """
+    if garch_alpha < 0 or garch_beta < 0 or garch_alpha + garch_beta >= 1:
+        raise ValueError("GARCH 需 α, β ≥ 0 且 α + β < 1（平稳）")
+    phi = garch_alpha + garch_beta
+    jump_var = jump_prob * (jump_mean**2 + jump_std**2)
+    long_var = daily_vol**2
+    omega = long_var * (1.0 - phi) - garch_alpha * jump_var
+    if omega <= 0:
+        raise ValueError("跳跃方差过大：daily_vol² × (1−α−β) 须大于 α × 跳跃方差")
+    t_scale = np.sqrt((tail_df - 2.0) / tail_df) if tail_df > 2 else 1.0
+    z_mean, z_std, sig_grid, log_mgf = _t_innovation_law(float(tail_df))
+    z = (np.clip(rng.standard_t(tail_df, n) * t_scale, -_T_CLIP, _T_CLIP) - z_mean) / z_std
+    jump_hit = rng.random(n) < jump_prob
+    jump_size = rng.normal(jump_mean, jump_std, n)
+    jump_comp = np.log1p(jump_prob * (np.exp(jump_mean + 0.5 * jump_std**2) - 1.0))
+
+    log_ret = np.zeros(n)
+    sigma2 = np.empty(n + 1)
+    sigma2[0] = long_var
+    for i in range(n):
+        if i > 0:
+            sig = np.sqrt(sigma2[i])
+            jump = jump_size[i] if jump_hit[i] else 0.0
+            comp = float(np.interp(sig, sig_grid, log_mgf)) + jump_comp
+            log_ret[i] = sig * z[i] + jump - comp
+        r = log_ret[i]
+        sigma2[i + 1] = omega + garch_alpha * r * r + garch_beta * sigma2[i]
+    return log_ret, sigma2
+
+
+def expected_mean_variance(
+    next_var: float,
+    horizon_days: float,
+    *,
+    daily_vol: float,
+    garch_alpha: float,
+    garch_beta: float,
+    jump_prob: float,
+    jump_mean: float,
+    jump_std: float,
+) -> float:
+    """未来 horizon_days 内的期望日方差（GARCH 扩散预测 + 跳跃方差）。"""
+    phi = garch_alpha + garch_beta
+    long_var = daily_vol**2
+    jump_var = jump_prob * (jump_mean**2 + jump_std**2)
+    h = max(horizon_days, 1e-9)
+    diffusive = long_var + (next_var - long_var) * (1.0 - phi**h) / (h * (1.0 - phi))
+    return diffusive + jump_var
 
 
 def generate_synthetic_option_chain(
@@ -35,6 +129,8 @@ def generate_synthetic_option_chain(
     seed: int = 42,
     *,
     daily_vol: float = 0.03,
+    garch_alpha: float = 0.10,
+    garch_beta: float = 0.87,
     tail_df: float = 3.0,
     jump_prob: float = 0.01,
     jump_mean: float = -0.10,
@@ -42,69 +138,80 @@ def generate_synthetic_option_chain(
     vrp: float = 0.10,
     skew: float = 0.06,
     smile: float = 0.04,
+    end: str | pd.Timestamp | None = None,
+    snapshot_hour_utc: int = 9,
 ) -> tuple[pd.DataFrame, list[OptionChainSnapshot]]:
     """生成合成标的日线 + 每日期权链快照（smoke test 用，非收益结论）。
 
-    硬伤审查 #3：旧生成器是正态日收益 + 正弦 IV + ±4 档行权价——没有肥尾、没有
-    跳跃（尾部对冲在合成世界里永远不赔）、IV 与实现波动无显式关系（卖方 edge
-    是生成器参数的副产品）、行权价网格窄到 7 天 25Δ Put 之外基本无合约（tail 只
-    能买到最远那一档）。现改为：
+    理论审查 #1：上一版收益是常波动 i.i.d.，IV 却设成过去实现波动的 EWMA——IV 对
+    未来波动零预测力（实测 corr=0.007），高 IV 必然回落，「IV rank 高才卖 / 高 IV
+    加仓」在合成世界里白捡卖方优势，vrp=0 也不是零优势；同时没有波动聚集，崩盘后
+    实现波动不会持续偏高，卖方最危险的时段被抹掉。现改为：
 
-    - 收益：Student-t（df=tail_df，按 daily_vol 标准化）+ Poisson 跳跃
-      （每日概率 jump_prob，幅度 N(jump_mean, jump_std)），漂移补偿使价格为鞅；
-    - IV：ATM 短端 = 近 10 日实现波动 EWMA × (1 + vrp)，长端回归长期均值 × (1 + vrp)，
-      指数衰减拼接（期限结构）；vrp 是**显式**的波动率风险溢价参数，设 0 即无 edge；
-    - 微笑：iv = atm × (1 + smile·x² − skew·x)，x = ln(K/S)/(atm·√T)（Put 侧更贵）；
+    - 收益：GARCH(1,1) 条件方差 σ²ₜ₊₁ = ω + α·rₜ² + β·σ²ₜ（rₜ 含跳跃 → 崩盘后波动
+      持续偏高），新息为截尾标准化 Student-t（df=tail_df）+ Poisson 跳跃
+      N(jump_mean, jump_std)；ω 使长期日方差 = daily_vol²。漂移逐日精确补偿
+      （截尾 t 的数值 MGF + 跳跃解析 MGF），价格是鞅。
+    - IV：期限 T 的 ATM IV = √(365 × 未来 T 内期望日方差) × (1 + vrp)，期望方差由
+      GARCH 预测公式 V + (σ²ₜ₊₁ − V)(1−φⁿ)/(n(1−φ)) 加跳跃方差给出——IV 是模型的
+      **条件预测**，vrp=0 时 ATM 方差对未来实现方差无偏（大样本各 IV 分位档的方差
+      溢价都在误差内 ≈ 0；t(3)+跳跃下池化残差 ≈ 方差的 3%，是重尾估计量的噪声
+      量级，旧版人为 edge ≈ 13%；tests/test_theory_review_fixes.py 以 5% 守门），
+      vrp 是唯一显式的卖方 edge（默认 0.10 = smoke 世界里有意给卖方的溢价）。
+    - 微笑：iv = atm × (1 + smile·x² − skew·x)，x = ln(K/S)/(atm·√T)。注意：微笑参数
+      **未**按生成过程校准，价外翼的定价偏差（edge 正负）未知——只有 ATM 方差无偏。
+    - 时间：快照在 snapshot_hour_utc（默认 09:00 = 决策时刻），到期 08:00 UTC，
+      定价期限按精确小时数（1 天期权 = 23 小时，旧版按整天多给 ~2% 时间价值）。
+    - 盘口：全价差 = max(4% × mark, 2 tick)（Deribit tick：<0.005 BTC 为 0.0001，
+      否则 0.0005）——便宜的价外期权一档 tick 就占 mark 的百分之几到 10%+。
     - 行权价：按到期分档步长（≤3 天 1000、≤30 天 2500、更远 5000），覆盖 ±3σ√T
       （至少 ±15%、至多 −70%/+100%），与 Deribit 上市行权价的结构相近。
     """
     rng = np.random.default_rng(seed)
     # BTC/Deribit 7×24 交易：用自然日而非 business days，否则周末到期无法建模。
-    dates = pd.date_range(end=pd.Timestamp.today().normalize(), periods=trading_days)
+    end_ts = pd.Timestamp(end if end is not None else SYNTHETIC_END_DATE).normalize()
+    dates = pd.date_range(end=end_ts, periods=trading_days)
 
     if spot is None:
         spot = 95000.0 if underlying == "BTC" else 3500.0
 
-    t_scale = np.sqrt((tail_df - 2.0) / tail_df) if tail_df > 2 else 1.0
-    diffusive = rng.standard_t(tail_df, len(dates)) * t_scale * daily_vol
-    jumps = np.where(
-        rng.random(len(dates)) < jump_prob,
-        rng.normal(jump_mean, jump_std, len(dates)),
-        0.0,
+    n = len(dates)
+    log_ret, sigma2 = simulate_garch_returns(
+        n, rng,
+        daily_vol=daily_vol, garch_alpha=garch_alpha, garch_beta=garch_beta, tail_df=tail_df,
+        jump_prob=jump_prob, jump_mean=jump_mean, jump_std=jump_std,
     )
-    # 漂移补偿：E[S_t] = S_0（鞅），否则单边负跳跃 + Itô 凸性会给合成世界植入
-    # 系统性熊市偏差（seed 42 / 90 天曾跌 50%），让 smoke 结果偏向任何做多/做空一方。
-    jump_comp = -np.log1p(jump_prob * (np.exp(jump_mean + 0.5 * jump_std**2) - 1.0))
-    log_ret = diffusive - 0.5 * daily_vol**2 + jumps + jump_comp
-    log_ret[0] = 0.0
     spot_series = spot * np.exp(np.cumsum(log_ret))
     underlying_close = pd.Series(spot_series, index=dates, name=underlying)
 
-    long_run_vol = daily_vol * np.sqrt(365.0)
-    ewma_var = long_run_vol**2
     snapshots: list[OptionChainSnapshot] = []
     expiries = [1, 2, 3, 7, 10, 14, 21, 30, 45, 60, 90]
 
     for i, date in enumerate(dates):
         s = float(spot_series[i])
-        # 实现波动 EWMA（λ≈0.9，约 10 日半衰）→ 短端 ATM IV；VRP 显式乘上去
-        ewma_var = 0.9 * ewma_var + 0.1 * (log_ret[i] ** 2) * 365.0
-        short_atm = max(np.sqrt(ewma_var), 0.15) * (1.0 + vrp)
-        long_atm = long_run_vol * (1.0 + vrp)
-        ts = datetime.combine(date.date(), datetime.min.time(), tzinfo=UTC)
+        ts = datetime.combine(date.date(), datetime.min.time(), tzinfo=UTC) + timedelta(hours=snapshot_hour_utc)
+        next_var = sigma2[i + 1]   # 已观测到第 i 日收益后对下一日的方差预测
 
         quotes: list[OptionQuote] = []
         for dte in expiries:
-            years = dte / 365.0
-            atm = long_atm + (short_atm - long_atm) * np.exp(-years / 0.1)
+            hours = dte * 24.0 + DERIBIT_SETTLEMENT_HOUR_UTC - snapshot_hour_utc
+            if hours <= 0:
+                continue
+            years = hours / (365.0 * 24.0)
+            horizon = hours / 24.0
+            mean_var = expected_mean_variance(
+                next_var, horizon, daily_vol=daily_vol, garch_alpha=garch_alpha,
+                garch_beta=garch_beta, jump_prob=jump_prob, jump_mean=jump_mean, jump_std=jump_std,
+            )
+            atm = float(np.sqrt(365.0 * mean_var) * (1.0 + vrp))
             exp_date = (date + timedelta(days=dte)).strftime("%Y%m%d")
             for strike in _strike_grid(s, dte, atm):
                 x = float(np.clip(np.log(strike / s) / (atm * np.sqrt(years)), -4.0, 4.0))
                 iv = float(max(atm * (1.0 + smile * x * x - skew * x), 0.10))
                 for opt_type in ("C", "P"):
-                    mark = max(black_scholes_price_btc(s, strike, years, iv, opt_type), 0.0001)
-                    spread = max(mark * 0.02, 0.0001)
-                    delta = black_scholes_delta(s, strike, max(years, 1 / 365), iv, opt_type)
+                    mark = max(black_scholes_price_btc(s, strike, years, iv, opt_type), OPTION_TICK_SMALL_BTC)
+                    spread = max(mark * 0.04, 2.0 * option_tick_btc(mark))
+                    delta = black_scholes_delta(s, strike, years, iv, opt_type)
 
                     sym = f"{underlying}-{exp_date[2:]}-{int(strike)}-{opt_type}"
                     quotes.append(OptionQuote(
@@ -113,7 +220,7 @@ def generate_synthetic_option_chain(
                         expiry_str=exp_date,
                         strike=strike,
                         option_type=opt_type,
-                        bid_price=max(mark - spread / 2, 0.0001),
+                        bid_price=max(mark - spread / 2, OPTION_TICK_SMALL_BTC),
                         ask_price=mark + spread / 2,
                         mark_price=mark,
                         mark_iv=iv,
@@ -256,12 +363,13 @@ def _backfill_deribit_history(
 
 
 def _load_historical_bundle(cfg: dict):
-    from data.historical import load_bundle
+    from data.historical import load_bundle, validate_spot_alignment_from_cfg
 
     path = cfg["data"].get("historical_path")
     if not path:
         raise ValueError("data.source=historical 时必须设置 data.historical_path")
     bundle = load_bundle(path)
+    validate_spot_alignment_from_cfg(bundle, cfg)
     return (
         bundle.underlying_close,
         bundle.snapshots,

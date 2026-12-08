@@ -127,6 +127,17 @@ class FeeSchedule:
         return -float(signed_notional_btc) * (rate / 8.0) * hours
 
 
+# Deribit BTC inverse 期权最小报价单位：价格 < 0.005 BTC 为 0.0001，否则 0.0005。
+OPTION_TICK_SMALL_BTC = 0.0001
+OPTION_TICK_LARGE_BTC = 0.0005
+OPTION_TICK_BREAK_BTC = 0.005
+
+
+def option_tick_btc(price_btc: float) -> float:
+    """Deribit BTC 期权按价格分档的 tick（成本模型与合成盘口共用）。"""
+    return OPTION_TICK_SMALL_BTC if price_btc < OPTION_TICK_BREAK_BTC else OPTION_TICK_LARGE_BTC
+
+
 def is_daily_option_expiry(expiry_str: str) -> bool:
     """无 instrument kind 时的启发式：非周五到期视为 daily（周权/月权多为周五）。
 

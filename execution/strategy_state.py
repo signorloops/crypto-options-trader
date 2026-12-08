@@ -15,11 +15,10 @@ from models.instruments import PERP_COL
 from models.option_math import coerce_utc
 from models.symbols import OptionQuote
 from strategy.lots import (
-    OPTION_CONTRACT_SIZE_BTC,
-    SyntheticExposureLot,
+    UsdLot,
     close_lots_when_perp_flat,
-    open_synthetic_lot,
-    release_call_cover,
+    open_usd_lot,
+    weighted_basis_usd,
 )
 from strategy.premium_pool import PremiumPool
 from strategy.wheel import ShortLeg, WheelPhase, WheelState, sync_phase
@@ -116,40 +115,38 @@ def premium_from_dict(payload: dict[str, Any] | None) -> PremiumPool:
     )
 
 
-def lot_to_dict(lot: SyntheticExposureLot) -> dict[str, Any]:
+def lot_to_dict(lot: UsdLot) -> dict[str, Any]:
     return {
         "lot_id": lot.lot_id,
-        "source_put_symbol": lot.source_put_symbol,
+        "source_call_symbol": lot.source_call_symbol,
         "source_settlement_event_id": lot.source_settlement_event_id,
         "option_contracts": float(lot.option_contracts),
-        "option_contract_size_btc": float(lot.option_contract_size_btc),
-        "synthetic_btc": float(lot.synthetic_btc),
+        "strike_usd": float(lot.strike_usd),
+        "usd_notional": float(lot.usd_notional),
         "perp_instrument": lot.perp_instrument,
         "perp_contracts_opened": float(lot.perp_contracts_opened),
-        "perp_reference_price": float(lot.perp_reference_price),
-        "basis_strike_usd": float(lot.basis_strike_usd),
         "opened_at": _dt_to_iso(lot.opened_at),
-        "remaining_synthetic_btc": float(lot.remaining_synthetic_btc),
-        "matched_short_call_btc": float(lot.matched_short_call_btc),
+        "remaining_usd": float(lot.remaining_usd),
         "status": lot.status,
     }
 
 
-def lot_from_dict(payload: dict[str, Any]) -> SyntheticExposureLot:
-    return SyntheticExposureLot(
+def lot_from_dict(payload: dict[str, Any]) -> UsdLot | None:
+    """反序列化 USD lot；旧版（多头 perp 合成 BTC lot）记录返回 None 并由调用方丢弃。"""
+    if "remaining_usd" not in payload:
+        logger.warning("忽略旧版合成 BTC lot %s（BTC 本位改造前的状态格式）", payload.get("lot_id"))
+        return None
+    return UsdLot(
         lot_id=str(payload["lot_id"]),
-        source_put_symbol=str(payload["source_put_symbol"]),
+        source_call_symbol=str(payload["source_call_symbol"]),
         source_settlement_event_id=str(payload["source_settlement_event_id"]),
         option_contracts=float(payload["option_contracts"]),
-        option_contract_size_btc=float(payload.get("option_contract_size_btc", 1.0)),
-        synthetic_btc=float(payload["synthetic_btc"]),
+        strike_usd=float(payload["strike_usd"]),
+        usd_notional=float(payload["usd_notional"]),
         perp_instrument=str(payload["perp_instrument"]),
         perp_contracts_opened=float(payload["perp_contracts_opened"]),
-        perp_reference_price=float(payload["perp_reference_price"]),
-        basis_strike_usd=float(payload["basis_strike_usd"]),
         opened_at=_dt_from_iso(payload.get("opened_at")),
-        remaining_synthetic_btc=float(payload["remaining_synthetic_btc"]),
-        matched_short_call_btc=float(payload.get("matched_short_call_btc", 0.0)),
+        remaining_usd=float(payload["remaining_usd"]),
         status=payload.get("status", "open"),
     )
 
@@ -214,14 +211,17 @@ def strategy_from_dict(payload: dict[str, Any] | None) -> tuple[WheelState, dict
         phase = WheelPhase(phase_raw)
     except ValueError:
         phase = WheelPhase.CASH
+    lots = [lot_from_dict(item) for item in payload.get("lots") or []]
     st = WheelState(
         phase=phase,
         shorts=[short_leg_from_dict(item) for item in payload.get("shorts") or []],
         perp_contracts=float(payload.get("perp_contracts", 0.0)),
         basis_strike=float(payload.get("basis_strike", 0.0)),
         premium=premium_from_dict(payload.get("premium")),
-        lots=[lot_from_dict(item) for item in payload.get("lots") or []],
+        lots=[lot for lot in lots if lot is not None],
     )
+    # 相位由持仓推导（旧版状态可能含已废弃的 long_perp 相位）
+    sync_phase(st)
     return st, wings_from_dict(payload.get("wings"))
 
 
@@ -320,21 +320,10 @@ def reconcile_strategy_to_actual(
     for leg in st.shorts:
         sym = leg.quote.raw_symbol
         actual_qty = float(actual.get(sym, 0.0))
-        # short → 交易所负数；若已平则丢弃（备兑 Call 同时释放其占用的 lot cover，审计 L2）
+        # short → 交易所负数；若已平则丢弃（覆盖容量由 perp 与短腿现场推导，自动释放）
         if actual_qty >= -1e-9:
-            if leg.option_type == "C" and st.lots and leg.contracts > 0:
-                release_call_cover(st.lots, leg.contracts * OPTION_CONTRACT_SIZE_BTC)
             continue
         contracts = abs(actual_qty)
-        # 备兑 Call 容忍内部分成交：释放多分配的 cover（审计 L2，保守型容量泄漏）
-        if (
-            leg.option_type == "C"
-            and st.lots
-            and contracts < leg.contracts - 1e-9
-        ):
-            release_call_cover(
-                st.lots, (leg.contracts - contracts) * OPTION_CONTRACT_SIZE_BTC
-            )
         if sym in vwaps:
             leg.entry_mark = vwaps[sym]
         elif sym in prev_entry:
@@ -354,7 +343,7 @@ def reconcile_strategy_to_actual(
     st.perp_contracts = float(actual.get(PERP_COL, 0.0))
     if abs(st.perp_contracts) < 1e-9:
         close_lots_when_perp_flat(st.lots)
-        st.basis_strike = 0.0
+    st.basis_strike = weighted_basis_usd(st.lots)
 
     apply_fills_to_premium(st.premium, effective_fills, date=decision_date)
     # expected_cashflow 为总余额口径：与从 all_fills 重建的 premium 交叉校验。
@@ -392,13 +381,13 @@ def strategy_from_positions(
     - 空头期权 → ShortLeg，entry_mark = 当前 mark（止盈阈值从今天起算），
       tenor 按剩余期限（≤ daily_max_dte 天为 daily，否则 weekly）；
     - 多头期权 → 同向 wing（每个方向至多一条，策略只跟踪一条）；
-    - 多头 perp → perp_contracts + 一个以当前 spot 为基准的合成敞口 lot（供备兑 Call 容量）；
+    - 空头 perp → perp_contracts（= 持有的 USD）+ 一个以当前 spot 为卖出价的 USD lot；
     - premium 池从零开始。
-    无法表示的仓位（同向多条多头期权、空头 perp、快照里找不到的合约）直接拒绝，
-    否则策略不认识的仓位会在 diff 里被静默平掉。
+    无法表示的仓位（同向多条多头期权、多头 perp——BTC 本位策略从不持有——、快照里
+    找不到的合约）直接拒绝，否则策略不认识的仓位会在 diff 里被静默平掉。
     """
     from models.option_math import dte_at
-    from models.perp import PERP_INSTRUMENT, btc_exposure_from_contracts, get_perp_spec
+    from models.perp import PERP_INSTRUMENT, get_perp_spec
 
     quotes = {q.raw_symbol: q for q in getattr(snap, "quotes", [])}
     st = WheelState()
@@ -409,20 +398,19 @@ def strategy_from_positions(
         if abs(qty) < 1e-9:
             continue
         if symbol == PERP_COL:
-            if qty < 0:
-                problems.append(f"空头 perp {qty:g} 张（策略只持有多头 perp）")
+            if qty > 0:
+                problems.append(f"多头 perp {qty:g} 张（BTC 本位策略只持有空 perp = USD）")
                 continue
             spec = perp_spec or get_perp_spec(PERP_INSTRUMENT)
             st.perp_contracts = qty
-            exposure = btc_exposure_from_contracts(qty, spot, spec)
-            st.lots.append(open_synthetic_lot(
-                source_put_symbol="adopted",
+            usd = -qty * spec.contract_size_usd
+            st.lots.append(open_usd_lot(
+                source_call_symbol="adopted",
                 settlement_event_id=f"adopt:{decision_date}",
-                option_contracts=exposure / OPTION_CONTRACT_SIZE_BTC,
+                option_contracts=usd / spot if spot > 0 else 0.0,
+                strike_usd=spot,
                 perp_instrument=spec.symbol,
                 perp_contracts=qty,
-                perp_reference_price=spot,
-                basis_strike_usd=spot,
             ))
             st.basis_strike = spot
             continue

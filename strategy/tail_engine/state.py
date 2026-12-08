@@ -7,17 +7,22 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 from accounting.premium import PremiumSummary
+from models.perp import PERP_INSTRUMENT, InversePerpSpec, get_perp_spec
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.actions import StrategyAction
+from strategy.lots import uncovered_put_contracts
 from strategy.tail import PortfolioExposure, TailConfig
 from strategy.wheel import WheelState
 
 
-def _exposure(st: WheelState) -> PortfolioExposure:
+def _exposure(st: WheelState, spec: InversePerpSpec | None = None) -> PortfolioExposure:
+    spec = spec or get_perp_spec(PERP_INSTRUMENT)
     return PortfolioExposure(
         has_short_put=any(s.option_type == "P" for s in st.shorts),
         has_short_call=any(s.option_type == "C" for s in st.shorts),
         has_long_perp=st.perp_contracts > 0,
+        has_short_perp=st.perp_contracts < 0,
+        has_naked_put=uncovered_put_contracts(st.shorts, st.perp_contracts, spec) > 1e-9,
     )
 
 
@@ -30,7 +35,7 @@ def _merge_wings(pos: dict[str, float], wings: dict[str, tuple[OptionQuote, floa
 def _primary_wing(
     wings: dict[str, tuple[OptionQuote, float]],
 ) -> tuple[OptionQuote | None, float, list[tuple[OptionQuote, float]]]:
-    """Put wing 作主尾部（压卖 Put MM）；Call wing 进 extra_longs。"""
+    """Put wing 作主尾部（delivery floor 的配对对象）；Call wing 进 extra_longs。"""
     put = wings.get("P")
     call = wings.get("C")
     extra: list[tuple[OptionQuote, float]] = []

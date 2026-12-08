@@ -87,8 +87,8 @@ class NoPriorSnapshotSkipsDecisionTest(unittest.TestCase):
         # 快照 2026-07-11 才首次出现；underlying_close 从 07-10 开始。
         snap_ts = datetime(2026, 7, 11, 9, 0, tzinfo=UTC)
         quote = OptionQuote(
-            "BTC-260718-90000-P", "BTC", "20260718", 90_000, "P",
-            mark_price=0.02, mark_iv=0.50, delta=-0.25, index_price=100_000,
+            "BTC-260718-110000-C", "BTC", "20260718", 110_000, "C",
+            mark_price=0.02, mark_iv=0.50, delta=0.25, index_price=100_000,
             bid_price=0.019, ask_price=0.021, timestamp=snap_ts,
         )
         snapshot = OptionChainSnapshot("test", "BTC", snap_ts, [quote])
@@ -104,7 +104,7 @@ class NoPriorSnapshotSkipsDecisionTest(unittest.TestCase):
 
     def test_day_before_first_snapshot_makes_no_decision(self) -> None:
         # 07-10 早于首张快照：该日无任何已发生信息，不得用首张（未来）快照决策。
-        # 旧实现 snapshots[0] 前视：07-10 就会开 short put → journal 首行是 07-10。
+        # 旧实现 snapshots[0] 前视：07-10 就会开 short 腿 → journal 首行是 07-10。
         positions, journal = self._run(new_risk_limit=1.0)
 
         journal_dates = [row["date"] for row in journal]
@@ -125,8 +125,8 @@ class NoPriorSnapshotSkipsDecisionTest(unittest.TestCase):
             list(positions.index),
             list(pd.DatetimeIndex(["2026-07-11", "2026-07-12"])),
         )
-        # 07-11 iv_rank 0.8 ≥ 0.3 且快照已发生 → 应已开出 short put 仓位
-        short_col = "BTC-260718-90000-P"
+        # 07-11 iv_rank 0.8 ≥ 0.3 且快照已发生 → 全币账户应已开出备兑 short call
+        short_col = "BTC-260718-110000-C"
         self.assertIn(short_col, positions.columns)
         self.assertLess(float(positions[short_col].iloc[0]), 0.0)
 

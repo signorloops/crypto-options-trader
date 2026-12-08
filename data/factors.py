@@ -14,7 +14,7 @@ from math import sqrt
 
 import pandas as pd
 
-from config.schema import DEFAULTS
+from config.schema import DEFAULTS, section_default
 from models.option_math import expiry_timestamp_utc
 from models.symbols import OptionChainSnapshot
 from strategy.regime import detect_regime
@@ -106,7 +106,7 @@ def compute_iv_series(
     return pd.Series(iv_values, index=dates, name="atm_iv")
 
 
-def iv_rank_factor(iv_series: pd.Series, window: int = 20) -> pd.Series:
+def iv_rank_factor(iv_series: pd.Series, window: int = 60) -> pd.Series:
     # 滚动分位（"严格小于当前值的占比"）——作为 IV Rank 的可调代理，非标准 (cur-low)/(high-low)。
     def _rank(x):
         if len(x) < 2:
@@ -118,9 +118,11 @@ def iv_rank_factor(iv_series: pd.Series, window: int = 20) -> pd.Series:
             # 避免健康的扁平 IV 被冻住、错误关闭卖单门控（本该收租时不开卖）。
             return 0.5
         return below / (len(x) - 1)
-    # min_periods 至少半窗口：min_periods=2 会让序列开头两点产生退化 0/1，
-    # 单日上跳即判 volatile 并触发卖单门控；提高门槛让历史不足时 fail-closed（NaN→不开卖）。
-    return iv_series.rolling(window, min_periods=max(window // 2, 2)).apply(_rank, raw=False)
+    # min_periods：min_periods=2 会让序列开头两点产生退化 0/1，单日上跳即判 volatile
+    # 并触发卖单门控；历史不足 min(window, 20) 点时 fail-closed（NaN→不开卖）。
+    # 理论审查 #3：窗口从 20 天加长到 60 天——20 天分位衡量的是 IV 的短期动量而非
+    # 所处水平（一段长期高波动之后 rank 很快「正常化」）。
+    return iv_series.rolling(window, min_periods=max(min(window, 20), 2)).apply(_rank, raw=False)
 
 
 def sell_gate(iv_rank: pd.Series, min_rank: float) -> pd.Series:
@@ -174,17 +176,21 @@ def build_factor_frame(cache: dict, cfg: dict) -> pd.DataFrame:
     )
     iv_rank = iv_rank_factor(
         rank_iv,
-        factor_cfg.get("iv_rank_window", 20),
+        section_default("factor", "iv_rank_window", factor_cfg),
     ).reindex(underlying_close.index)
     rank_iv = rank_iv.reindex(underlying_close.index)
-    gate = sell_gate(iv_rank, factor_cfg.get("iv_rank_min", 0.30))
+    gate = sell_gate(iv_rank, section_default("factor", "iv_rank_min", factor_cfg))
+    legacy_move = factor_cfg.get("volatile_daily_move")
+    if legacy_move is not None:
+        logger.warning("factor.volatile_daily_move 是 legacy 绝对阈值（~1σ 即触发），建议改用 volatile_move_sigmas")
     regime = detect_regime(
         underlying_close.iloc[:, 0],
         rank_iv,
         iv_rank,
-        iv_rank_spike=factor_cfg.get("volatile_iv_rank", 0.65),
-        iv_jump_pct=factor_cfg.get("volatile_iv_jump", 0.12),
-        daily_return_pct=factor_cfg.get("volatile_daily_move", 0.03),
+        iv_rank_spike=section_default("factor", "volatile_iv_rank", factor_cfg),
+        iv_jump_pct=section_default("factor", "volatile_iv_jump", factor_cfg),
+        move_sigmas=section_default("factor", "volatile_move_sigmas", factor_cfg),
+        daily_return_pct=legacy_move,
     )
     return pd.DataFrame({
         "atm_iv": aligned_iv,

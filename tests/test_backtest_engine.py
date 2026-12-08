@@ -91,6 +91,7 @@ class BacktestEngineTest(unittest.TestCase):
             "backtest": {
                 "option_fee_btc_per_contract": 0.0003,
                 "option_slippage_pct": 0.02,
+                "option_slippage_ticks": 0.0,
                 "perp_funding_rate_daily": 0.001,
             },
         }

@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import unittest
-from datetime import UTC, datetime
 
 from conftest import SHARED_NOW as NOW
 
@@ -25,31 +24,9 @@ from models.margin import (
 from models.option_math import option_payoff_btc
 from models.perp import InversePerpSpec
 from models.symbols import OptionQuote
-from strategy.lots import (
-    SyntheticExposureLot,
-)
 from strategy.wheel import WheelConfig, WheelState, portfolio_margin_btc
 
 SPEC = InversePerpSpec("BTC-PERPETUAL", 10.0, "BTC")
-
-
-def _open_lot(matched: float = 0.0, remaining: float = 1.0) -> SyntheticExposureLot:
-    return SyntheticExposureLot(
-        lot_id="lot-abc",
-        source_put_symbol="BTC-260717-90000-P",
-        source_settlement_event_id="settle-1",
-        option_contracts=1.0,
-        option_contract_size_btc=1.0,
-        synthetic_btc=1.0,
-        perp_instrument="BTC-PERPETUAL",
-        perp_contracts_opened=10_000.0,
-        perp_reference_price=100_000.0,
-        basis_strike_usd=100_000.0,
-        opened_at=datetime(2026, 7, 17, 8, 0, tzinfo=UTC),
-        remaining_synthetic_btc=remaining,
-        matched_short_call_btc=matched,
-        status="open",
-    )
 
 
 class MarginLongOptionSignTest(unittest.TestCase):

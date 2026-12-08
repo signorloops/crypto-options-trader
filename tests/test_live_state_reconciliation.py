@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pandas as pd
 from conftest import SHARED_NOW as NOW
+from conftest import call_quote
 from conftest import put_quote as _put_quote
 
 from accounting.ledger import Ledger
@@ -38,27 +39,25 @@ from run_trade.executor import (
     _resolve_strategy_target,
 )
 from run_trade.session import _persist_live_state
-from strategy.lots import SyntheticExposureLot
+from strategy.lots import UsdLot
 from strategy.tail_engine.manager import _execute_strategy_target
 from strategy.tail_engine.paper import PaperBroker
 from strategy.wheel import ShortLeg, WheelConfig, WheelPhase, WheelState, run_wheel_day
 
 
-def _open_lot() -> SyntheticExposureLot:
-    return SyntheticExposureLot(
+def _open_lot() -> UsdLot:
+    """周 Call@90k ITM 卖出 1 BTC 换得的 90,000 USD（空 perp 9000 张）。"""
+    return UsdLot(
         lot_id="lot-abc",
-        source_put_symbol="BTC-260717-90000-P",
+        source_call_symbol="BTC-260717-90000-C",
         source_settlement_event_id="settle-1",
         option_contracts=1.0,
-        option_contract_size_btc=1.0,
-        synthetic_btc=1.0,
+        strike_usd=90_000.0,
+        usd_notional=90_000.0,
         perp_instrument="BTC-PERPETUAL",
-        perp_contracts_opened=10_000.0,
-        perp_reference_price=90_000.0,
-        basis_strike_usd=90_000.0,
+        perp_contracts_opened=-9_000.0,
         opened_at=datetime(2026, 7, 17, 8, 0, tzinfo=UTC),
-        remaining_synthetic_btc=1.0,
-        matched_short_call_btc=0.0,
+        remaining_usd=90_000.0,
         status="open",
     )
 
@@ -66,7 +65,7 @@ def _open_lot() -> SyntheticExposureLot:
 class LiveStateReconciliationTest(unittest.TestCase):
     def test_risk_rejection_leaves_strategy_state_untouched(self) -> None:
         date = pd.Timestamp("2026-07-10 09:00:00")
-        quote = _put_quote()
+        quote = call_quote()  # BTC 本位：全币账户首腿是备兑 Call
         snap = OptionChainSnapshot("test", "BTC", quote.timestamp, [quote])
         state = WheelState()
         cfg = WheelConfig(
@@ -163,8 +162,8 @@ class LiveStateReconciliationTest(unittest.TestCase):
     def test_restart_preserves_open_lot_via_committed_strategy(self) -> None:
         """有 committed strategy 时单日决策，lot 不被空状态重放清掉。"""
         st = WheelState(
-            phase=WheelPhase.LONG_PERP,
-            perp_contracts=10_000.0,
+            phase=WheelPhase.HOLD_USD,
+            perp_contracts=-9_000.0,
             basis_strike=90_000.0,
             lots=[_open_lot()],
         )
@@ -172,9 +171,9 @@ class LiveStateReconciliationTest(unittest.TestCase):
         live = LiveExecutionState(
             decision_date="2026-07-09",
             status="confirmed",
-            actual_positions={PERP_COL: 10_000.0},
+            actual_positions={PERP_COL: -9_000.0},
             strategy=blob,
-            phase="long_perp",
+            phase="hold_usd",
         )
         quote = OptionQuote(
             "BTC-260724-110000-C",
@@ -213,7 +212,7 @@ class LiveStateReconciliationTest(unittest.TestCase):
         proposed_st, _ = strategy_from_dict(proposed)
         self.assertEqual(len(proposed_st.lots), 1)
         self.assertEqual(proposed_st.lots[0].lot_id, "lot-abc")
-        self.assertAlmostEqual(proposed_st.lots[0].remaining_synthetic_btc, 1.0)
+        self.assertAlmostEqual(proposed_st.lots[0].remaining_usd, 90_000.0)
         self.assertIsInstance(target, dict)
         self.assertTrue(phase)
         self.assertEqual(regime, "normal")
@@ -403,7 +402,9 @@ class LiveStateReconciliationTest(unittest.TestCase):
     def test_cold_start_after_adopt_reconstructs_actual_positions(self) -> None:
         """--adopt-state 之后（无 strategy）：以交易所实际仓位为起点，目标保留这些仓位。"""
         put, wing, cache, factor, cfg = self._cold_start_env()
-        actual = {put.raw_symbol: -0.5, wing.raw_symbol: 0.5, PERP_COL: 5_000.0}
+        # BTC 本位：0.5 张 90k Put 只有 20,000 USD（空 perp 2000 张）覆盖——剩余部分
+        # 是裸 Put（下跌无界），P wing 仍被需要，因此 target 原样保留它
+        actual = {put.raw_symbol: -0.5, wing.raw_symbol: 0.5, PERP_COL: -2_000.0}
         adopted = LiveExecutionState(
             decision_date="2026-07-09", status="confirmed",
             desired_positions=actual, actual_positions=actual, phase="adopted",
@@ -418,19 +419,20 @@ class LiveStateReconciliationTest(unittest.TestCase):
             )
         self.assertAlmostEqual(target[put.raw_symbol], -0.5)
         self.assertAlmostEqual(target[wing.raw_symbol], 0.5)
-        self.assertAlmostEqual(target[PERP_COL], 5_000.0)
+        self.assertAlmostEqual(target[PERP_COL], -2_000.0)
         st, wings = strategy_from_dict(proposed)
         self.assertEqual([leg.quote.raw_symbol for leg in st.shorts], [put.raw_symbol])
         self.assertIn("P", wings)
-        self.assertEqual(len(st.lots), 1, "多头 perp 须带一个合成敞口 lot（备兑 Call 容量）")
+        self.assertEqual(len(st.lots), 1, "空 perp 须带一个 USD lot（Put 覆盖来源）")
+        self.assertAlmostEqual(st.lots[0].remaining_usd, 20_000.0)
 
     def test_cold_start_rejects_unrepresentable_positions(self) -> None:
-        """策略不认识的仓位不得被 diff 静默平掉：空头 perp / 快照外合约直接拒绝。"""
+        """策略不认识的仓位不得被 diff 静默平掉：多头 perp（BTC 本位从不持有）/ 快照外合约直接拒绝。"""
         from execution.strategy_state import strategy_from_positions
 
         _put, _wing, cache, _factor, _cfg = self._cold_start_env()
         snap = cache["snapshots"][0]
-        for actual in ({PERP_COL: -1_000.0}, {"BTC-261225-50000-P": 1.0}):
+        for actual in ({PERP_COL: 1_000.0}, {"BTC-261225-50000-P": 1.0}):
             with self.assertRaises(RuntimeError):
                 strategy_from_positions(actual, snap=snap, spot=100_000.0, decision_date="2026-07-10")
 
@@ -449,11 +451,11 @@ class DecisionTimeAndDeliveryTest(unittest.TestCase):
 
     def _committed_with_expired_leg(self):
         leg_quote = OptionQuote(
-            "BTC-260709-90000-P", "BTC", "20260709", 90_000, "P",
-            mark_price=0.01, delta=-0.3, index_price=100_000,
+            "BTC-260709-110000-C", "BTC", "20260709", 110_000, "C",
+            mark_price=0.01, delta=0.3, index_price=100_000,
             timestamp=datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
         )
-        st = WheelState(phase=WheelPhase.SHORT_PUT, shorts=[ShortLeg(leg_quote, 0.01, "weekly", "P", 1.0)])
+        st = WheelState(phase=WheelPhase.SHORT_CALL, shorts=[ShortLeg(leg_quote, 0.01, "weekly", "C", 1.0)])
         live = LiveExecutionState(
             decision_date="2026-07-08", status="confirmed",
             actual_positions={leg_quote.raw_symbol: -1.0}, strategy=strategy_to_dict(st, {}),
@@ -478,7 +480,7 @@ class DecisionTimeAndDeliveryTest(unittest.TestCase):
         """漏跑一天：07-09 到期的腿必须用 07-09 交割价，而非 07-10 的价/spot。"""
         live, snap, uc, factor, cfg = self._committed_with_expired_leg()
         delivery = pd.Series(
-            [80_000.0, 120_000.0],
+            [120_000.0, 80_000.0],
             index=pd.DatetimeIndex([pd.Timestamp("2026-07-09"), pd.Timestamp("2026-07-10")]),
         )
         cache = {"snapshots": [snap], "underlying_close": uc, "delivery_prices": delivery}
@@ -492,10 +494,10 @@ class DecisionTimeAndDeliveryTest(unittest.TestCase):
             _target, _phase, _regime, proposed = _resolve_from_committed_strategy(
                 cfg, live_state=live, decision_date="2026-07-10", execute=True,
             )
-        self.assertEqual(propose.call_args.kwargs["delivery_price"]["2026-07-09"], 80_000.0)
+        self.assertEqual(propose.call_args.kwargs["delivery_price"]["2026-07-09"], 120_000.0)
         st, _ = strategy_from_dict(proposed)
-        # 80k 交割 → 90k put ITM → 转为 perp 多头；若误用 07-10 的 120k 则 OTM、无 perp
-        self.assertGreater(st.perp_contracts, 0.0)
+        # 120k 交割 → 110k call ITM → 卖币换 USD（空 perp）；若误用 07-10 的 80k 则 OTM、无 perp
+        self.assertLess(st.perp_contracts, 0.0)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,11 @@
-"""Walk-forward：滚动样本外评估。
+"""Walk-forward：滚动样本外评估 + 训练段参数选择。
 
-当前策略无可学习参数拟合；每一折在 **test 窗口** 上独立跑
-策略 → 回测，汇总 OOS 绩效，避免「整段历史一把梭」的错觉。
+每一折在 **test 窗口** 上独立跑策略 → 回测，汇总 OOS 绩效，避免「整段历史一把梭」
+的错觉。配置 ``walk_forward.param_grid`` 时（理论审查 #8），每折先在 **train 窗口**
+上对网格内每个参数组合跑一遍、按 ``walk_forward.objective`` 选出最优组合，再用它
+跑 test 窗口——test 段的绩效才是真正的样本外（参数没看过 test 数据）。网格为空时
+沿用配置参数原样评估：此时参数是人工给定的，OOS 只防「一把梭」，不防「看过历史
+再定参数」。
 
 warm-up（硬伤审查 #3）：因子（IV rank 滚动窗口、regime）与趋势回看用
 **train + test** 的历史计算、只取 test 段——旧实现只在 test 切片上算因子，
@@ -12,6 +16,9 @@ warm-up（硬伤审查 #3）：因子（IV rank 滚动窗口、regime）与趋�
 
 from __future__ import annotations
 
+import copy
+import itertools
+import json
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -60,6 +67,9 @@ class WalkForwardResult:
                 "test_start": str(fold.test_start.date()),
                 "test_end": str(fold.test_end.date()),
             })
+            selected = self.metadata.get("selected_params") or []
+            if fold.fold_id < len(selected):
+                row["params"] = json.dumps(selected[fold.fold_id], sort_keys=True)
             rows.append(row)
         return pd.DataFrame(rows)
 
@@ -95,48 +105,51 @@ def iter_walk_forward_folds(
         start += step
 
 
-def _run_fold_backtest(
+def _run_window(
     bundle: HistoricalMarketBundle,
-    fold: WalkForwardFold,
+    *,
+    history_start: pd.Timestamp,
+    eval_start: pd.Timestamp,
+    eval_end: pd.Timestamp,
     cfg: dict,
 ) -> tuple[pd.DataFrame, PerformanceReport]:
-    """仅在 test 窗口评估（train 段留给未来参数搜索；当前原样保留边界信息）。"""
-    test = bundle.slice(fold.test_start, fold.test_end)
-    if test.underlying_close.empty or not test.snapshots:
+    """在 [eval_start, eval_end] 上跑策略 → 回测；因子/趋势用 history_start 起的历史。"""
+    window = bundle.slice(eval_start, eval_end)
+    if window.underlying_close.empty or not window.snapshots:
         empty = pd.DataFrame()
         report = build_performance_report(
             empty, pd.Series(dtype=float), data_source=bundle.source,
         )
         return empty, report
 
-    # warm-up：train 段只作为因子/趋势的历史（不前视），策略只在 test 段决策
-    history = bundle.slice(fold.train_start, fold.test_end)
+    # warm-up：eval 之前的历史只作为因子/趋势回看（不前视），策略只在 eval 段决策
+    history = bundle.slice(history_start, eval_end)
     factor_df = build_factor_frame(
         {"underlying_close": history.underlying_close, "snapshots": history.snapshots},
         cfg,
-    ).reindex(test.underlying_close.index)
+    ).reindex(window.underlying_close.index)
     positions, _journal = simulate_wheel_with_tail(
-        test.snapshots,
-        test.underlying_close,
+        window.snapshots,
+        window.underlying_close,
         factor_df["iv_rank"],
         factor_df["atm_iv"],
         factor_df["regime"],
         cfg,
-        delivery_prices=test.delivery_prices if len(test.delivery_prices) else None,
-        funding_rates_8h=test.funding_8h if len(test.funding_8h) else None,
+        delivery_prices=window.delivery_prices if len(window.delivery_prices) else None,
+        funding_rates_8h=window.funding_8h if len(window.funding_8h) else None,
         price_history=history.underlying_close.iloc[:, 0],
     )
-    spot = test.underlying_close.iloc[:, 0]
+    spot = window.underlying_close.iloc[:, 0]
     opt_syms = [c for c in positions.columns if c != PERP_COL and positions[c].abs().sum() > 0]
-    marks = build_mark_matrix(test.snapshots, opt_syms, spot) if opt_syms else pd.DataFrame(index=positions.index)
+    marks = build_mark_matrix(window.snapshots, opt_syms, spot) if opt_syms else pd.DataFrame(index=positions.index)
     result = run_wheel_backtest(
         positions,
         marks,
         spot,
         cfg,
-        delivery_prices=test.delivery_prices if len(test.delivery_prices) else None,
-        funding_rates_8h=test.funding_8h if len(test.funding_8h) else None,
-        snapshots=test.snapshots,
+        delivery_prices=window.delivery_prices if len(window.delivery_prices) else None,
+        funding_rates_8h=window.funding_8h if len(window.funding_8h) else None,
+        snapshots=window.snapshots,
     )
     pnl = attach_usd_nav(result.pnl, spot)
     report = build_performance_report(
@@ -146,6 +159,72 @@ def _run_fold_backtest(
         data_source=bundle.source,
     )
     return pnl, report
+
+
+def _run_fold_backtest(
+    bundle: HistoricalMarketBundle,
+    fold: WalkForwardFold,
+    cfg: dict,
+) -> tuple[pd.DataFrame, PerformanceReport]:
+    """test 窗口评估，train 段作 warm-up 历史。"""
+    return _run_window(
+        bundle,
+        history_start=fold.train_start,
+        eval_start=fold.test_start,
+        eval_end=fold.test_end,
+        cfg=cfg,
+    )
+
+
+def apply_param_overrides(cfg: dict, overrides: dict[str, Any]) -> dict:
+    """返回把 {"section.key": value} 写入后的配置深拷贝。"""
+    out = copy.deepcopy(cfg)
+    for dotted, value in overrides.items():
+        section, _, key = dotted.partition(".")
+        out.setdefault(section, {})[key] = value
+    return out
+
+
+def param_combinations(grid: dict[str, list]) -> list[dict[str, Any]]:
+    """网格笛卡尔积（键按字母序，结果顺序确定）；空网格 → [{}]。"""
+    if not grid:
+        return [{}]
+    keys = sorted(grid)
+    return [dict(zip(keys, values, strict=True)) for values in itertools.product(*(grid[k] for k in keys))]
+
+
+def objective_score(report: PerformanceReport, objective: str) -> float:
+    """训练段打分（越大越好）；无交易日的报告记 −inf，永不被选中。"""
+    if report.trading_days <= 1:
+        return float("-inf")
+    value = getattr(report, objective)
+    return float(value) if value == value else float("-inf")  # NaN → −inf
+
+
+def select_fold_params(
+    bundle: HistoricalMarketBundle,
+    fold: WalkForwardFold,
+    cfg: dict,
+    grid: dict[str, list],
+    objective: str,
+) -> tuple[dict[str, Any], list[tuple[dict[str, Any], float]]]:
+    """在 train 窗口上逐一评估网格组合，返回 (最优组合, [(组合, 得分)])。
+
+    只用 train 段数据（history 也从 train_start 起），与 test 段零重叠。平分时取
+    网格顺序靠前者（确定性）。
+    """
+    scored: list[tuple[dict[str, Any], float]] = []
+    for combo in param_combinations(grid):
+        _pnl, report = _run_window(
+            bundle,
+            history_start=fold.train_start,
+            eval_start=fold.train_start,
+            eval_end=fold.train_end,
+            cfg=apply_param_overrides(cfg, combo),
+        )
+        scored.append((combo, objective_score(report, objective)))
+    best = max(range(len(scored)), key=lambda i: (scored[i][1], -i))
+    return scored[best][0], scored
 
 
 def _link_oos_equity(
@@ -243,8 +322,11 @@ def run_walk_forward(
             f"当前 {len(dates)} 日"
         )
 
+    grid = dict(wf.get("param_grid") or {})
+    objective = str(wf.get("objective", "sharpe_btc"))
     fold_reports: list[PerformanceReport] = []
     oos_parts: list[pd.DataFrame] = []
+    selected_params: list[dict[str, Any]] = []
     for fold in folds:
         logger.info(
             "Walk-forward fold %s: train %s→%s | test %s→%s",
@@ -254,7 +336,17 @@ def run_walk_forward(
             fold.test_start.date(),
             fold.test_end.date(),
         )
-        pnl, report = _run_fold_backtest(bundle, fold, cfg)
+        fold_cfg = cfg
+        if grid:
+            best, scored = select_fold_params(bundle, fold, cfg, grid, objective)
+            logger.info(
+                "fold %s 训练段选参（%s）: %s；候选 %s",
+                fold.fold_id, objective, best,
+                ", ".join(f"{c}={v:.3f}" for c, v in scored),
+            )
+            fold_cfg = apply_param_overrides(cfg, best)
+            selected_params.append(best)
+        pnl, report = _run_fold_backtest(bundle, fold, fold_cfg)
         fold_reports.append(report)
         if not pnl.empty:
             part = pnl.copy()
@@ -282,5 +374,8 @@ def run_walk_forward(
             "step_days": step_days,
             "n_folds": len(folds),
             "source": bundle.source,
+            "param_grid": grid,
+            "objective": objective,
+            "selected_params": selected_params,
         },
     )

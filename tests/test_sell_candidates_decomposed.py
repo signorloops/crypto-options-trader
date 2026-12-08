@@ -16,7 +16,7 @@ from typing import ClassVar
 import pandas as pd
 
 from models.margin import MarginConfig
-from models.perp import InversePerpSpec, contracts_for_btc_exposure
+from models.perp import InversePerpSpec
 from models.symbols import OptionChainSnapshot, OptionQuote
 from strategy.wheel import (
     WheelConfig,
@@ -168,6 +168,11 @@ class FilterByPremiumTest(unittest.TestCase):
         self.assertTrue(_filter_by_premium(q, 0.01, mode="delta"))
 
 
+def _usd_state() -> WheelState:
+    """持 90,000 USD（空 perp 9000 张）：BTC 本位下 1 张 90k Put 的覆盖。"""
+    return WheelState(phase=WheelPhase.HOLD_USD, perp_contracts=-9_000.0, basis_strike=90_000.0)
+
+
 class SellWiringTest(unittest.TestCase):
     """run_wheel_day 端到端接线：三个门各自阻断/放行对应开仓。"""
 
@@ -194,13 +199,13 @@ class SellWiringTest(unittest.TestCase):
         cfg = self._cfg()
 
         blocked, _, _ = run_wheel_day(
-            WheelState(), pd.Timestamp("2026-01-02 09:00:00"), snap, SPOT, 0.29, cfg,
+            _usd_state(), pd.Timestamp("2026-01-02 09:00:00"), snap, SPOT, 0.29, cfg,
             regime="volatile", atm_iv=0.5,
         )
         self.assertEqual(blocked.shorts, [], msg="iv_rank 低于档位不得开仓")
 
         opened, _, _ = run_wheel_day(
-            WheelState(), pd.Timestamp("2026-01-02 09:00:00"), snap, SPOT, 0.30, cfg,
+            _usd_state(), pd.Timestamp("2026-01-02 09:00:00"), snap, SPOT, 0.30, cfg,
             regime="volatile", atm_iv=0.5,
         )
         self.assertEqual(len(opened.shorts), 1, msg="iv_rank 等于下限应放行")
@@ -220,11 +225,7 @@ class SellWiringTest(unittest.TestCase):
         cfg = self._cfg()
 
         def run(history: pd.Series | None) -> list[str]:
-            state = WheelState(
-                phase=WheelPhase.LONG_PERP,
-                perp_contracts=contracts_for_btc_exposure(SPOT, 1.0, SPEC),
-                basis_strike=90_000,
-            )
+            state = WheelState()  # 全币账户：Call 由余币覆盖
             state, _, _ = run_wheel_day(
                 state, pd.Timestamp("2026-01-02 09:00:00"), snap, SPOT, 0.8, cfg,
                 regime="volatile", atm_iv=0.5, price_history=history,
@@ -243,7 +244,7 @@ class SellWiringTest(unittest.TestCase):
         def opened_types(quote: OptionQuote) -> list[str]:
             snap = OptionChainSnapshot("test", "BTC", NOW, [quote])
             state, _, _ = run_wheel_day(
-                WheelState(), pd.Timestamp("2026-01-02 09:00:00"), snap, SPOT, 0.5, cfg,
+                _usd_state(), pd.Timestamp("2026-01-02 09:00:00"), snap, SPOT, 0.5, cfg,
                 regime="volatile", atm_iv=0.5,
             )
             return [s.option_type for s in state.shorts]
