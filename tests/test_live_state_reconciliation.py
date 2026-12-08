@@ -426,6 +426,28 @@ class LiveStateReconciliationTest(unittest.TestCase):
         self.assertEqual(len(st.lots), 1, "空 perp 须带一个 USD lot（Put 覆盖来源）")
         self.assertAlmostEqual(st.lots[0].remaining_usd, 20_000.0)
 
+    def test_cold_start_plan_drops_options_settled_since_adopt(self) -> None:
+        """无凭据 --plan 以 adopt 记录的仓位为起点：其中此后已交割的期权不在当日
+        快照里，旧实现直接抛「不在当前期权链快照中」。"""
+        put, _wing, cache, factor, cfg = self._cold_start_env()
+        expired = "BTC-260703-95000-P"
+        adopted = LiveExecutionState(
+            decision_date="2026-07-02", status="confirmed",
+            desired_positions={}, actual_positions={expired: -1.0, put.raw_symbol: -0.5,
+                                                    PERP_COL: -4_500.0},
+            phase="adopted",
+        )
+        with (
+            patch.object(LiveExecutionState, "load", return_value=adopted),
+            patch("run_trade.executor.load_cache", return_value=cache),
+            patch("run_trade.executor.run_step2", return_value=factor),
+        ):
+            target, _phase, _regime, _proposed = _resolve_strategy_target(
+                cfg, execute=False, actual=None, decision_date="2026-07-10",
+            )
+        self.assertNotIn(expired, target)
+        self.assertAlmostEqual(target[put.raw_symbol], -0.5)
+
     def test_cold_start_rejects_unrepresentable_positions(self) -> None:
         """策略不认识的仓位不得被 diff 静默平掉：多头 perp（BTC 本位从不持有）/ 快照外合约直接拒绝。"""
         from execution.strategy_state import strategy_from_positions

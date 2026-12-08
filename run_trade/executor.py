@@ -21,7 +21,12 @@ from execution.strategy_state import (
     strategy_to_dict,
 )
 from models.instruments import PERP_COL
-from models.option_math import DEFAULT_DECISION_HOUR_UTC, expiry_date, is_settled
+from models.option_math import (
+    DEFAULT_DECISION_HOUR_UTC,
+    expiry_date,
+    is_settled,
+    parse_option_symbol,
+)
 from models.perp import PERP_INSTRUMENT
 from run_trade.margin_gate import _projected_margin_allowed
 from run_trade.session import (
@@ -193,6 +198,17 @@ def _resolve_cold_start(
     仓位的账户（--adopt-state 之后）则会被调成与其真实仓位无关的目标。
     """
     positions = {k: float(v) for k, v in (actual or {}).items() if abs(float(v)) > 1e-9}
+    # 无交易所访问的 --plan 以 adopt 记录的仓位为起点，其中可能有此后已交割的期权：
+    # 交易所早已没有这些仓位，且它们不在当日快照里（strategy_from_positions 会拒绝）。
+    hour = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
+    decision_ts = pd.Timestamp(decision_date).tz_localize("UTC") + pd.Timedelta(hours=hour)
+    settled = sorted(
+        symbol for symbol in positions
+        if (parsed := parse_option_symbol(symbol)) and is_settled(parsed.expiry_str, decision_ts)
+    )
+    if settled:
+        logger.warning(f"起点仓位中已交割的期权不计入冷启动（交割盈亏不在本次预览里）: {settled}")
+        positions = {k: v for k, v in positions.items() if k not in settled}
     cache = load_cache(cache_path_for(cfg))
     if positions:
         snap, _day = _snapshot_for_decision(cache, decision_date, cfg)
