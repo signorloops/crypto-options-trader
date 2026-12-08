@@ -10,6 +10,10 @@
 - 有挂单残留（每轮执行后订单应已成交或撤销）；
 - 已过当日决策时刻但今天还没有成功决策（cron 漏跑）。
 
+巡检与 --execute 重叠时（执行进程持有 live_execution_lock）：挂单、状态与仓位
+不一致是执行途中的正常过渡态，降为提示；持锁超过 EXECUTION_STALE_SECONDS
+仍未结束则告警（执行可能卡住）。保证金与压力告警不受影响。
+
 告警之后的处置（是否减仓）留给人：自动减仓需要与日频决策共享锁与状态推进，
 误触发代价高，不在巡检里做。
 """
@@ -31,6 +35,8 @@ from strategy.tail_engine.state import _primary_wing
 logger = logging.getLogger(__name__)
 
 ALERT_EXIT_CODE = 2
+# 执行进程持锁超过这么久仍未结束 → 告警（日频执行正常几分钟内完成）
+EXECUTION_STALE_SECONDS = 30 * 60
 
 
 @dataclass
@@ -52,9 +58,27 @@ def evaluate_monitor(
     spot: float,
     open_orders: int,
     now: pd.Timestamp,
+    execution_running_seconds: float | None = None,
 ) -> MonitorReport:
-    """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。"""
+    """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。
+
+    execution_running_seconds：执行进程已持锁的秒数（None = 无执行在跑）。
+    """
     report = MonitorReport()
+    in_flight = execution_running_seconds is not None
+    if in_flight and execution_running_seconds > EXECUTION_STALE_SECONDS:
+        report.alerts.append(
+            f"实盘执行进程已持锁 {execution_running_seconds / 60:.0f} 分钟未结束（可能卡住）"
+        )
+        in_flight = False  # 卡住时过渡态不再豁免
+    elif in_flight:
+        report.info.append(
+            f"实盘执行进行中（已 {execution_running_seconds / 60:.0f} 分钟）：挂单与仓位差异视为过渡态"
+        )
+
+    def transient(msg: str) -> None:
+        (report.info if in_flight else report.alerts).append(msg)
+
     mc = margin_config_from_dict(cfg)
     equity = float(summary.get("equity", 0.0) or 0.0)
     exchange_mm = float(summary.get("maintenance_margin", 0.0) or 0.0)
@@ -68,11 +92,11 @@ def evaluate_monitor(
         report.alerts.append(f"交易所维持保证金 {mm_pct:.1%} 超上限 {mc.exchange_mm_limit:.0%}")
 
     if open_orders:
-        report.alerts.append(f"存在 {open_orders} 笔未完成挂单（执行后应已成交或撤销）")
+        transient(f"存在 {open_orders} 笔未完成挂单（执行后应已成交或撤销）")
 
     if live_state is None:
         if actual:
-            report.alerts.append("账户有仓位但无本地实盘状态（需 --adopt-state）")
+            transient("账户有仓位但无本地实盘状态（需 --adopt-state）")
         return report
 
     if live_state.status != "confirmed":
@@ -83,7 +107,7 @@ def evaluate_monitor(
         option_tolerance=float(cfg.get("execution", {}).get("rebalance_threshold", 0.1)),
     )
     if not matched:
-        report.alerts.append("本地状态与交易所仓位不一致: " + "; ".join(mismatches))
+        transient("本地状态与交易所仓位不一致: " + "; ".join(mismatches))
 
     hour = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
     today = now.normalize()
@@ -120,9 +144,11 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     from data.deribit_history import index_name_for
     from deribit.executor import OptionsRebalancer
     from deribit.perp import PerpExecutor
+    from execution.lock import live_execution_lock_age
     from run_trade.session import _actual_positions
 
     now = pd.Timestamp.now(tz="UTC") if now is None else now
+    running = live_execution_lock_age()  # 先探测：执行进程若在读取途中结束，至多漏一次豁免
     rebalancer = OptionsRebalancer(cfg)
     perp = PerpExecutor(rebalancer.rest, get_perp_symbol(cfg), cfg)
     summary = rebalancer.get_account_summary()
@@ -137,7 +163,7 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
 
     report = evaluate_monitor(
         cfg, summary=summary, actual=actual, live_state=LiveExecutionState.load(),
-        spot=spot, open_orders=open_orders, now=now,
+        spot=spot, open_orders=open_orders, now=now, execution_running_seconds=running,
     )
     for line in report.info:
         logger.info(f"[monitor] {line}")

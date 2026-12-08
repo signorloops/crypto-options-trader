@@ -104,6 +104,38 @@ class MonitorTest(unittest.TestCase):
         early = self._eval(live_state=_live(decision_date="2026-12-09"), now=pd.Timestamp("2026-12-10 09:30", tz="UTC"))
         self.assertFalse(any("尚无成功决策" in a for a in early.alerts))
 
+    def test_execution_in_flight_downgrades_transient_alerts(self) -> None:
+        """巡检与 --execute 重叠：挂单 / 仓位不一致是执行途中的过渡态，不误报。"""
+        report = self._eval(open_orders=1, actual={SYM: -1.0}, execution_running_seconds=120.0)
+        self.assertEqual(report.alerts, [], report.alerts)
+        self.assertTrue(any("实盘执行进行中" in line for line in report.info))
+        # 保证金告警不受豁免
+        report = self._eval(summary={"equity": 1.0, "maintenance_margin": 0.8},
+                            execution_running_seconds=120.0)
+        self.assertTrue(any("维持保证金" in a for a in report.alerts))
+
+    def test_stuck_execution_alerts_and_stops_exempting(self) -> None:
+        report = self._eval(open_orders=1, execution_running_seconds=3_600.0)
+        self.assertTrue(any("持锁" in a for a in report.alerts), report.alerts)
+        self.assertTrue(any("挂单" in a for a in report.alerts), report.alerts)
+
+    def test_lock_age_probe_sees_holder_without_taking_lock(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from execution.lock import live_execution_lock, live_execution_lock_age
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "live.lock"
+            self.assertIsNone(live_execution_lock_age(path))
+            with live_execution_lock(path):
+                age = live_execution_lock_age(path)
+                self.assertIsNotNone(age)
+                self.assertLess(age, 60.0)
+            self.assertIsNone(live_execution_lock_age(path))
+            with live_execution_lock(path):  # 探测不残留锁
+                pass
+
     def test_positions_without_local_state_alert(self) -> None:
         report = self._eval(live_state=None)
         self.assertTrue(any("adopt-state" in a for a in report.alerts))

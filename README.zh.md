@@ -172,7 +172,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 */15 * * * * cd /path/to/repo && .venv/bin/python run_trade.py --monitor >> output/live/monitor.log 2>&1 || echo "crypto-options monitor alert"
 ```
 
-`--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策。告警后如何处置留给人。
+`--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策。`--execute` 持有实盘锁期间，挂单与仓位差异视为执行途中的过渡态，只提示不告警；持锁超过 30 分钟本身就告警。告警后如何处置留给人。
 
 安装为 wheel 后，可用 `CRYPTO_OPTIONS_CONFIG_DIR` 指向包含 `default.yaml`/`account.yaml` 的配置目录，用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指向可写输出目录。wheel 提供 `cot` 控制台入口（`run_trade.py` 本身不进 wheel——与 `run_trade/` 包同名冲突）；`python -m run_trade` 同样可用。
 

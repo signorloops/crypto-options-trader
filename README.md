@@ -172,7 +172,7 @@ python run_trade.py --monitor       # Read-only risk check; exit code 2 on any a
 */15 * * * * cd /path/to/repo && .venv/bin/python run_trade.py --monitor >> output/live/monitor.log 2>&1 || echo "crypto-options monitor alert" 
 ```
 
-`--monitor` never trades. It alerts (exit 2) when exchange MM exceeds `exchange_mm_limit`, the stress loss recomputed at the current index price exceeds `emergency_reduce_limit`, local state and exchange positions disagree, the last run ended `partial`, orders are left open, or today's decision has not happened an hour after the decision time. What to do about an alert is left to a human.
+`--monitor` never trades. It alerts (exit 2) when exchange MM exceeds `exchange_mm_limit`, the stress loss recomputed at the current index price exceeds `emergency_reduce_limit`, local state and exchange positions disagree, the last run ended `partial`, orders are left open, or today's decision has not happened an hour after the decision time. While an `--execute` run holds the live lock, open orders and position differences are treated as in-flight and only reported; if the lock has been held for more than 30 minutes, that itself is an alert. What to do about an alert is left to a human.
 
 When installed as a wheel, use `CRYPTO_OPTIONS_CONFIG_DIR` to point to a directory containing `default.yaml`/`account.yaml`, and `CRYPTO_OPTIONS_OUTPUT_DIR` for a writable output directory. The wheel installs a `cot` console entry point (`run_trade.py` itself is not packaged — it shares its name with the `run_trade/` package); `python -m run_trade` also works.
 
