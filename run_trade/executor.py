@@ -29,6 +29,7 @@ from run_trade.session import (
     _persist_live_state,
     _prepare_fill_state,
     _prepare_live_context,
+    strategy_book_matches,
 )
 from step1_data import run_step1
 from step2_factor import run_step2
@@ -207,6 +208,44 @@ def _resolve_cold_start(
     return _propose_single_day(cfg, st=st, wings=wings, decision_date=decision_date, execute=execute, cache=cache)
 
 
+def _check_strategy_basis(
+    cfg: dict,
+    *,
+    live_state: LiveExecutionState,
+    actual: dict[str, float] | None,
+    decision_date: str,
+    execute: bool,
+) -> None:
+    """committed strategy 必须就是交易所的仓位才能据以决策（F4 / SoundBasis）。
+
+    例外：同日 partial 重跑——strategy 仍是当日起点账本，同日重新 propose 得到
+    同一目标，重跑收敛（设计 C3）。其余不一致（partial 次日、崩溃后 adopt
+    保留了旧 strategy）在 execute 下拒绝，提示 --adopt-state（会清空不一致的
+    strategy，下一次运行由实际仓位重建）；plan 模式只告警。
+    """
+    if actual is None:
+        return
+    same_day_redo = live_state.status == "partial" and live_state.decision_date == decision_date
+    if same_day_redo:
+        return
+    consistent, mismatches = strategy_book_matches(
+        live_state.strategy,
+        actual,
+        valuation_date=decision_date,
+        option_tolerance=float(cfg["execution"].get("rebalance_threshold", 0.1)),
+    )
+    if consistent:
+        return
+    message = (
+        f"committed strategy（{live_state.strategy_committed_at or '?'}）与交易所仓位不一致: "
+        + "; ".join(mismatches)
+        + "。请人工核对后运行 --adopt-state（将由实际仓位重建策略）"
+    )
+    if execute:
+        raise RuntimeError(message)
+    logger.warning(message)
+
+
 def _resolve_strategy_target(
     cfg: dict,
     *,
@@ -244,6 +283,8 @@ def _resolve_strategy_target(
         )
 
     if live_state is not None and live_state.strategy:
+        _check_strategy_basis(cfg, live_state=live_state, actual=actual,
+                              decision_date=decision_date, execute=execute)
         return _resolve_from_committed_strategy(
             cfg, live_state=live_state, decision_date=decision_date, execute=execute,
         )
