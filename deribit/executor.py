@@ -509,7 +509,12 @@ class OptionsRebalancer(RebalancePlanner):
                 option_tolerance=float(self.rebalance_threshold),
             )
             plan.executed = matched and hook_failures == 0
-            plan.messages.append("无需调仓" if matched else "无可执行订单，但实际仓位未达到目标")
+            if not matched:
+                plan.messages.append("无可执行订单，但实际仓位未达到目标")
+            elif hook_failures:
+                plan.messages.append(f"期权无需调仓，但 Perp 阶段未完成（{hook_failures} 项失败或被阻止）")
+            else:
+                plan.messages.append("无需调仓")
             return plan
 
         # blocked_dependents 去重由 _execute_orders 内部完成

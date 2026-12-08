@@ -518,6 +518,8 @@ class RiskReducingBarrierTest(unittest.TestCase):
             {}, plan=_plan([]), phase_hooks={"C": lambda: False},
         )
         self.assertFalse(result.executed)
+        self.assertNotIn("无需调仓", result.messages)
+        self.assertTrue(any("Perp 阶段未完成" in m for m in result.messages))
 
 
 class OrderStateUnknownTest(unittest.TestCase):
