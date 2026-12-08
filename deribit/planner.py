@@ -323,7 +323,12 @@ class RebalancePlanner:
         threshold: float,
         messages: list[str],
     ) -> tuple[list[OrderPlan], list[str], list[str], list[str]]:
-        """Phase B mandatory hedge 不可执行时，从计划中移除 Phase D dependent shorts。"""
+        """Phase B mandatory hedge 不可执行时，从计划中移除依赖它的 C（卖旧 long
+        保护）与 D（开新短腿）。
+
+        旧实现只移除 D：尾部滚动时新保护（B）被规划期丢弃，旧保护（C）照卖，
+        短 Put 裸奔（specs/tla F2，HEDGE_ROLL 反例）。
+        """
         required_hedges = self._required_phase_b_instruments(
             current_dict, target_positions, threshold,
         )
@@ -345,10 +350,11 @@ class RebalancePlanner:
 
         kept: list[OrderPlan] = []
         for order in orders:
-            if order.phase == "D":
+            if order.phase in {"C", "D"}:
                 blocked.append(order.instrument)
+                kind = "dependent short" if order.phase == "D" else "long 保护卖出"
                 msg = (
-                    f"阻止 dependent short {order.instrument}: "
+                    f"阻止 {kind} {order.instrument}: "
                     f"mandatory hedge 未进入可执行计划 ({', '.join(unexecutable)})"
                 )
                 messages.append(msg)
