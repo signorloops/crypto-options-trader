@@ -4,8 +4,8 @@
 > 项目目录：`/Users/linus/Documents/crypto-options-trader`（历史小节中的 `/home/linus/Documents/crypto_options_trader` 为原 Linux 检出路径，已失效，以本行为准）<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层）+ 第三批结构性 7 项（paper 迁出/因子层迁移/common 归位/微模块合并/同名改名/Rebalancer 拆分/测试行为重组）——40 项发现全部处置，359 passed / ruff clean** + 第二十四轮（2026-10-17，§0.21）实盘执行路径 4 项 + **第二十五轮（2026-12-07，§0.22）：全项目硬伤审查 10 项全部修复（风险模型致策略空转→持有期压力预算 + perp 紧急缩减；默认运行点端到端测试；合成数据/walk-forward warm-up；HTTP 400 错误码分类；撤单-成交竞态；运行时刻守卫 + 逐腿交割价；30 天常数期限 IV + DVOL/交割价回填 + 实盘 cache 分离；冷启动改真实仓位单日决策；研究定仓跟随 NAV；主网确认 + --monitor），429 passed / coverage 89.25% / ruff clean，commit 1df3dce（PR #1）** + **第二十六轮（2026-12-08，§0.23）：理论/数学审查 8 项全部修复——策略改为 BTC 本位 Wheel（币 ⇄ USD 轮转，取代「裸 Put → 多头 perp → 备兑 Call」，ADR `docs/design/btc-base-wheel.md`）、GARCH 合成生成器零 edge、regime 阈值、同日来回交易、tick 滑点、historical spot 时刻校验、ES/最差日/偏度、walk-forward 训练段选参，458 passed / coverage 89.09% / ruff clean，未 commit**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
-> **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层）+ 第三批结构性 7 项（paper 迁出/因子层迁移/common 归位/微模块合并/同名改名/Rebalancer 拆分/测试行为重组）——40 项发现全部处置，359 passed / ruff clean** + 第二十四轮（2026-10-17，§0.21）实盘执行路径 4 项 + **第二十五轮（2026-12-07，§0.22）：全项目硬伤审查 10 项全部修复（风险模型致策略空转→持有期压力预算 + perp 紧急缩减；默认运行点端到端测试；合成数据/walk-forward warm-up；HTTP 400 错误码分类；撤单-成交竞态；运行时刻守卫 + 逐腿交割价；30 天常数期限 IV + DVOL/交割价回填 + 实盘 cache 分离；冷启动改真实仓位单日决策；研究定仓跟随 NAV；主网确认 + --monitor），429 passed / coverage 89.25% / ruff clean，commit 1df3dce（PR #1）** + **第二十六轮（2026-12-08，§0.23）：理论/数学审查 8 项全部修复——策略改为 BTC 本位 Wheel（币 ⇄ USD 轮转，取代「裸 Put → 多头 perp → 备兑 Call」，ADR `docs/design/btc-base-wheel.md`）、GARCH 合成生成器零 edge、regime 阈值、同日来回交易、tick 滑点、historical spot 时刻校验、ES/最差日/偏度、walk-forward 训练段选参，458 passed / coverage 89.09% / ruff clean，未 commit**。 + **第二十七轮（2026-12-08，§0.24）：TLA+ 形式化分析实盘执行与状态推进（`specs/tla/` 4 个模型），F1–F7 七类反例全部修复（A 腿屏障 / 规划期门控含 Phase C / Perp 移到期权腿之间 / 陈旧 strategy 拒绝 / `OrderStateUnknown` / 按 label 清扫成交 / macOS F_FULLFSYNC），492 passed / coverage 89.76% / ruff clean，PR #2**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。改动下单顺序、订单生命周期、跨日状态推进或原子落盘时，还须同步更新 `specs/tla/` 对应模型并重跑 `specs/tla/run_tlc.sh`（详见 §0.24）。
 >
 > **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/session.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
 
@@ -2054,3 +2054,46 @@ uv run ruff check .                                          # All checks passed
 uv run python scripts/check_docs_test_refs.py                # docs/ 中的测试文件引用全部有效
 uv run python -m pytest -q --cov=. --cov-fail-under=86       # 458 passed（429 + 新增/改写）, 89.09%
 ```
+
+### 0.24 第二十七轮（2026-12-08）：TLA+ 形式化分析实盘执行与状态推进——F1–F7 修复
+
+> 起因：用户要求「用 TLA+ 分析整个项目」。在 `specs/tla/` 建 4 个 TLC 模型，对现状代码穷举出 7 类反例（F1–F7），逐项修复并以 `FIX = TRUE` 变体穷举通过。中文报告（反例轨迹、修复规则、抽象边界、剩余风险）见 `specs/tla/README.md`。分支 `fix/tla-findings`（PR #2，叠在 PR #1 `fix/live-exec-safety` 之上；PR #1 合并后需把 PR #2 的 base 改为 `master`）。
+
+模型：
+
+| 模型 | 覆盖 | 关键性质 |
+|------|------|----------|
+| `RebalanceOrdering` | 单轮 A/B/C/D 下单顺序、降风险屏障、Perp 位置；旧 Wheel 与 BTC 本位 Wheel 两种风险度量 | `AtRestRiskBounded` / `TransientRiskBounded`（风险 ≤ max(起点, 目标)）、`HappyPathReachesTarget` |
+| `OrderLifecycle` | 单腿订单 vs 异步交易所（成交 / 撤单竞态 / 响应丢失 / 迟到落地） | `NoOrphanOnReturn`、`FillsAccounted`、`FilledIsTrue` |
+| `RunProtocol` | partial / 崩溃 / `--adopt-state` 下的跨日 strategy 推进 | `SoundBasis` |
+| `AtomicSave` | `live_state.json` 原子替换在掉电下的耐久性 | `NeverLost`、`NoRollback` |
+
+修复（每项一个提交，按依赖顺序）：
+
+- **F2**（`e4e18ce`）规划期对冲依赖门同时移除 Phase C：尾部滚动时新保护不可执行，不得卖旧保护（`deribit/planner.py::_apply_hedge_dependency_gate`）。
+- **F1**（`4c27bd0`）买回短腿（Phase A）失败 / 部分成交（新结果 `PARTIAL_BUYBACK`）/ 规划期被丢弃时同样拉下屏障，阻止 C、D；买回腿不受 `min_order_value` 约束（`deribit/executor.py::_execute_orders`）。
+- **F3**（`19213b1`）Perp 改在期权腿之间执行：A → Perp 减仓 → B → Perp 加仓 → C → D（`execute_rebalance(phase_hooks=...)`，`run_trade/executor.py` 把 Perp 计划按 reduce_only 切成两个子计划）。
+- **F4**（`b1e60dc`）committed strategy 与交易所仓位不一致时 execute 拒绝据以决策（同日 partial 重跑除外）；`adopt_live_state` 不一致则清空 strategy（`run_trade/session.py::strategy_book_matches`）。
+- **F6**（`dbf1c14`）查挂单 / 撤单失败不再当作「无挂单」：新增 `execution/orders.py::OrderStateUnknown`（`RuntimeError` 子类），期权执行器一律 ABORTED（含 reduce_only 腿），Perp 执行器上抛、不做反转补偿。
+- **F5**（`11fda01`）成交漏记：`_capture_partial_fill` 查询失败抛 `OrderStateUnknown`；提交超时后按 label + 时间窗（提交时刻 − 60 s）用 `fills_by_label` 清扫成交（`private/get_order_history_by_instrument`）。
+- **F7**（`6e3ec0a`）macOS 上 `io_durability.durable_fsync` 用 `fcntl(F_FULLFSYNC)`，失败回退 `os.fsync`；`.bak` 也落盘。
+
+testnet 确认（2026-12-08，`54bb88c`）：`fills_by_label` 依赖的订单历史字段在默认参数（count=20）下齐全——全部成交、部分成交后撤单都返回且清扫量与交易所一致；零成交撤单默认不返回（不影响清扫）；新到旧排序；提交后 0.2 秒内可见。代码无需改动。
+
+验证证据：
+
+```text
+uv run python -m pytest -q --cov=. --cov-fail-under=86       # 492 passed, 89.76%
+uv run ruff check .                                          # All checks passed!
+uv run python scripts/check_docs_test_refs.py                # 通过
+JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh                  # current 行为 F1–F6 全 FAIL、fixed 全 PASS；
+                                                             # fixed/late landing FAIL、AtomicSave macOS FAIL（均为预期）
+```
+
+遗留 / 有意未做：
+- `LATE_LANDING`（提交请求在网关排队、客户端超时后才进撮合）客户端对账无法消除（label 不是幂等键），依赖轮末挂单检查与 `--monitor`；
+- Perp 腿提交超时后只做挂单对账、不做成交清扫（Perp 成交不进权利金池，由 `execute_plan` 末尾仓位核对兜底）；
+- 尚未在 testnet 上跑一轮完整的 `--plan` → `--execute`，确认新执行顺序与屏障在真实交易所上的行为；
+- `run_tlc.sh` 未接入 CI（需要 Java 与 tla2tools.jar）。
+
+**维护约定（新增，长期有效）**：改动下单顺序 / 降风险屏障（`deribit/executor.py`、`deribit/planner.py`、`run_trade/executor.py` 的 Perp 阶段）、订单生命周期（`execution/orders.py`、`deribit/perp.py`）、跨日状态推进（`run_trade/session.py`、`execution/strategy_state.py` 的 commit / adopt 路径）或原子落盘（`io_durability.py`）时，必须同步更新 `specs/tla/` 中对应模型的 action（注释里标了对应函数名），并重跑 `specs/tla/run_tlc.sh`，确认 `fixed` 行仍全部 PASS。
