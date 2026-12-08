@@ -2116,7 +2116,13 @@ JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh                  # current 行为 F1
 - `drill`（`scripts.sim_exchange testnet-ordering`，真实下单）2/2 通过：交易所订单创建顺序为 A → Perp 平仓 → B → Perp 开仓 → C → D；Perp 加仓 hook 注入失败后，C、D 零提交，落 partial。跑完自动平仓，账户回到空仓。
 - 09:01 UTC `--execute`：空仓冷启动，regime volatile，卖 84.8 张 `BTC-10DEC26-49000-C`（日权，DTE 2）限价 0.0115。6 秒内分 3 笔全部成交，状态 confirmed。`fills` 只有 1 条订单，84.8 张，VWAP 0.01195991，与交易所 `get_user_trades_by_instrument` 逐笔汇总一致。`actual_positions` 与交易所一致，strategy 的 `entry_mark` 取成交均价。
 - `--status`：confirmed，阶段 `cash`。这是正确的，因为 `sync_phase` 只认周 Call，日权 Call 不改变阶段。`--monitor`：交易所 MM 7.4%、压力损失 20.0%，结论“正常”。
-- 尚未覆盖：真实交易所上的部分成交 / 超时撤单（这次盘口够深，一次吃满），以及持仓跨日交割后的次日决策（需要等 12-10 的交割）。
+- 同日重跑 `--execute`：复用 12-08 已持久化的目标，没有下新单，`fills` 仍为 1 条。目标原始数量 84.87 张，量化后 84.8 张，与已有仓位相等，所以不补 0.1 张。
+- 为了在真实盘口上覆盖部分成交，`scripts/sim_exchange/scenarios.py::partial_fill` 新增一个场景：买入量 = 执行器限价内卖盘总量 + 0.5 张，要求能吃到的部分成交、剩余超时撤单、落 partial、不留挂单。账本按交易所订单历史核对，所以模拟交易所和真实 testnet 通用。`drill` 在顺序和屏障通过后会接着跑这个场景；离线场景集现在是 11/11。另外 `pyproject.toml` 增加了 `pythonpath = ["."]`：PR #2 之后用 `uv run pytest` 入口跑时，`tests/test_sim_exchange.py` 导入 `scripts` 会失败，CI 用 `python -m pytest`，没有暴露这个问题。
+- 尚未覆盖：
+  - 真实 testnet 上的部分成交场景：`drill` 要求账户空仓，而当前账户持有策略开的 84.8 张 Call，这批仓位要留着做跨日测试。
+  - 持仓跨日交割后的次日决策。
+
+  两项都安排在 12-10：08:00 UTC 交割后先跑 `cot-testnet drill`，09:00 之后再跑 `--execute` / `--monitor`。
 
 遗留 / 有意未做：
 - `LATE_LANDING`（提交请求在网关排队、客户端超时后才进撮合）客户端对账无法消除（label 不是幂等键），依赖轮末挂单检查与 `--monitor`；

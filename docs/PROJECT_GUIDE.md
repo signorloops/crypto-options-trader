@@ -738,7 +738,7 @@ cp config/account.example.yaml config/account.yaml
 
 - `python -m scripts.sim_exchange run --execute` 在模拟账户上跑真实 CLI；
 - `python -m scripts.sim_exchange scenarios --offline` 跑 8 个故障场景 + 下单顺序 + 降风险屏障，逐笔核对 fills 与落盘仓位；`tests/test_sim_exchange.py` 在 CI 中运行它；
-- `python -m scripts.sim_exchange testnet-ordering` 在真实 testnet 账户上核对下单顺序与屏障。
+- `python -m scripts.sim_exchange testnet-ordering` 在真实 testnet 账户上核对下单顺序、屏障，以及真实盘口上的部分成交 → 超时撤单 → partial。
 
 输出写在 `output/sim_exchange/`，不碰 `output/live/`。
 
