@@ -2111,9 +2111,15 @@ JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh                  # current 行为 F1
                                                              # fixed/late landing FAIL、AtomicSave macOS FAIL（均为预期）
 ```
 
+真实 testnet 端到端（2026-12-08，合并 PR #2 之后的 master 75e7764）：凭据只放在仓库外的 `~/.config/crypto-options-trader/testnet/`（`account.yaml` 权限 600，`testnet: true`），一律经包装脚本 `cot-testnet` 运行。包装脚本把配置目录指向那里、输出目录指向 `output/testnet/`，并清掉 `DERIBIT_API_KEY` / `SECRET` 环境变量，不碰 `output/live/`。
+- `--account`、`--plan`、`--monitor` 在无本地状态时运行正常：有仓位但无状态 → 退出码 2，提示 `--adopt-state`；`--plan` 冷启动剔除当日已交割的期权；早于 09:00 UTC 时给出运行时刻警告。
+- `drill`（`scripts.sim_exchange testnet-ordering`，真实下单）2/2 通过：交易所订单创建顺序为 A → Perp 平仓 → B → Perp 开仓 → C → D；Perp 加仓 hook 注入失败后，C、D 零提交，落 partial。跑完自动平仓，账户回到空仓。
+- 09:01 UTC `--execute`：空仓冷启动，regime volatile，卖 84.8 张 `BTC-10DEC26-49000-C`（日权，DTE 2）限价 0.0115。6 秒内分 3 笔全部成交，状态 confirmed。`fills` 只有 1 条订单，84.8 张，VWAP 0.01195991，与交易所 `get_user_trades_by_instrument` 逐笔汇总一致。`actual_positions` 与交易所一致，strategy 的 `entry_mark` 取成交均价。
+- `--status`：confirmed，阶段 `cash`。这是正确的，因为 `sync_phase` 只认周 Call，日权 Call 不改变阶段。`--monitor`：交易所 MM 7.4%、压力损失 20.0%，结论“正常”。
+- 尚未覆盖：真实交易所上的部分成交 / 超时撤单（这次盘口够深，一次吃满），以及持仓跨日交割后的次日决策（需要等 12-10 的交割）。
+
 遗留 / 有意未做：
 - `LATE_LANDING`（提交请求在网关排队、客户端超时后才进撮合）客户端对账无法消除（label 不是幂等键），依赖轮末挂单检查与 `--monitor`；
-- 模拟交易所已验证执行顺序、屏障与故障路径；真实 testnet 上的 `--execute` 与顺序脚本仍待凭据（`--plan` 已在 testnet 跑通）；
 - `run_tlc.sh` 未接入 CI（需要 Java 与 tla2tools.jar）。
 
 **维护约定（新增，长期有效）**：改动下单顺序 / 降风险屏障（`deribit/executor.py`、`deribit/planner.py`、`run_trade/executor.py` 的 Perp 阶段）、订单生命周期（`execution/orders.py`、`deribit/perp.py`）、跨日状态推进（`run_trade/session.py`、`execution/strategy_state.py` 的 commit / adopt 路径）或原子落盘（`io_durability.py`）时，必须同步更新 `specs/tla/` 中对应模型的 action（注释里标了对应函数名），并重跑 `specs/tla/run_tlc.sh`，确认 `fixed` 行仍全部 PASS；执行路径上新的失败方式要在 `scripts/sim_exchange/scenarios.py::FAULT_SCENARIOS` 补一个故障场景（`tests/test_sim_exchange.py` 在 CI 中跑）。
