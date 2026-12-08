@@ -159,6 +159,7 @@ JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh -v                                  
   - Wheel 定仓、保证金数值和 IV 逻辑：纯函数，已有 hypothesis 属性测试覆盖。
   - `--plan` 与 `--execute` 并发写 cache：两者都走 `atomic_replace`，且同一日数据相同。
   - flock 互斥：`--execute` / `--adopt-state` 全程持锁，进程死亡时由内核释放；人工检查成立。
+  - 同一轮内多条腿之间的 label 冲突：`OrderLifecycle` 只建模单个订单。期权 label 只由（合约, 方向, 数量, 目标）决定，同量反转（-1 → +1）时 A 买回与 B 买入同名；成交清扫因此剔除本轮已记录的订单（代码审查发现，测试 `test_sweep_ignores_fill_already_recorded_for_same_label`）。
 
 ## 6. 修复落地
 

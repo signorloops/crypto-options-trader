@@ -4,7 +4,7 @@
 > 项目目录：`/Users/linus/Documents/crypto-options-trader`（历史小节中的 `/home/linus/Documents/crypto_options_trader` 为原 Linux 检出路径，已失效，以本行为准）<br>
 > 当前任务性质：理论审查、架构纠偏与后续实施交接<br>
 > 目标策略：**BTC inverse synthetic short-vol**<br>
-> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层）+ 第三批结构性 7 项（paper 迁出/因子层迁移/common 归位/微模块合并/同名改名/Rebalancer 拆分/测试行为重组）——40 项发现全部处置，359 passed / ruff clean** + 第二十四轮（2026-10-17，§0.21）实盘执行路径 4 项 + **第二十五轮（2026-12-07，§0.22）：全项目硬伤审查 10 项全部修复（风险模型致策略空转→持有期压力预算 + perp 紧急缩减；默认运行点端到端测试；合成数据/walk-forward warm-up；HTTP 400 错误码分类；撤单-成交竞态；运行时刻守卫 + 逐腿交割价；30 天常数期限 IV + DVOL/交割价回填 + 实盘 cache 分离；冷启动改真实仓位单日决策；研究定仓跟随 NAV；主网确认 + --monitor），429 passed / coverage 89.25% / ruff clean，commit 1df3dce（PR #1）** + **第二十六轮（2026-12-08，§0.23）：理论/数学审查 8 项全部修复——策略改为 BTC 本位 Wheel（币 ⇄ USD 轮转，取代「裸 Put → 多头 perp → 备兑 Call」，ADR `docs/design/btc-base-wheel.md`）、GARCH 合成生成器零 edge、regime 阈值、同日来回交易、tick 滑点、historical spot 时刻校验、ES/最差日/偏度、walk-forward 训练段选参，458 passed / coverage 89.09% / ruff clean，未 commit**。 + **第二十七轮（2026-12-08，§0.24）：TLA+ 形式化分析实盘执行与状态推进（`specs/tla/` 4 个模型），F1–F7 七类反例全部修复（A 腿屏障 / 规划期门控含 Phase C / Perp 移到期权腿之间 / 陈旧 strategy 拒绝 / `OrderStateUnknown` / 按 label 清扫成交 / macOS F_FULLFSYNC），492 passed / coverage 89.76% / ruff clean，PR #2**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
+> 当前状态：Phase 0–6 + 审计优先批（A1–A5/A7/A8）+ 历史数据包 / walk-forward + **B1/B2 + P0-5 MVP（§0.9–§0.10）+ 第十三～十七轮 + 第十八轮审查（§0.16）+ 第十九轮修复 R18-1/R18-2 + A7 文档对齐（§0.17）+ 第二十轮补记：理论修复 2369580（E1 force-reduce 时序半边已修）+ P0–P3 四轮修复（47919ba 深崩保证金下限/张数步长/真实费用/状态持久化/walk-forward 去重/执行加固；0d7e408 ruff/日志持久化/数据健壮性/清理；978ce3e step3 拆分 tail_engine/层级反转修复；dba042b 分层/文档/死代码/打包——详见 §0.18，各轮 205 passed / ruff clean）** 已落地；A6（sizing 层统一半边；executor 量化已由 47919ba 落地）/A10–A13 与完整 event-sourcing 仍开；E1 的 force-reduce 时序半边**已修**（`reduce_wings` 参数接线，见 §0.18）；backtest-engine-deep 维度已跑（0 新发现，视为已覆盖）；A7 已修（代码早先接线，§0.17 对齐文档）+ **第二十一轮（2026-08-27，§0.19）：全项目冗余审计 7 维度 58 条（50 confirmed）并修复死代码/断链/依赖漂移/配置死键/重复逻辑/文档失实，341 passed / ruff clean（基线 commit cba2d63）** + **第二十三轮（2026-08-30，§0.20）：重构审计 6 维度 40 条（38 confirmed / 2 refuted）+ 第一批修复 5 项（wheel 打包/文档断链/coverage 基线/重复测试）+ 第二批不变量收口 7 项（结算谓词/快照 resolver/预计算 plan/premium 净额/MM divergence 门/依赖/DEFAULTS 层）+ 第三批结构性 7 项（paper 迁出/因子层迁移/common 归位/微模块合并/同名改名/Rebalancer 拆分/测试行为重组）——40 项发现全部处置，359 passed / ruff clean** + 第二十四轮（2026-10-17，§0.21）实盘执行路径 4 项 + **第二十五轮（2026-12-07，§0.22）：全项目硬伤审查 10 项全部修复（风险模型致策略空转→持有期压力预算 + perp 紧急缩减；默认运行点端到端测试；合成数据/walk-forward warm-up；HTTP 400 错误码分类；撤单-成交竞态；运行时刻守卫 + 逐腿交割价；30 天常数期限 IV + DVOL/交割价回填 + 实盘 cache 分离；冷启动改真实仓位单日决策；研究定仓跟随 NAV；主网确认 + --monitor），429 passed / coverage 89.25% / ruff clean，commit 1df3dce（PR #1）** + **第二十六轮（2026-12-08，§0.23）：理论/数学审查 8 项全部修复——策略改为 BTC 本位 Wheel（币 ⇄ USD 轮转，取代「裸 Put → 多头 perp → 备兑 Call」，ADR `docs/design/btc-base-wheel.md`）、GARCH 合成生成器零 edge、regime 阈值、同日来回交易、tick 滑点、historical spot 时刻校验、ES/最差日/偏度、walk-forward 训练段选参，458 passed / coverage 89.09% / ruff clean，未 commit**。 + **第二十七轮（2026-12-08，§0.24）：TLA+ 形式化分析实盘执行与状态推进（`specs/tla/` 4 个模型），F1–F7 七类反例全部修复（A 腿屏障 / 规划期门控含 Phase C / Perp 移到期权腿之间 / 陈旧 strategy 拒绝 / `OrderStateUnknown` / 按 label 清扫成交 / macOS F_FULLFSYNC）+ 代码审查 8 条修复，502 passed / coverage 89.90% / ruff clean，PR #2**。工作区可能有未提交改动，必须保留。`dry_run: true` 未改。
 > **维护约定（长期有效）**：本项目任何逻辑、架构、配置或审计变动都必须**同步更新本文件**——新增「第 N 轮」小节记录本轮做了什么/验证证据/遗留项，或修订受影响的 §1–§19。不得让本文件与代码漂移。改动下单顺序、订单生命周期、跨日状态推进或原子落盘时，还须同步更新 `specs/tla/` 对应模型并重跑 `specs/tla/run_tlc.sh`（详见 §0.24）。
 >
 > **历史小节锚点注意（2026-08-27）**：§0.5–§0.17 中的行号引用会随后续重构漂移（如 `strategy/wheel.py:363` 实际已移至 `:182`；`run_trade.py:211` 的 `_persist_live_state` 已迁 `run_trade/session.py`），脚本路径 `.claude_audit_*.js` 已归档至 `docs/audits/`（round18 工作流脚本未保留、不可重放）。执行历史指令前先以「函数名+模块路径」重新定位；最新状态以 §0.18/§0.19 为准。
@@ -2080,10 +2080,22 @@ uv run python -m pytest -q --cov=. --cov-fail-under=86       # 458 passed（429 
 
 testnet 确认（2026-12-08，`54bb88c`）：`fills_by_label` 依赖的订单历史字段在默认参数（count=20）下齐全——全部成交、部分成交后撤单都返回且清扫量与交易所一致；零成交撤单默认不返回（不影响清扫）；新到旧排序；提交后 0.2 秒内可见。代码无需改动。
 
+代码审查（`/code-review high`，8 条，逐条核实后全部修复，每项一个提交）：
+
+- `377eb0c` 按 label 清扫成交时剔除本轮已记录的订单：同量反转（-1 → +1）时 A 买回与 B 买入同 label，B 提交超时会把 A 的成交算成自己的 → 屏障不拉下、A 记两次；
+- `e7b2af8` Perp 反转拆成两个子计划后，加仓子计划带 `reversal_open` 标记，开新仓失败仍走 `_recover_reversal` 同轮补偿（F3 拆分让 P1-7 补偿失效）；
+- `d6c56da` Perp 步骤失败时把已落地的成交（撤单前部分成交 / 撤单竞态中成交 / 提交响应丢失但已成交）并入 `confirmed_orders`（`PerpExecutor._landed_fills`，与期权同一清扫机制）；清扫时间窗常数移到 `execution/orders.py::LABEL_SWEEP_SKEW_MS`，注释改正为时钟容差 30 s；
+- `5f9ee57` 零成交的 cancelled 终态（MMP、撤单竞态中已被撤）改为不带成交的 `OrderNotConfirmed` → 跳过该腿，不再让开仓腿中止整轮；rejected 仍是硬失败（既有问题）；
+- `40d28cc` 冷启动起点剔除已交割的期权：无凭据 `--plan` 以 adopt 记录的仓位为起点时不再报「不在当前期权链快照中」；
+- `a3be247` 期权无单可下但 Perp 阶段失败时不再报「无需调仓」；
+- `fba782b` `--monitor` 与 `--execute` 重叠：`execution.lock.live_execution_lock_age` 只探测锁，执行进行中把挂单 / 仓位不一致降为提示，持锁超 30 分钟告警（PR #1 的代码，在本分支修）。
+
+模型无需改动：各腿结果在 `RebalanceOrdering` 中本就非确定地取 skipped / hardfail，Perp 补偿后仍按失败处理；同轮 label 冲突超出单订单模型，已写进 `specs/tla/README.md` §5。修复后 `run_tlc.sh` 结果与修复前逐行一致。
+
 验证证据：
 
 ```text
-uv run python -m pytest -q --cov=. --cov-fail-under=86       # 492 passed, 89.76%
+uv run python -m pytest -q --cov=. --cov-fail-under=86       # 502 passed, 89.90%（审查修复前 492, 89.76%）
 uv run ruff check .                                          # All checks passed!
 uv run python scripts/check_docs_test_refs.py                # 通过
 JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh                  # current 行为 F1–F6 全 FAIL、fixed 全 PASS；
