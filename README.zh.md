@@ -157,7 +157,7 @@ python run_trade.py --execute       # 主网需键入 MAINNET 确认（或传 --
 python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 ```
 
-`--execute` 采用 fail-closed：账户/持仓/挂单/合约规格/目标组合 PM 任一查询失败都会停止。早于 `wheel.decision_hour_utc`（默认 09:00 UTC，Deribit 08:00 交割之后）拒绝执行；已到期腿缺少**其自身到期日**的 Deribit 交割价时拒绝结算。下单前闸门分别校验两个数：目标组合压力损失 vs 风险预算、Deribit 模拟维持保证金 vs `exchange_mm_limit`。期权执行顺序为平空头、买保护腿、卖旧长腿、开新空头；限价单必须达到 `filled`，超时会尝试取消（撤单输给成交的竞态会复查订单状态按成交入账），取消失败会明确进入 partial 状态。实际持仓、目标、成交均价、订单号和累计期权成交现金流保存在 `output/live/execution_state.json`；实盘行情写独立 cache（`output/live/option_chain.pkl`），不再覆盖研究 cache。默认同一 UTC 日期只生成一次策略目标；进程锁阻止同一输出目录下并发执行或并发采纳状态。
+`--execute` 采用 fail-closed：账户/持仓/挂单/合约规格/目标组合 PM 任一查询失败都会停止。早于 `wheel.decision_hour_utc`（默认 09:00 UTC，Deribit 08:00 交割之后）拒绝执行；已到期腿缺少**其自身到期日**的 Deribit 交割价时拒绝结算。下单前闸门分别校验两个数：目标组合压力损失 vs 风险预算、Deribit 模拟维持保证金 vs `exchange_mm_limit`。执行顺序为平空头 → Perp 减仓 → 买保护腿 → Perp 加仓 → 卖旧长腿 → 开新空头，前面任一降风险步骤未足额确认，后面的卖腿就不执行；限价单必须达到 `filled`，超时会尝试取消（撤单输给成交的竞态会复查订单状态按成交入账），取消失败会明确进入 partial 状态。实际持仓、目标、成交均价、订单号和累计期权成交现金流保存在 `output/live/execution_state.json`；实盘行情写独立 cache（`output/live/option_chain.pkl`），不再覆盖研究 cache。默认同一 UTC 日期只生成一次策略目标；进程锁阻止同一输出目录下并发执行或并发采纳状态。
 
 **首次运行。** 没有 committed strategy 时，以账户**真实仓位**为起点（空仓 → 空状态；`--adopt-state` 之后 → 仓位重建为策略短腿/翼/perp）做单日决策，不再重放历史取终态。空头 perp 按持有的 USD 接管（附一个以当前 spot 为卖出价的 lot）。策略无法表示的仓位（多头 perp、同向多条多头期权、期权链里找不到的合约）直接拒绝，而不是被 diff 静默平掉。
 
@@ -171,6 +171,8 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 # 每 15 分钟巡检；非零退出 → 告警（MAILTO 或自备的通知包装脚本）
 */15 * * * * cd /path/to/repo && .venv/bin/python run_trade.py --monitor >> output/live/monitor.log 2>&1 || echo "crypto-options monitor alert"
 ```
+
+上线前可以先在模拟交易所上演练（`python -m scripts.sim_exchange`，行情取自 testnet、账户本地模拟、可注入故障，见 `scripts/sim_exchange/README.md`）。
 
 `--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策。`--execute` 持有实盘锁期间，挂单与仓位差异视为执行途中的过渡态，只提示不告警；持锁超过 30 分钟本身就告警。告警后如何处置留给人。
 

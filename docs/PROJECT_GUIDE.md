@@ -708,7 +708,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 4. 运行时刻守卫：早于「决策日 + `wheel.decision_hour_utc`」（默认 09:00 UTC，08:00 交割之后）`--execute` 拒绝执行
 5. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`。有 committed strategy → 单日 propose；无 → 以交易所实际仓位重建策略状态（`strategy_from_positions`）后单日 propose（不做历史重放）。已到期腿按其自身到期日的 Deribit 交割价结算，缺价时 `--execute` fail-closed
 6. 下单前双闸门（`run_trade/margin_gate.py`）：目标压力损失 ≤ max(new_risk, emergency) × 权益，且 `simulate_portfolio(add_positions=false)` 维持保证金 ≤ `exchange_mm_limit` × 权益；任一不过仅净减仓放行
-7. 先成交期权（保护腿 / 短腿屏障必须先确认），再成交永续；减少永续时最后执行
+7. 按降风险屏障顺序成交：A 买回短腿 → Perp 减仓 → B 买保护腿 → Perp 加仓 → C 卖旧长腿 → D 开新短腿（F3，`specs/tla/RebalanceOrdering.tla`）。A、B 或 Perp 任一未足额确认即拉下屏障，之后只继续 A/B；Perp 反转拆成「平到 0」与「开新仓」两段
 8. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；撤单失败先复查订单状态（成交竞态按成交入账），仍挂着才判定为未完成
 9. 最后重新查询完整仓位，保存 confirmed/partial 状态、成交明细与累计期权成交现金流；默认同一 UTC 日期不重复生成目标
 
@@ -717,7 +717,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 - 对比交易所 `current` vs `target`，生成买卖订单
 - 限价单：mid ± `limit_offset_pct`（默认 2%）
 - 按交易所 `min_trade_amount` 与 tick size 校验数量、对齐价格
-- 顺序：平短仓、买保护腿、卖旧长腿、开新短仓；多空反转拆成平仓与开仓两笔
+- 顺序：平短仓（A）、买保护腿（B）、卖旧长腿（C）、开新短仓（D）；Perp 由 `phase_hooks` 插在 B 之前（减仓）与 C 之前（加仓）；多空反转拆成平仓与开仓两笔
 - 相关挂单存在时停止；下单响应必须确认 `filled`，提交成功不等于调仓成功
 - 干跑/实盘由 CLI 决定：`--plan` 钉死 `dry_run=True`、`--execute` 钉死 `dry_run=False`（`execution.dry_run` 配置值在这两条路径不生效——防误降级设计）
 - 真实执行失败后保存 partial 实际状态，下次运行先做状态核对。
@@ -731,6 +731,16 @@ cp config/account.example.yaml config/account.yaml
 
 `common.load_config()` 自动 deep-merge `account.yaml` 覆盖 `default.yaml`。
 安装为 wheel 时可通过 `CRYPTO_OPTIONS_CONFIG_DIR` 和 `CRYPTO_OPTIONS_OUTPUT_DIR` 覆盖配置、输出目录；源代码运行默认仍使用项目内 `config/`、`output/`。
+
+### 14.5 模拟交易所
+
+`scripts/sim_exchange/`（说明见该目录 `README.md`）：行情取自 testnet public 接口（或 `--offline` 固定行情），账户与下单在本地模拟，可注入一次性故障（响应丢失、未落地、部分成交、撤单竞态）。
+
+- `python -m scripts.sim_exchange run --execute` 在模拟账户上跑真实 CLI；
+- `python -m scripts.sim_exchange scenarios --offline` 跑 8 个故障场景 + 下单顺序 + 降风险屏障，逐笔核对 fills 与落盘仓位；`tests/test_sim_exchange.py` 在 CI 中运行它；
+- `python -m scripts.sim_exchange testnet-ordering` 在真实 testnet 账户上核对下单顺序与屏障。
+
+输出写在 `output/sim_exchange/`，不碰 `output/live/`。
 
 ---
 
