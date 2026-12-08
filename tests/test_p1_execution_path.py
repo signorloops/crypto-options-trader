@@ -153,6 +153,30 @@ class PerpReversalRecoveryTest(unittest.TestCase):
         self.assertEqual(len(rest.placed) - placed_before, 2)
 
 
+    def test_recovery_fill_is_carried_in_confirmed_orders(self) -> None:
+        """补偿单是真实成交：必须随 PerpExecutionError 携带，否则 partial 的 fills
+        账本漏记（testnet 模拟交易所故障注入发现）。"""
+        from deribit.perp import PerpExecutionError
+
+        rest = _ReversalPerpRest()
+        rest.pos = 100000.0
+        executor = _make_perp_executor(rest)
+        plan = {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": -5000.0,
+            "target_btc": -0.05,
+            "steps": [
+                {"action": "sell", "amount": 10000.0, "reduce_only": True, "reason": "平旧仓"},
+                {"action": "sell", "amount": 5000.0, "reduce_only": False, "reason": "开新仓"},
+            ],
+        }
+        with self.assertRaisesRegex(PerpExecutionError, "补偿成交") as ctx:
+            executor.execute_plan(plan, dry_run=False, order_type="market")
+        ids = [o.get("order_id") for o in ctx.exception.confirmed_orders]
+        self.assertEqual(ids, ["p-1", "p-3"], "平旧仓 + 补偿单都要携带")
+        self.assertEqual(ctx.exception.confirmed_orders[-1]["direction"], "sell")
+
+
 # ---------- 缺陷 4: 多步调仓失败携带已成交订单 ----------
 
 
@@ -214,11 +238,9 @@ class PerpFailureCarriesConfirmedOrdersTest(unittest.TestCase):
         }
         with self.assertRaises(PerpExecutionError) as ctx:
             executor.execute_plan(plan, dry_run=False, order_type="market")
-        self.assertEqual(
-            [o.get("order_id") for o in ctx.exception.confirmed_orders],
-            ["p-1"],
-            "第一步已成交订单必须随异常携带",
-        )
+        ids = [o.get("order_id") for o in ctx.exception.confirmed_orders]
+        self.assertEqual(ids[0], "p-1", "第一步已成交订单必须随异常携带")
+        self.assertEqual(len(ids), 2, "补偿单的成交同样携带（test_recovery_fill_is_carried_in_confirmed_orders）")
 
     def test_non_recovery_failure_carries_prior_step_orders(self) -> None:
         """非补偿路径（reduce_only 步骤失败、无挂单可取消的裸 re-raise）同样携带。"""

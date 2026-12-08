@@ -201,7 +201,9 @@ class PerpExecutor:
                     and second_leg
                     and not step.get("reduce_only", False)
                 ):
-                    recovery = self._recover_reversal(plan, order_type, limit_offset_pct)
+                    recovery = self._recover_reversal(
+                        plan, order_type, limit_offset_pct, confirmed_orders=confirmed_orders,
+                    )
                     raise PerpExecutionError(
                         f"{self.symbol} 反转开新仓失败: {exc}；{recovery}",
                         confirmed_orders=confirmed_orders,
@@ -266,12 +268,17 @@ class PerpExecutor:
         plan: dict,
         order_type: str,
         limit_offset_pct: float,
+        *,
+        confirmed_orders: list[dict],
     ) -> str:
         """两步反转的开新仓腿失败后，朝目标方向重试一次（把仓位推向 target）。
 
         返回注入到异常消息里的补偿说明；补偿本身失败时如实报告，调用方需人工介入。
         补偿前必须重读真实仓位（不 allow_fallback）——读取失败说明仓位未知，
         任何定量补偿都可能超调，此时只报告不动作。
+
+        补偿单的成交（含失败时已落地的部分）追加进 confirmed_orders：它随
+        PerpExecutionError 落进 partial 的 fills，否则账本漏记这笔真实成交。
         """
         current = self.get_position()  # 读取失败直接抛，不静默回退 0.0
         target = float(plan["target_contracts"])
@@ -283,19 +290,35 @@ class PerpExecutor:
             "reduce_only": False,
             "reason": "反转失败补偿",
         }
+        params: dict = {}
+        submitted_ms = int(time.time() * 1000)
         try:
             params = self._order_params(rebuild, plan, order_type, limit_offset_pct, index=99)
             result = self.rest.private_get(f"private/{rebuild['action']}", params)
-            wait_for_order_fill(
+            fill = wait_for_order_fill(
                 self.rest,
                 result,
                 timeout_seconds=self.fill_timeout_seconds,
                 poll_interval_seconds=self.fill_poll_interval_seconds,
             )
+            confirmed_orders.append({**fill, "direction": fill.get("direction") or rebuild["action"]})
             restored = self.get_position()
             return f"补偿成交 {rebuild['action']} {rebuild['amount']:.0f} 张，仓位恢复至 {restored:.0f}"
         except RuntimeError as exc2:
-            return f"补偿下单也失败（{exc2}），账户停在对冲归零状态，需人工介入"
+            note = ""
+            if params.get("label"):
+                try:
+                    reconcile_after_transient(self.rest, instrument=self.symbol, label=params["label"])
+                    landed = self._landed_fills(
+                        exc2, step=rebuild, label=params["label"],
+                        since_ms=submitted_ms - LABEL_SWEEP_SKEW_MS, known=confirmed_orders,
+                    )
+                    confirmed_orders.extend(landed)
+                    if landed:
+                        note = f"；补偿单已落地成交 {len(landed)} 笔，已记录"
+                except OrderStateUnknown as unknown:
+                    note = f"；补偿单状态未知（{unknown}），需人工核对挂单"
+            return f"补偿下单也失败（{exc2}）{note}，账户可能停在对冲归零状态，需人工介入"
 
     def _order_params(
         self,
