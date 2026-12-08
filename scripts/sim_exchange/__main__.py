@@ -1,0 +1,136 @@
+"""模拟交易所命令行。在仓库根目录运行：
+
+  uv run python -m scripts.sim_exchange run --execute            # 在模拟账户上跑 run_trade CLI
+  uv run python -m scripts.sim_exchange run --ignore-time --execute   # 跳过 09:00 UTC 运行时刻守卫
+  uv run python -m scripts.sim_exchange fault lost_response 1    # 给下一笔下单挂一次性故障
+  uv run python -m scripts.sim_exchange scenarios                # 故障注入 + 顺序 / 屏障（行情取自 testnet）
+  uv run python -m scripts.sim_exchange scenarios --offline      # 同上，离线固定行情（CI 用）
+  uv run python -m scripts.sim_exchange testnet-ordering         # 真实 testnet 上的顺序 / 屏障（需凭据）
+  uv run python -m scripts.sim_exchange reset                    # 清空模拟账户与输出
+
+所有输出（模拟账户、execution_state.json、行情 cache、日志）写在 --dir（默认
+output/sim_exchange/），不碰 output/live/。配置一律强制 deribit.testnet: true；
+模拟模式忽略任何凭据，private 接口从不发往交易所。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _parse() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="python -m scripts.sim_exchange", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dir", type=Path,
+                        default=Path(os.environ.get("SIM_EXCHANGE_DIR", ROOT / "output" / "sim_exchange")),
+                        help="模拟账户与输出目录（默认 output/sim_exchange，可用 SIM_EXCHANGE_DIR 覆盖）")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    run = sub.add_parser("run", help="在模拟账户上跑 run_trade CLI，其余参数原样传给 run_trade")
+    run.add_argument("--ignore-time", action="store_true", help="跳过运行时刻守卫（仅模拟用）")
+    fault = sub.add_parser("fault", help="给接下来的第 N 笔下单挂一次性故障")
+    fault.add_argument("kind")
+    fault.add_argument("offsets", type=int, nargs="+")
+    scen = sub.add_parser("scenarios", help="故障注入 + 顺序 / 屏障，全部通过时退出码 0")
+    scen.add_argument("--offline", action="store_true", help="离线固定行情，不连网")
+    sub.add_parser("testnet-ordering", help="真实 testnet 上跑顺序 / 屏障场景（DERIBIT_API_KEY / SECRET）")
+    sub.add_parser("reset", help="清空模拟账户与输出")
+    args, rest = parser.parse_known_args()
+    if rest and args.cmd != "run":
+        parser.error(f"未知参数 {rest}")
+    args.run_args = rest
+    return args
+
+
+def main() -> int:
+    args = _parse()
+    out_dir = args.dir.resolve()
+    if out_dir == (ROOT / "output").resolve():
+        sys.exit("拒绝使用 output/ 本身作模拟目录：会与实盘状态 output/live/ 混在一起")
+    # 必须在导入项目模块之前设置：config.paths 在导入时读取输出目录
+    os.environ["CRYPTO_OPTIONS_OUTPUT_DIR"] = str(out_dir)
+    sys.path.insert(0, str(ROOT))
+
+    from config.loader import load_config
+
+    from .exchange import SimExchange, rest_class
+    from .market import StaticMarket, TestnetMarket
+
+    state_path = out_dir / "exchange_state.json"
+
+    if args.cmd == "reset":
+        shutil.rmtree(out_dir, ignore_errors=True)
+        print(f"已清空 {out_dir}")
+        return 0
+
+    def sim_config(*, real_credentials: bool = False) -> dict:
+        cfg = load_config()
+        cfg["deribit"]["testnet"] = True
+        if not real_credentials:
+            cfg["deribit"]["api_key"] = cfg["deribit"]["api_secret"] = "sim"
+        cfg["execution"]["dry_run"] = False
+        return cfg
+
+    if args.cmd == "fault":
+        SimExchange(state_path, market=None).inject(args.kind, *args.offsets)
+        print(f"已注入 {args.kind} → 接下来第 {args.offsets} 笔下单")
+        return 0
+
+    if args.cmd == "run":
+        import deribit.executor
+        import run_trade.cli
+        import run_trade.executor
+
+        exchange = SimExchange(state_path, TestnetMarket())
+        sim_rest = rest_class(exchange)
+        deribit.executor.DeribitRest = sim_rest  # OptionsRebalancer 内部构造的客户端
+        run_trade.cli.DeribitRest = sim_rest     # --chain / --account
+        run_trade.cli.load_config = sim_config
+        if args.ignore_time:
+            run_trade.executor.decision_time_check = lambda *a, **k: None
+        sys.argv = ["run_trade.py", *args.run_args]
+        return run_trade.cli.main()
+
+    from . import scenarios
+
+    if args.cmd == "testnet-ordering":
+        from deribit.rest import DeribitRest
+
+        cfg = sim_config(real_credentials=True)
+        d = cfg["deribit"]
+        if not d.get("api_key") or not d.get("api_secret"):
+            sys.exit("缺少 testnet 凭据：设置 DERIBIT_API_KEY / DERIBIT_API_SECRET 环境变量")
+        cfg["execution"]["order_label_prefix"] = "simdrill"
+        rest = DeribitRest(testnet=True, api_key=d["api_key"], api_secret=d["api_secret"], timeout=15.0)
+        if rest.base_url != "https://test.deribit.com/api/v2":
+            sys.exit(f"拒绝运行：base_url={rest.base_url}")
+        rest.assert_clock_synced()
+        ctx = scenarios.make_context(cfg, rest)
+        ctx.log(f"合约：{ctx.names}")
+        results = scenarios.ordering_and_barrier(ctx)
+    else:  # scenarios
+        market = StaticMarket() if args.offline else TestnetMarket()
+        exchange = SimExchange(state_path, market)
+        cfg = sim_config()
+        cfg["execution"]["order_label_prefix"] = "sim"
+        if args.offline:  # 离线行情不会变：超时取短，整套几秒跑完
+            cfg["execution"]["fill_timeout_seconds"] = 0.3
+            cfg["execution"]["fill_poll_interval_seconds"] = 0.02
+        ctx = scenarios.make_context(cfg, rest_class(exchange)(), exchange=exchange)
+        ctx.log(f"合约：{ctx.names}")
+        results = scenarios.run_all(ctx)
+
+    bad = [r for r in results if r["problems"]]
+    (out_dir / f"{args.cmd}.result.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\n{len(results) - len(bad)}/{len(results)} 通过 → {out_dir / f'{args.cmd}.result.json'}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
