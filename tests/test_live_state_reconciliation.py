@@ -426,6 +426,28 @@ class LiveStateReconciliationTest(unittest.TestCase):
         self.assertEqual(len(st.lots), 1, "空 perp 须带一个 USD lot（Put 覆盖来源）")
         self.assertAlmostEqual(st.lots[0].remaining_usd, 20_000.0)
 
+    def test_cold_start_plan_drops_options_settled_since_adopt(self) -> None:
+        """无凭据 --plan 以 adopt 记录的仓位为起点：其中此后已交割的期权不在当日
+        快照里，旧实现直接抛「不在当前期权链快照中」。"""
+        put, _wing, cache, factor, cfg = self._cold_start_env()
+        expired = "BTC-260703-95000-P"
+        adopted = LiveExecutionState(
+            decision_date="2026-07-02", status="confirmed",
+            desired_positions={}, actual_positions={expired: -1.0, put.raw_symbol: -0.5,
+                                                    PERP_COL: -4_500.0},
+            phase="adopted",
+        )
+        with (
+            patch.object(LiveExecutionState, "load", return_value=adopted),
+            patch("run_trade.executor.load_cache", return_value=cache),
+            patch("run_trade.executor.run_step2", return_value=factor),
+        ):
+            target, _phase, _regime, _proposed = _resolve_strategy_target(
+                cfg, execute=False, actual=None, decision_date="2026-07-10",
+            )
+        self.assertNotIn(expired, target)
+        self.assertAlmostEqual(target[put.raw_symbol], -0.5)
+
     def test_cold_start_rejects_unrepresentable_positions(self) -> None:
         """策略不认识的仓位不得被 diff 静默平掉：多头 perp（BTC 本位从不持有）/ 快照外合约直接拒绝。"""
         from execution.strategy_state import strategy_from_positions
@@ -737,7 +759,9 @@ class ExecutionExceptionDurabilityTest(unittest.TestCase):
                 raise KeyError("perp-boom")
 
         class FakeRebalancer:
-            def execute_rebalance(self, target, **kwargs):
+            def execute_rebalance(self, target, *, phase_hooks=None, **kwargs):
+                for key in sorted(phase_hooks or {}):
+                    phase_hooks[key]()
                 return type(
                     "Result",
                     (),
@@ -791,3 +815,121 @@ class ExecutionExceptionDurabilityTest(unittest.TestCase):
             "成交后 reconcile 失败不得丢掉本轮 fills（权利金现金流）",
         )
         self.assertIsNone(state.strategy, "reconcile 失败不得推进 strategy")
+
+
+# ---- F4（specs/tla/RunProtocol.tla SoundBasis）：陈旧 strategy 不得据以决策 ----
+
+
+_P_OLD = "BTC-260717-90000-P"   # D1 卖出、仍未到期
+_P_EXPIRING = "BTC-260710-90000-P"  # D1 卖出、D2 08:00 到期
+
+
+def _strategy_with(symbol: str, expiry: str) -> dict:
+    leg = ShortLeg(_q(symbol, expiry, 90_000, "P"), 0.02, "weekly", "P", 1.0)
+    return strategy_to_dict(WheelState(phase=WheelPhase.SHORT_PUT, shorts=[leg]), {})
+
+
+_STALE_CFG = {"execution": {"one_decision_per_day": True, "rebalance_threshold": 0.1}}
+
+
+class StaleStrategyBasisTest(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.path = Path(self._dir.name) / "execution_state.json"
+        real_load, real_save = LiveExecutionState.load, LiveExecutionState.save
+        path = self.path
+        for target, fn in (
+            ("load", lambda *_a, **_k: real_load(path)),
+            ("save", lambda state, *_a, **_k: real_save(state, path)),
+        ):
+            patcher = patch.object(LiveExecutionState, target, fn)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _store(self, *, status: str, day: str, actual: dict, strategy: dict | None) -> None:
+        LiveExecutionState(
+            decision_date=day, status=status,
+            desired_positions=dict(actual), actual_positions=dict(actual),
+            strategy=strategy, phase="short_put", regime="normal",
+        ).save()
+
+    def _resolve(self, *, actual, day, execute=True):
+        with patch(
+            "run_trade.executor._resolve_from_committed_strategy",
+            return_value=({}, "short_put", "normal", {}),
+        ) as mock_resolve:
+            _resolve_strategy_target(copy.deepcopy(_STALE_CFG), execute=execute, actual=actual, decision_date=day)
+        return mock_resolve
+
+    def test_partial_next_day_with_stale_strategy_is_refused(self) -> None:
+        """反例 B：D1 买回 P_OLD 后卖新腿失败 → partial（strategy 仍含 P_OLD）。
+        D2 若照旧 strategy 决策，会把已买回的 P_OLD 当作仍在、重新卖出。"""
+        self._store(status="partial", day="2026-07-09", actual={},
+                    strategy=_strategy_with(_P_OLD, "20260717"))
+        with self.assertRaises(RuntimeError) as ctx:
+            self._resolve(actual={}, day="2026-07-10")
+        self.assertIn("--adopt-state", str(ctx.exception))
+        self.assertIn(_P_OLD, str(ctx.exception))
+
+    def test_same_day_partial_redo_is_allowed(self) -> None:
+        """同日 partial 重跑：strategy 为当日起点账本，同日重新 propose 收敛（C3）。"""
+        self._store(status="partial", day="2026-07-10", actual={},
+                    strategy=_strategy_with(_P_OLD, "20260717"))
+        self._resolve(actual={}, day="2026-07-10").assert_called_once()
+
+    def test_expired_leg_is_not_a_mismatch(self) -> None:
+        """到期腿由交易所交割、由下一次 propose 结算：不算 strategy 陈旧。"""
+        self._store(status="confirmed", day="2026-07-09", actual={_P_EXPIRING: -1.0},
+                    strategy=_strategy_with(_P_EXPIRING, "20260710"))
+        self._resolve(actual={}, day="2026-07-10").assert_called_once()
+
+    def test_plan_mode_only_warns(self) -> None:
+        self._store(status="partial", day="2026-07-09", actual={},
+                    strategy=_strategy_with(_P_OLD, "20260717"))
+        with self.assertLogs("run_trade.executor", level="WARNING"):
+            self._resolve(actual={}, day="2026-07-10", execute=False).assert_called_once()
+
+    def _adopt(self, actual: dict) -> int:
+        from run_trade.session import adopt_live_state
+
+        class Rest:
+            def private_get(self, method, params):
+                return []
+
+        class Rebalancer:
+            rest = Rest()
+
+            def get_open_orders(self):
+                return []
+
+        class Perp:
+            symbol = "BTC-PERPETUAL"
+
+        with patch(
+            "run_trade.session._prepare_live_context",
+            return_value=(Rebalancer(), Perp(), None, dict(actual)),
+        ):
+            return adopt_live_state(copy.deepcopy(_STALE_CFG))
+
+    def test_adopt_after_crash_drops_inconsistent_strategy(self) -> None:
+        """反例 A：D1 strategy={P_EXPIRING}；D2 进程在建空 perp 后被杀，操作员 adopt。
+        旧实现保留 {P_EXPIRING}@D1，D3 会把 D2 的结算再做一遍。"""
+        self._store(status="confirmed", day="2026-07-09", actual={_P_EXPIRING: -1.0},
+                    strategy=_strategy_with(_P_EXPIRING, "20260710"))
+        with patch("run_trade.session.pd.Timestamp.utcnow",
+                   return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")):
+            self.assertEqual(self._adopt({PERP_COL: -9000.0}), 0)
+        state = LiveExecutionState.load()
+        self.assertIsNone(state.strategy, "不一致的 strategy 必须清空，下次由实际仓位重建")
+        self.assertEqual(state.actual_positions, {PERP_COL: -9000.0})
+
+    def test_adopt_keeps_consistent_strategy(self) -> None:
+        """一致时保留 strategy：lots / basis / entry_mark 无法从仓位恢复。"""
+        strategy = _strategy_with(_P_OLD, "20260717")
+        self._store(status="partial", day="2026-07-09", actual={_P_OLD: -1.0}, strategy=strategy)
+        with patch("run_trade.session.pd.Timestamp.utcnow",
+                   return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")):
+            self.assertEqual(self._adopt({_P_OLD: -1.0}), 0)
+        self.assertEqual(LiveExecutionState.load().strategy, strategy)

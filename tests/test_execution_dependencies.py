@@ -109,5 +109,57 @@ class ExecutionDependencyTest(unittest.TestCase):
         )
 
 
+OLD_TAIL = "BTC-26JUN26-65000-P"
+OLD_SHORT = "BTC-10JUL26-90000-P"
+
+
+class PlanningGateTest(unittest.TestCase):
+    """specs/tla F1/F2：规划期降风险腿（A/B）被丢弃时，C 与 D 都要移出计划。"""
+
+    def _plan(self, current, target, *, no_quote=(), min_order_value=0.0, cheap=()):
+        class FakeRest(_BaseRest):
+            def public_get(self, method, params):
+                sym = params.get("instrument_name")
+                if method == "public/ticker" and sym in no_quote:
+                    return {}
+                if method == "public/ticker" and sym in cheap:
+                    return {"best_bid_price": 0.0001, "best_ask_price": 0.0002, "mark_price": 0.00015}
+                return super().public_get(method, params)
+
+        rest = FakeRest(positions=[{"instrument_name": k, "size": v} for k, v in current.items()])
+        return _rebalancer(rest, dry_run=True, min_order_value=min_order_value).plan_rebalance(target)
+
+    def test_hedge_roll_without_new_tail_keeps_old_tail(self) -> None:
+        """HEDGE_ROLL：新保护无报价 → 旧保护（C）不得卖出，否则短 Put 裸奔。"""
+        plan = self._plan(
+            {OLD_TAIL: 1.0, SHORT: -1.0}, {TAIL: 1.0, SHORT: -1.0}, no_quote={TAIL},
+        )
+        self.assertIn(TAIL, plan.unexecutable_instruments)
+        self.assertEqual([o.instrument for o in plan.orders], [])
+        self.assertIn(OLD_TAIL, plan.blocked_dependents)
+
+    def test_dropped_buyback_blocks_new_short(self) -> None:
+        """TP_RESELL：旧短腿买回无报价 → 新短腿（D）不得卖出。"""
+        plan = self._plan({OLD_SHORT: -1.0}, {SHORT: -1.0}, no_quote={OLD_SHORT})
+        self.assertIn(OLD_SHORT, plan.unexecutable_instruments)
+        self.assertFalse(any(o.instrument == SHORT for o in plan.orders))
+        self.assertTrue(any("买回短腿 不可执行" in m for m in plan.planning_errors))
+
+    def test_cheap_buyback_is_exempt_from_min_order_value(self) -> None:
+        """买回只降风险：名义低于 min_order_value 也照常下单，不触发屏障。"""
+        plan = self._plan(
+            {OLD_SHORT: -1.0}, {SHORT: -1.0}, min_order_value=0.001, cheap={OLD_SHORT},
+        )
+        self.assertEqual(plan.unexecutable_instruments, [])
+        self.assertEqual(
+            [(o.instrument, o.phase) for o in plan.orders],
+            [(OLD_SHORT, "A"), (SHORT, "D")],
+        )
+
+    def test_cheap_hedge_still_subject_to_min_order_value(self) -> None:
+        plan = self._plan({}, {TAIL: 1.0}, min_order_value=0.001, cheap={TAIL})
+        self.assertIn(TAIL, plan.unexecutable_instruments)
+
+
 if __name__ == "__main__":
     unittest.main()

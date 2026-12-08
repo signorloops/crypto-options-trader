@@ -13,9 +13,12 @@ import pandas as pd
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from execution.fills import option_fill_cashflow
-from execution.live_state import LiveExecutionState
+from execution.live_state import LiveExecutionState, positions_match
+from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
 from models.perp import get_perp_symbol
+from strategy.tail_engine.state import _merge_wings
+from strategy.wheel import wheel_positions
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +29,32 @@ def _actual_positions(rebalancer: OptionsRebalancer, perp: PerpExecutor) -> dict
     if abs(perp_contracts) >= 1.0:
         positions[PERP_COL] = perp_contracts
     return positions
+
+
+def strategy_book_matches(
+    strategy: dict | None,
+    actual: dict[str, float],
+    *,
+    valuation_date: str,
+    option_tolerance: float,
+) -> tuple[bool, list[str]]:
+    """committed strategy 账本是否就是交易所此刻的仓位（已到期期权除外）。
+
+    specs/tla/RunProtocol.tla 的 SoundBasis：从 strategy 出发的决策必须推理真实
+    仓位。partial（commit_strategy=False）与 --adopt-state 都沿用旧 strategy，
+    但交易所仓位已经变了——次日照旧 strategy 决策会重做已发生的结算、平掉
+    策略不认识的仓位、重开已不存在的仓位（F4）。已到期期权由下一次 propose
+    结算，positions_match 本就忽略它们，因此不算不一致。
+    """
+    st, wings = strategy_from_dict(strategy)
+    book = wheel_positions(st)
+    _merge_wings(book, wings)
+    return positions_match(
+        book,
+        actual,
+        valuation_date=valuation_date,
+        option_tolerance=option_tolerance,
+    )
 
 
 def _new_unique_fills(existing: list[dict], incoming: list[dict]) -> list[dict]:
@@ -137,6 +166,24 @@ def adopt_live_state(cfg: dict) -> int:
     if actual is None:
         raise RuntimeError("无法读取交易所实际持仓")
     date = str(pd.Timestamp.utcnow().date())
+    # strategy 与采纳的仓位不一致时清空（F4）：下一次运行走冷启动，由
+    # strategy_from_positions 从真实仓位重建。一致时保留——lots / basis /
+    # entry_mark 无法从仓位恢复。premium 池在 commit 时从全量 fills 重建，不受影响。
+    previous = LiveExecutionState.load()
+    drop_strategy = False
+    if previous is not None and previous.strategy:
+        consistent, mismatches = strategy_book_matches(
+            previous.strategy,
+            actual,
+            valuation_date=date,
+            option_tolerance=float(cfg["execution"].get("rebalance_threshold", 0.1)),
+        )
+        if not consistent:
+            drop_strategy = True
+            logger.warning(
+                "committed strategy 与交易所仓位不一致，已清空，下次运行由实际仓位重建: "
+                + "; ".join(mismatches)
+            )
     _persist_live_state(
         decision_date=date,
         status="confirmed",
@@ -145,6 +192,8 @@ def adopt_live_state(cfg: dict) -> int:
         order_ids=[],
         phase="adopted",
         regime="normal",
+        strategy=None,
+        commit_strategy=drop_strategy,
     )
     logger.info(f"已采纳交易所实际持仓，共 {len(actual)} 个非零仓位")
     return 0

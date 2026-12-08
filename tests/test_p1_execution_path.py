@@ -68,7 +68,8 @@ class _ReversalPerpRest:
     def private_get(self, method, params):
         if method == "private/get_position":
             return {"size": self.pos}  # usd size
-        if method == "private/get_open_orders_by_instrument":
+        if method in ("private/get_open_orders_by_instrument",
+                      "private/get_order_history_by_instrument"):
             return []
         if method == "private/get_instrument":
             return {"contract_size": 10, "settlement_currency": "BTC", "tick_size": 0.5}
@@ -125,6 +126,57 @@ class PerpReversalRecoveryTest(unittest.TestCase):
         self.assertGreaterEqual(len(rest.placed), 2)
 
 
+    def test_split_reversal_open_failure_still_triggers_recovery(self) -> None:
+        """F3 把反转拆成减仓（hook B）/ 加仓（hook C）两个子计划后，加仓子计划只有
+        一步；开新仓失败仍须同轮补偿，不能停在 Perp 归零。"""
+        from deribit.perp import PerpExecutionError
+        from run_trade.executor import _split_perp_plan
+
+        rest = _ReversalPerpRest()
+        rest.pos = 100000.0  # 多 10000 张（10 USD / 张），与计划一致：平完恰为 0
+        executor = _make_perp_executor(rest)
+        plan = {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": -5000.0,
+            "target_btc": -0.05,
+            "steps": [
+                {"action": "sell", "amount": 10000.0, "reduce_only": True, "reason": "平旧仓"},
+                {"action": "sell", "amount": 5000.0, "reduce_only": False, "reason": "开新仓"},
+            ],
+        }
+        reduce_plan, increase_plan = _split_perp_plan(plan)
+        executor.execute_plan(reduce_plan, dry_run=False, order_type="market")
+        placed_before = len(rest.placed)
+        with self.assertRaisesRegex(PerpExecutionError, "补偿"):
+            executor.execute_plan(increase_plan, dry_run=False, order_type="market")
+        # 失败的开新仓 + 补偿单
+        self.assertEqual(len(rest.placed) - placed_before, 2)
+
+
+    def test_recovery_fill_is_carried_in_confirmed_orders(self) -> None:
+        """补偿单是真实成交：必须随 PerpExecutionError 携带，否则 partial 的 fills
+        账本漏记（testnet 模拟交易所故障注入发现）。"""
+        from deribit.perp import PerpExecutionError
+
+        rest = _ReversalPerpRest()
+        rest.pos = 100000.0
+        executor = _make_perp_executor(rest)
+        plan = {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": -5000.0,
+            "target_btc": -0.05,
+            "steps": [
+                {"action": "sell", "amount": 10000.0, "reduce_only": True, "reason": "平旧仓"},
+                {"action": "sell", "amount": 5000.0, "reduce_only": False, "reason": "开新仓"},
+            ],
+        }
+        with self.assertRaisesRegex(PerpExecutionError, "补偿成交") as ctx:
+            executor.execute_plan(plan, dry_run=False, order_type="market")
+        ids = [o.get("order_id") for o in ctx.exception.confirmed_orders]
+        self.assertEqual(ids, ["p-1", "p-3"], "平旧仓 + 补偿单都要携带")
+        self.assertEqual(ctx.exception.confirmed_orders[-1]["direction"], "sell")
+
+
 # ---------- 缺陷 4: 多步调仓失败携带已成交订单 ----------
 
 
@@ -139,7 +191,8 @@ class _StagedPerpRest:
     def private_get(self, method, params):
         if method == "private/get_position":
             return {"size": self.final_contracts * 10}
-        if method == "private/get_open_orders_by_instrument":
+        if method in ("private/get_open_orders_by_instrument",
+                      "private/get_order_history_by_instrument"):
             return []
         if method == "private/get_order_state":
             return {"order_id": params.get("order_id"), "order_state": "filled",
@@ -185,11 +238,9 @@ class PerpFailureCarriesConfirmedOrdersTest(unittest.TestCase):
         }
         with self.assertRaises(PerpExecutionError) as ctx:
             executor.execute_plan(plan, dry_run=False, order_type="market")
-        self.assertEqual(
-            [o.get("order_id") for o in ctx.exception.confirmed_orders],
-            ["p-1"],
-            "第一步已成交订单必须随异常携带",
-        )
+        ids = [o.get("order_id") for o in ctx.exception.confirmed_orders]
+        self.assertEqual(ids[0], "p-1", "第一步已成交订单必须随异常携带")
+        self.assertEqual(len(ids), 2, "补偿单的成交同样携带（test_recovery_fill_is_carried_in_confirmed_orders）")
 
     def test_non_recovery_failure_carries_prior_step_orders(self) -> None:
         """非补偿路径（reduce_only 步骤失败、无挂单可取消的裸 re-raise）同样携带。"""
@@ -344,6 +395,92 @@ class Http400RpcErrorTest(unittest.TestCase):
         exc = _call_with_http_400(10009, "not_enough_funds", status=502)
         self.assertIsInstance(exc, TransientError)
 
+
+
+class _LandedPerpRest:
+    """单步 Perp 计划桩：submit 行为可配，记录订单历史以供按 label 清扫。"""
+
+    def __init__(self, *, mode: str):
+        self.mode = mode
+        self.pos_usd = 0.0
+        self.history: list[dict] = []
+        self.placed: list[dict] = []
+
+    def private_get(self, method, params):
+        import time as _time
+
+        if method == "private/get_position":
+            return {"size": self.pos_usd}
+        if method in ("private/buy", "private/sell"):
+            self.placed.append(params)
+            now = int(_time.time() * 1000)
+            if self.mode == "lost_response_then_cancel_race":
+                # 订单已挂上、响应丢失；稍后撤单时恰好成交
+                self.history.append({"order_id": "lost-1", "label": params["label"],
+                                     "creation_timestamp": now, "order_state": "open",
+                                     "filled_amount": 0.0, "direction": "sell"})
+                raise TransientError("read timeout")
+            # partial：限价单挂着，部分成交 30 USD 后超时被撤
+            self.history.append({"order_id": "part-1", "label": params["label"],
+                                 "creation_timestamp": now, "order_state": "open",
+                                 "filled_amount": 30.0, "average_price": 100000.0,
+                                 "direction": "sell"})
+            self.pos_usd = -30.0
+            return {"order": {"order_id": "part-1", "order_state": "open"}}
+        if method == "private/get_open_orders_by_instrument":
+            return [o for o in self.history if o["order_state"] == "open"]
+        if method == "private/cancel":
+            order = self.history[-1]
+            if self.mode == "lost_response_then_cancel_race":
+                order.update(order_state="filled", filled_amount=100.0, average_price=100000.0)
+                self.pos_usd = -100.0
+                raise ApiError("not_open_order")
+            order["order_state"] = "cancelled"
+            return {}
+        if method == "private/get_order_state":
+            order = next(o for o in self.history if o["order_id"] == params["order_id"])
+            return dict(order)
+        if method == "private/get_order_history_by_instrument":
+            return [dict(o) for o in reversed(self.history)]
+        raise RuntimeError(method)
+
+    def public_get(self, method, params):
+        return {"contract_size": 10, "settlement_currency": "BTC", "tick_size": 0.5}
+
+
+class PerpLandedFillsTest(unittest.TestCase):
+    """Perp 步骤失败时，已落地的真实成交必须进 confirmed_orders（否则 partial 的
+    fills 账本与交易所不一致）。"""
+
+    @staticmethod
+    def _plan() -> dict:
+        return {
+            "instrument": "BTC-PERPETUAL",
+            "target_contracts": -10.0,
+            "steps": [{"action": "sell", "amount": 10.0, "reduce_only": False, "reason": "开仓"}],
+        }
+
+    def test_lost_response_filled_during_cancel_race_counts_as_filled(self) -> None:
+        rest = _LandedPerpRest(mode="lost_response_then_cancel_race")
+        result = _make_perp_executor(rest).execute_plan(
+            self._plan(), dry_run=False, order_type="market",
+        )
+        self.assertEqual([o["order_id"] for o in result["orders"]], ["lost-1"])
+        self.assertEqual(result["orders"][0]["direction"], "sell")
+        self.assertEqual(result["confirmed_contracts"], -10.0)
+
+    def test_partial_fill_before_timeout_cancel_is_carried(self) -> None:
+        from deribit.perp import PerpExecutionError
+
+        rest = _LandedPerpRest(mode="partial")
+        with self.assertRaises(PerpExecutionError) as ctx:
+            _make_perp_executor(rest).execute_plan(
+                self._plan(), dry_run=False, order_type="market",
+            )
+        orders = ctx.exception.confirmed_orders
+        self.assertEqual([o["order_id"] for o in orders], ["part-1"])
+        self.assertEqual(orders[0]["filled_amount"], 30.0)
+        self.assertEqual(orders[0]["direction"], "sell")
 
 if __name__ == "__main__":
     unittest.main()

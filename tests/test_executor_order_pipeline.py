@@ -365,5 +365,358 @@ class ExecuteOrdersPhaseBBarrierTest(unittest.TestCase):
         self.assertEqual(plan.blocked_dependents, [])
 
 
+class _ScriptedRest(_BaseRest):
+    """按合约脚本化下单结果：fail 集合内的合约抛 TransientError，partial 内的只成交 40%。"""
+
+    def __init__(self, *, fail=(), partial=()) -> None:
+        self.fail = set(fail)
+        self.partial = set(partial)
+        self.events: list[str] = []
+
+    def private_get(self, method, params):
+        if method in ("private/buy", "private/sell"):
+            sym = params["instrument_name"]
+            self.events.append(f"{method.split('/')[1]}:{sym}")
+            if sym in self.fail:
+                raise TransientError("timeout")
+            amount = params["amount"] * (0.4 if sym in self.partial else 1.0)
+            return {"order": {
+                "order_id": f"o-{len(self.events)}", "order_state": "filled",
+                "filled_amount": amount, "average_price": 0.05,
+            }}
+        if method == "private/get_open_orders_by_instrument":
+            return []
+        return super().private_get(method, params)
+
+
+OLD_SHORT = "BTC-10JUL26-90000-P"
+NEW_SHORT = "BTC-17JUL26-88000-P"
+OLD_TAIL = "BTC-25SEP26-60000-P"
+NEW_TAIL = "BTC-25DEC26-55000-P"
+
+
+def _abcd_plan() -> RebalanceResult:
+    return _plan([
+        _order(instrument=OLD_SHORT, action="buy", reduce_only=True, phase="A"),
+        _order(instrument=NEW_TAIL, action="buy", reduce_only=False, phase="B"),
+        _order(instrument=OLD_TAIL, action="sell", reduce_only=True, phase="C"),
+        _order(instrument=NEW_SHORT, action="sell", reduce_only=False, phase="D"),
+    ])
+
+
+class RiskReducingBarrierTest(unittest.TestCase):
+    """specs/tla RebalanceOrdering F1/F3：A/B/hook 任一未确认 → 阻止 C/D 与后续 hook。"""
+
+    def _run(self, rest, plan, hooks=None):
+        return _rebalancer(rest)._execute_orders(plan, phase_hooks=hooks)
+
+    def test_buyback_failure_blocks_new_short_and_hedge_sale(self) -> None:
+        """F1 / TP_RESELL：买回旧短腿失败时，不得再卖新短腿或旧保护（双倍短腿 / 裸奔）。"""
+        rest = _ScriptedRest(fail={OLD_SHORT})
+        plan = _abcd_plan()
+        successes, failures = self._run(rest, plan)
+
+        self.assertEqual(rest.events, [f"buy:{OLD_SHORT}", f"buy:{NEW_TAIL}"],
+                         "A 失败后 B（只降风险）继续，C/D 必须阻止")
+        self.assertEqual((successes, failures), (1, 3))
+        self.assertEqual(plan.blocked_dependents, [OLD_TAIL, NEW_SHORT])
+
+    def test_buyback_partial_fill_blocks_dependents_and_is_recorded(self) -> None:
+        rest = _ScriptedRest(partial={OLD_SHORT})
+        plan = _abcd_plan()
+        self._run(rest, plan)
+
+        self.assertNotIn(f"sell:{NEW_SHORT}", rest.events)
+        self.assertNotIn(f"sell:{OLD_TAIL}", rest.events)
+        self.assertTrue(plan.confirmed_orders[0]["partial_buyback"])
+        self.assertAlmostEqual(plan.confirmed_orders[0]["filled_amount"], 0.4)
+
+    def test_partial_buyback_outcome(self) -> None:
+        rest = _FilledRest(filled_amount=0.4)
+        outcome, _ = _rebalancer(rest)._execute_single_order(
+            _order(instrument=OLD_SHORT, phase="A", reduce_only=True),
+        )
+        self.assertIs(outcome, OrderOutcome.PARTIAL_BUYBACK)
+
+    def test_hooks_run_between_phases(self) -> None:
+        """F3：A → hook B（Perp 减仓）→ B → hook C（Perp 加仓）→ C → D。"""
+        rest = _ScriptedRest()
+
+        def hook(name):
+            def run():
+                rest.events.append(f"hook:{name}")
+                return True
+            return run
+
+        plan = _abcd_plan()
+        successes, failures = self._run(rest, plan, {"C": hook("C"), "B": hook("B")})
+
+        self.assertEqual(rest.events, [
+            f"buy:{OLD_SHORT}", "hook:B", f"buy:{NEW_TAIL}", "hook:C",
+            f"sell:{OLD_TAIL}", f"sell:{NEW_SHORT}",
+        ])
+        self.assertEqual((successes, failures), (4, 0))
+
+    def test_failed_perp_increase_blocks_new_shorts(self) -> None:
+        """F3 / TAKEOVER_CC：Perp 加仓失败 → 不得卖出备兑 Call（否则裸空 Call）。"""
+        rest = _ScriptedRest()
+        plan = _abcd_plan()
+        successes, failures = self._run(rest, plan, {"C": lambda: False})
+
+        self.assertEqual(rest.events, [f"buy:{OLD_SHORT}", f"buy:{NEW_TAIL}"])
+        self.assertEqual((successes, failures), (2, 3))
+
+    def test_buyback_failure_blocks_perp_hooks(self) -> None:
+        """备兑 Call 未买回时不得先平 Perp（TLC 在第一版修复里找到的反例）。"""
+        rest = _ScriptedRest(fail={OLD_SHORT})
+        ran: list[str] = []
+        plan = _abcd_plan()
+        _s, failures = self._run(rest, plan, {
+            "B": lambda: ran.append("B") or True,
+            "C": lambda: ran.append("C") or True,
+        })
+
+        self.assertEqual(ran, [])
+        self.assertEqual(failures, 1 + 2 + 2)  # A + 两个 hook + C/D
+
+    def test_raising_hook_counts_as_failure(self) -> None:
+        def boom():
+            raise ValueError("perp down")
+
+        rest = _ScriptedRest()
+        plan = _abcd_plan()
+        _s, failures = self._run(rest, plan, {"B": boom})
+
+        self.assertNotIn(f"sell:{NEW_SHORT}", rest.events)
+        self.assertIn(f"buy:{NEW_TAIL}", rest.events)
+        self.assertEqual(failures, 3)
+
+    def test_hooks_run_after_options_when_no_later_phase(self) -> None:
+        rest = _ScriptedRest()
+        plan = _plan([_order(instrument=OLD_SHORT, action="buy", reduce_only=True, phase="A")])
+        self._run(rest, plan, {"C": lambda: rest.events.append("hook:C") or True})
+        self.assertEqual(rest.events, [f"buy:{OLD_SHORT}", "hook:C"])
+
+    def test_planning_unexecutable_leg_blocks_hooks(self) -> None:
+        plan = _plan([_order(instrument=NEW_SHORT, action="sell", phase="D")])
+        plan.unexecutable_instruments = [NEW_TAIL]
+        ran: list[str] = []
+        rest = _ScriptedRest()
+        self._run(rest, plan, {"C": lambda: ran.append("C") or True})
+        self.assertEqual(ran, [])
+        self.assertEqual(rest.events, [])
+
+    def test_execute_rebalance_runs_hooks_without_option_orders(self) -> None:
+        ran: list[str] = []
+        result = _rebalancer(_ScriptedRest()).execute_rebalance(
+            {}, plan=_plan([]), phase_hooks={"C": lambda: ran.append("C") or True},
+        )
+        self.assertEqual(ran, ["C"])
+        self.assertTrue(result.executed)
+
+        result = _rebalancer(_ScriptedRest()).execute_rebalance(
+            {}, plan=_plan([]), phase_hooks={"C": lambda: False},
+        )
+        self.assertFalse(result.executed)
+        self.assertNotIn("无需调仓", result.messages)
+        self.assertTrue(any("Perp 阶段未完成" in m for m in result.messages))
+
+
+class OrderStateUnknownTest(unittest.TestCase):
+    """specs/tla OrderLifecycle F5/F6：状态未知必须如实上报（中止），成交按 label 清扫入账。"""
+
+    def test_reconcile_lookup_failure_is_unknown_not_empty(self) -> None:
+        """F6：查挂单失败 ≠ 无挂单——旧实现返回 []，腿判 SKIPPED，挂单成孤儿。"""
+        from execution.orders import OrderStateUnknown, reconcile_after_transient
+
+        class Rest:
+            def private_get(self, method, params):
+                raise TransientError("502")
+
+        with self.assertRaises(OrderStateUnknown):
+            reconcile_after_transient(Rest(), instrument=SHORT, label="L1")
+
+    def test_reconcile_cancel_failure_with_live_order_is_unknown(self) -> None:
+        from execution.orders import OrderStateUnknown, reconcile_after_transient
+
+        class Rest:
+            def private_get(self, method, params):
+                if method == "private/get_open_orders_by_instrument":
+                    return [{"order_id": "x1", "label": "L1"}]
+                if method == "private/get_order_state":
+                    return {"order_id": "x1", "order_state": "open"}
+                raise TransientError(method)
+
+        with self.assertRaises(OrderStateUnknown):
+            reconcile_after_transient(Rest(), instrument=SHORT, label="L1")
+
+    def test_reconcile_cancel_race_with_filled_order_is_resolved(self) -> None:
+        from execution.orders import reconcile_after_transient
+
+        class Rest:
+            def private_get(self, method, params):
+                if method == "private/get_open_orders_by_instrument":
+                    return [{"order_id": "x1", "label": "L1"}]
+                if method == "private/get_order_state":
+                    return {"order_id": "x1", "order_state": "filled", "filled_amount": 1.0}
+                raise RuntimeError("not_open_order")
+
+        self.assertEqual(reconcile_after_transient(Rest(), instrument=SHORT, label="L1"), ["x1"])
+
+    def test_capture_failure_after_cancel_is_unknown(self) -> None:
+        """F5：撤单成功但成交量查询失败——旧实现 partial_fill=None 按零成交跳过。"""
+        from execution.orders import OrderStateUnknown, wait_for_order_fill
+
+        class Rest:
+            def private_get(self, method, params):
+                if method == "private/cancel":
+                    return {}
+                raise TransientError(method)
+
+        with self.assertRaises(OrderStateUnknown):
+            wait_for_order_fill(
+                Rest(), {"order": {"order_id": "o1", "order_state": "open"}},
+                timeout_seconds=0.0, poll_interval_seconds=0.0,
+            )
+
+    def test_cancel_and_recheck_failure_is_unknown(self) -> None:
+        from execution.orders import OrderStateUnknown, wait_for_order_fill
+
+        class Rest:
+            def private_get(self, method, params):
+                raise TransientError(method)
+
+        with self.assertRaisesRegex(OrderStateUnknown, "自动取消失败"):
+            wait_for_order_fill(
+                Rest(), {"order": {"order_id": "o1", "order_state": "open"}},
+                timeout_seconds=0.0, poll_interval_seconds=0.0,
+            )
+
+    def test_fills_by_label_filters_label_time_and_zero_fills(self) -> None:
+        from execution.orders import fills_by_label
+
+        class Rest:
+            def private_get(self, method, params):
+                return [
+                    {"order_id": "a", "label": "L1", "creation_timestamp": 2_000,
+                     "filled_amount": 0.5, "average_price": 0.05, "order_state": "cancelled"},
+                    {"order_id": "old", "label": "L1", "creation_timestamp": 500,
+                     "filled_amount": 1.0, "order_state": "filled"},
+                    {"order_id": "b", "label": "L2", "creation_timestamp": 2_000,
+                     "filled_amount": 1.0, "order_state": "filled"},
+                    {"order_id": "c", "label": "L1", "creation_timestamp": 2_000,
+                     "filled_amount": 0.0, "order_state": "cancelled"},
+                ]
+
+        fills = fills_by_label(Rest(), instrument=SHORT, label="L1", since_ms=1_000)
+        self.assertEqual([f["order_id"] for f in fills], ["a"])
+        self.assertEqual(fills[0]["filled_amount"], 0.5)
+
+    def _submit_timeout_rest(self, history, *, lookup_fails=False):
+        class Rest(_BaseRest):
+            order_history_by_instrument = history
+
+            def __init__(self) -> None:
+                self.submitted: list[str] = []
+
+            def private_get(self, method, params):
+                if method in ("private/buy", "private/sell"):
+                    self.submitted.append(params["instrument_name"])
+                    if params["instrument_name"] == SHORT:
+                        raise TransientError("read timeout")
+                    return {"order": {"order_id": "ok", "order_state": "filled",
+                                      "filled_amount": params["amount"], "average_price": 0.05}}
+                if method == "private/get_open_orders_by_instrument" and lookup_fails:
+                    raise TransientError("502")
+                return super().private_get(method, params)
+
+        return Rest()
+
+    def _now_ms(self) -> int:
+        import time
+        return int(time.time() * 1000)
+
+    def test_submit_timeout_but_filled_is_recorded_as_filled(self) -> None:
+        """F5：可成交限价提交瞬间成交、响应丢失——旧实现 SKIPPED 且不记成交。"""
+        rest = self._submit_timeout_rest([{
+            "order_id": "lost-1", "label": "test-abc", "creation_timestamp": self._now_ms(),
+            "filled_amount": 1.0, "average_price": 0.06, "order_state": "filled",
+        }])
+        plan = _plan([_order(instrument=SHORT, action="buy", reduce_only=True, phase="A")])
+        successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual((successes, failures), (1, 0))
+        self.assertEqual(plan.confirmed_order_ids, ["lost-1"])
+        self.assertTrue(plan.confirmed_orders[0]["swept_after_transient"])
+
+    def test_submit_timeout_partial_fill_is_recorded_and_trips_barrier(self) -> None:
+        rest = self._submit_timeout_rest([{
+            "order_id": "lost-1", "label": "test-abc", "creation_timestamp": self._now_ms(),
+            "filled_amount": 0.4, "average_price": 0.06, "order_state": "cancelled",
+        }])
+        plan = _plan([
+            _order(instrument=SHORT, action="buy", reduce_only=True, phase="A"),
+            _order(instrument=NEW_SHORT, action="sell", reduce_only=False, phase="D",
+                   label="test-d"),
+        ])
+        _successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual(plan.confirmed_orders[0]["filled_amount"], 0.4)
+        self.assertNotIn(NEW_SHORT, rest.submitted)
+        self.assertEqual(failures, 2)
+
+    def test_sweep_ignores_fill_already_recorded_for_same_label(self) -> None:
+        """同量反转 -1 → +1：A 买回与 B 买入同 label。B 提交超时且未落地时，
+        清扫不得把 A 的成交算成 B 的——否则 B 判 FILLED、屏障不拉下，A 也被记两次。"""
+        now = self._now_ms()
+
+        class Rest(_BaseRest):
+            def __init__(self) -> None:
+                self.order_history_by_instrument = [{
+                    "order_id": "a-1", "label": "test-abc", "creation_timestamp": now,
+                    "filled_amount": 1.0, "average_price": 0.05, "order_state": "filled",
+                }]
+                self.submitted: list[tuple[str, str]] = []
+
+            def private_get(self, method, params):
+                if method in ("private/buy", "private/sell"):
+                    self.submitted.append((params["instrument_name"], params["label"]))
+                    if len(self.submitted) == 1:
+                        return {"order": {"order_id": "a-1", "order_state": "filled",
+                                          "filled_amount": 1.0, "average_price": 0.05}}
+                    if len(self.submitted) == 2:
+                        raise TransientError("read timeout")
+                    return {"order": {"order_id": "x", "order_state": "filled",
+                                      "filled_amount": params["amount"], "average_price": 0.05}}
+                return super().private_get(method, params)
+
+        rest = Rest()
+        plan = _plan([
+            _order(instrument=SHORT, action="buy", reduce_only=True, phase="A"),
+            _order(instrument=SHORT, action="buy", reduce_only=False, phase="B"),
+            _order(instrument=NEW_SHORT, action="sell", reduce_only=False, phase="D",
+                   label="test-d"),
+        ])
+        _successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual(plan.confirmed_order_ids, ["a-1"])
+        self.assertNotIn(NEW_SHORT, [inst for inst, _label in rest.submitted])
+        self.assertGreaterEqual(failures, 1)
+
+    def test_unknown_state_aborts_round_even_for_reduce_only_leg(self) -> None:
+        """F6：查挂单失败 → ABORTED（旧实现 SKIPPED 后继续，后续腿与孤儿单并存）。"""
+        rest = self._submit_timeout_rest([], lookup_fails=True)
+        plan = _plan([
+            _order(instrument=SHORT, action="buy", reduce_only=True, phase="A"),
+            _order(instrument=HEDGE, action="buy", reduce_only=False, phase="B",
+                   label="test-b"),
+        ])
+        successes, failures = _rebalancer(rest)._execute_orders(plan)
+
+        self.assertEqual(rest.submitted, [SHORT])
+        self.assertEqual((successes, failures), (0, 1))
+        self.assertTrue(any("订单状态未知" in m for m in plan.messages))
+
+
 if __name__ == "__main__":
     unittest.main()

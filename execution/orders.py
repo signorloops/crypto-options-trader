@@ -7,6 +7,11 @@ from typing import Any
 
 TERMINAL_FAILURE_STATES = {"cancelled", "rejected"}
 
+# 提交响应丢失后按 label 清扫成交时，只认提交前这么久之内创建的订单：覆盖本地与
+# 交易所的时钟偏差（DeribitRest.assert_clock_synced 默认容忍 30s，这里留一倍余量），
+# 同时排除更早运行留下的同名订单。
+LABEL_SWEEP_SKEW_MS = 60_000
+
 
 class OrderNotConfirmed(RuntimeError):
     """Order reached a known-clean terminal state (cancelled on timeout, or after
@@ -26,12 +31,28 @@ class OrderNotConfirmed(RuntimeError):
         self.partial_fill = partial_fill
 
 
+class OrderStateUnknown(RuntimeError):
+    """订单是否仍挂着、或成交了多少，无法确认（查询 / 撤单本身失败）。
+
+    与 OrderNotConfirmed（「已干净撤单」，可安全跳过该腿）不同：这里「成交或
+    取消」契约**未**被满足，或成交量未知。调用方必须中止本轮（拉下降风险屏障），
+    落 partial，由轮末仓位核对 / 人工核对兜底（specs/tla/OrderLifecycle.tla
+    FIX 分支的 UNKNOWN，F5/F6）。旧实现把这些情形当成「无挂单」或「零成交」：
+    挂单成孤儿、成交漏记。RuntimeError 子类：未更新的 ``except RuntimeError``
+    调用方仍按硬失败处理。
+    """
+
+
 def _capture_partial_fill(rest, order_id: Any) -> dict | None:
-    """取消后 best-effort 取最终订单状态，提取已成交部分量。失败返回 None。"""
+    """撤单成功后取最终订单状态，提取已成交部分量。
+
+    查询失败抛 OrderStateUnknown：返回 None 会被调用方当成零成交跳过，
+    撤单前的部分成交就此漏记（F5）。
+    """
     try:
         st = rest.private_get("private/get_order_state", {"order_id": order_id}) or {}
-    except RuntimeError:
-        return None
+    except RuntimeError as exc:
+        raise OrderStateUnknown(f"订单 {order_id} 已撤单，但成交量查询失败: {exc}") from exc
     return {
         "order_id": str(order_id),
         "order_state": str(st.get("order_state", "")),
@@ -45,11 +66,16 @@ def _terminal_failure(order_id: Any, state: str, order: dict) -> Exception:
 
     市价单部分成交后剩余被撤 / MMP 撤单都会直接落到终态 cancelled：真实成交
     已落地（持仓已变），必须让调用方记录（审计 D4 同族），否则权利金/entry_mark
-    漏记、开仓腿还被判 ABORTED 中止整轮。零成交维持普通 RuntimeError 行为。
-    字段格式与 _capture_partial_fill 一致。
+    漏记、开仓腿还被判 ABORTED 中止整轮。字段格式与 _capture_partial_fill 一致。
+
+    零成交：cancelled 是干净终态（交易所侧撤单如 MMP、撤单竞态中先被撤），
+    「成交或取消」契约已满足，返回不带成交的 OrderNotConfirmed，调用方跳过
+    该腿而不是中止整轮；rejected 仍是普通 RuntimeError（下单被拒，按硬失败处理）。
     """
     amount = float(order.get("filled_amount", 0.0) or 0.0)
     if amount <= 0.0:
+        if state == "cancelled":
+            return OrderNotConfirmed(f"订单 {order_id} 状态为 {state}（零成交）")
         return RuntimeError(f"订单 {order_id} 状态为 {state}")
     return OrderNotConfirmed(
         f"订单 {order_id} 状态为 {state}（已部分成交 {amount:g}）",
@@ -73,8 +99,8 @@ def _try_cancel(rest, order_id: Any) -> dict | None:
     订单的 cancel 返回错误（not_open_order）。旧实现把它当作「订单可能仍挂着」
     的不可恢复错误抛出 → 该腿记为硬失败、**成交不入账**，权利金永久丢失，次日
     还会因策略状态不认识这条腿而把它买回。现撤单失败后先 get_order_state 复查：
-    已终态 → 返回订单；仍 open / 复查也失败 → 才是真正不可恢复，保留
-    「自动取消失败」RuntimeError。
+    已终态 → 返回订单；仍 open / 复查也失败 → 才是真正不可恢复，抛
+    OrderStateUnknown（「自动取消失败」）——订单可能仍挂着，调用方须中止本轮。
     """
     try:
         rest.private_get("private/cancel", {"order_id": order_id})
@@ -87,7 +113,7 @@ def _try_cancel(rest, order_id: Any) -> dict | None:
         state = str(current.get("order_state", "")).lower() if isinstance(current, dict) else ""
         if state == "filled" or state in TERMINAL_FAILURE_STATES:
             return current
-        raise RuntimeError(f"订单 {order_id} 自动取消失败: {exc}") from exc
+        raise OrderStateUnknown(f"订单 {order_id} 自动取消失败: {exc}") from exc
 
 
 def _resolved_after_cancel(order_id: Any, resolved: dict) -> dict:
@@ -105,14 +131,17 @@ def reconcile_after_transient(
     order_id: Any = None,
     label: str | None = None,
 ) -> list[str]:
-    """Best-effort reconcile after an ambiguous TransientError.
+    """Reconcile after an ambiguous TransientError on submit.
 
     A read timeout / 5xx on submit means the order may have landed without us
     capturing an order_id. Honor the 'limit orders must reach filled or cancelled'
     contract: if order_id is known, cancel it directly; otherwise scan open orders
     for the instrument and cancel any matching our deterministic order label.
 
-    Never raises — returns the order_ids it believes it cancelled.
+    Returns the order_ids it cancelled (or found already terminal). Raises
+    OrderStateUnknown when the contract cannot be established: the open-order
+    lookup failed (旧实现当成「无挂单」), or a cancel failed and the re-check
+    could not show the order is no longer live (旧实现静默吞掉) — F6.
     """
     targets: list[str] = []
     if order_id:
@@ -123,8 +152,10 @@ def reconcile_after_transient(
                 "private/get_open_orders_by_instrument",
                 {"instrument_name": instrument},
             ) or []
-        except RuntimeError:
-            open_orders = []
+        except RuntimeError as exc:
+            raise OrderStateUnknown(
+                f"{instrument} 挂单查询失败，无法确认 label={label} 的订单是否仍挂着: {exc}"
+            ) from exc
         for order in open_orders:
             if isinstance(order, dict) and order.get("label") == label and order.get("order_id"):
                 oid = str(order["order_id"])
@@ -132,12 +163,48 @@ def reconcile_after_transient(
                     targets.append(oid)
     cancelled: list[str] = []
     for oid in targets:
-        try:
-            rest.private_get("private/cancel", {"order_id": oid})
-            cancelled.append(oid)
-        except RuntimeError:
-            pass
+        _try_cancel(rest, oid)  # 撤单失败且订单仍可能挂着 → OrderStateUnknown
+        cancelled.append(oid)
     return cancelled
+
+
+def fills_by_label(
+    rest,
+    *,
+    instrument: str,
+    label: str,
+    since_ms: int,
+) -> list[dict]:
+    """按 label 取本腿在 since_ms 之后已有成交的订单（提交响应丢失后的成交清扫）。
+
+    可成交限价（ask×(1+offset)）常在提交瞬间成交：响应丢失时订单已不在挂单里，
+    reconcile_after_transient 找不到它，旧实现记零成交跳过——权利金漏记（F5）。
+    label 是确定性的（同合约 / 方向 / 数量 / 目标），since_ms 排除更早运行的同名订单。
+    查询失败抛 OrderStateUnknown。返回字段与 _capture_partial_fill 一致。
+    """
+    try:
+        history = rest.private_get(
+            "private/get_order_history_by_instrument",
+            {"instrument_name": instrument, "count": 20},
+        ) or []
+    except RuntimeError as exc:
+        raise OrderStateUnknown(f"{instrument} 订单历史查询失败，label={label} 成交未知: {exc}") from exc
+    fills: list[dict] = []
+    for order in history:
+        if not isinstance(order, dict) or order.get("label") != label:
+            continue
+        if int(order.get("creation_timestamp", 0) or 0) < since_ms:
+            continue
+        amount = float(order.get("filled_amount", 0.0) or 0.0)
+        if amount <= 0.0:
+            continue
+        fills.append({
+            "order_id": str(order.get("order_id", "")),
+            "order_state": str(order.get("order_state", "")),
+            "filled_amount": amount,
+            "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
+        })
+    return fills
 
 
 def wait_for_order_fill(
@@ -154,8 +221,8 @@ def wait_for_order_fill(
     Honors the 'filled or cancelled' contract: on timeout the order is cancelled
     then OrderNotConfirmed is raised; transient get_order_state failures are
     retried a bounded number of times and, if persistent, the order is cancelled
-    then OrderNotConfirmed is raised. Only a failed cancel raises a plain
-    RuntimeError (unrecoverable — the order may still be live).
+    then OrderNotConfirmed is raised. A failed cancel (order may still be live)
+    or a failed post-cancel fill lookup raises OrderStateUnknown.
     """
     order = (result or {}).get("order") or {}
     order_id = order.get("order_id")
