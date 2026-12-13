@@ -2118,11 +2118,13 @@ JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh                  # current 行为 F1
 - `--status`：confirmed，阶段 `cash`。这是正确的，因为 `sync_phase` 只认周 Call，日权 Call 不改变阶段。`--monitor`：交易所 MM 7.4%、压力损失 20.0%，结论“正常”。
 - 同日重跑 `--execute`：复用 12-08 已持久化的目标，没有下新单，`fills` 仍为 1 条。目标原始数量 84.87 张，量化后 84.8 张，与已有仓位相等，所以不补 0.1 张。
 - 为了在真实盘口上覆盖部分成交，`scripts/sim_exchange/scenarios.py::partial_fill` 新增一个场景：买入量 = 执行器限价内卖盘总量 + 0.5 张，要求能吃到的部分成交、剩余超时撤单、落 partial、不留挂单。账本按交易所订单历史核对，所以模拟交易所和真实 testnet 通用。`drill` 在顺序和屏障通过后会接着跑这个场景；离线场景集现在是 11/11。另外 `pyproject.toml` 增加了 `pythonpath = ["."]`：PR #2 之后用 `uv run pytest` 入口跑时，`tests/test_sim_exchange.py` 导入 `scripts` 会失败，CI 用 `python -m pytest`，没有暴露这个问题。
-- 尚未覆盖：
-  - 真实 testnet 上的部分成交场景：`drill` 要求账户空仓，而当前账户持有策略开的 84.8 张 Call，这批仓位要留着做跨日测试。
-  - 持仓跨日交割后的次日决策。
-
-  两项都安排在 12-10：08:00 UTC 交割后先跑 `cot-testnet drill`，09:00 之后再跑 `--execute` / `--monitor`。
+- 2026-12-13 跨日闭环补测（12:14–12:19 UTC，已过 12-10 08:00 UTC 交割与当日 09:00 UTC 运行时刻守卫）：
+  - `check` 确认账户已自然交割回空仓（BTC 权益 101.8248，非零仓位 0，挂单 0）；12-10 Deribit 交割价 48492.64 < 49000，`BTC-10DEC26-49000-C` OTM 作废。
+  - 跨日前 `--monitor` 退出码 2（仅报「今日（2026-12-13）尚无成功决策：最近一次 2026-12-08」，`positions_match` 正确忽略已到期腿，交易所 MM 0.0%）；**观察（未改）**：`evaluate_monitor` 计算压力损失时直接遍历 `live_state.strategy.shorts`，未过滤已过交割时刻的腿，账户已空仓时仍显示压力损失 19.6%。
+  - 空仓下连跑两轮 `cot-testnet drill` 均 3/3 通过并自动清回空仓（下单顺序 A → Perp 平仓 → B → Perp 开仓 → C → D、降风险屏障 C/D 零提交落 partial）：首轮 `partial_fill` 因 4 个候选合约当时卖盘深度 > 50 张而跳过；次轮选中 `BTC-16DEC26-46500-P` 下买单 50.4 张（`order_id 130982288850`），15 秒等待期内被 testnet 做市补满全成（`rc=0` / `confirmed`，`check_books_by_history` 账本与订单历史一致，平仓 `order_id 130982296830` 回到空仓），记 note「等待期间盘口被补满，全部成交，未形成部分成交」。
+  - 12:18 UTC `--plan` / `--execute`：走 committed strategy 单日决策（P0-5），按 12-10 交割价 48492.64 结算旧腿，regime `normal`，卖 101.7 张 `BTC-18DEC26-50000-C`（周权，DTE 5，量化自 101.74 张）限价 0.0100，约 1.4 秒全成（`order_id 130982385736`，1 笔 101.7 张，VWAP 0.01050000，手续费 0.03051000，与交易所 `get_user_trades_by_instrument` 一致）。`execution_state.json` 状态 `confirmed`，阶段切为 `short_call`（周 Call），`fills` 累计 2 条，`gross_option_cashflow_btc` 与 `strategy.premium.balance_btc` 均为 2.026100368，`entry_mark` 记成交均价 0.0105。
+  - `--status` 正常、`--monitor` 退出码 0（交易所 MM 8.7%、压力损失 34.3%，“正常”）；同日重跑 `--execute` 复用 12-13 目标、无新单、`fills` 仍为 2 条。
+- 仍未在真实 testnet 触发：真实盘口上的「部分成交 → 超时撤单 → partial」（`+0.5` 张超出量在 15 秒窗口内被 testnet 做市补满；该路径在离线 / 模拟交易所 11/11 场景已覆盖）；以及 ITM 行权转空头 Perp 的真实跨日路径（12-10 合约 OTM 到期）。
 
 遗留 / 有意未做：
 - `LATE_LANDING`（提交请求在网关排队、客户端超时后才进撮合）客户端对账无法消除（label 不是幂等键），依赖轮末挂单检查与 `--monitor`；
