@@ -149,7 +149,7 @@ JAVA=/path/to/java TLA2TOOLS=/path/to/tla2tools.jar specs/tla/run_tlc.sh      # 
 JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh -v                                  # 附反例轨迹
 ```
 
-期望输出：`current` 对应 F1–F6 的行为 FAIL（含 `BTC_*` 场景与 `ANY, btc wheel`）；全部 `fixed` 行为 PASS；`fixed / late landing` FAIL（剩余风险）；`AtomicSave macOS` FAIL。整套在 M 系列 Mac 上约 30 秒。
+期望输出：`current` 对应 F1–F6 的行为 FAIL（含 `BTC_*` 场景与 `ANY, btc wheel`）；`current / FilledIsTrue` 与全部 `fixed` / `AtomicSave` 行为 PASS；`fixed / late landing` FAIL（剩余风险）；`AtomicSave macOS` FAIL。脚本逐项断言结果与期望一致（不符或出现 `ERROR` 时退出码 1），已接入 CI（`.github/workflows/ci.yml` `tla` job，固定 `v1.7.4` 并校验 SHA-256）。整套在 M 系列 Mac 上约 30 秒。
 
 ## 5. 抽象的边界
 

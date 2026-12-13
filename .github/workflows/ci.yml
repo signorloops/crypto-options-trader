@@ -42,3 +42,38 @@ jobs:
           /tmp/wheelvenv/bin/pip install --quiet dist/*.whl
           /tmp/wheelvenv/bin/cot --help
           /tmp/wheelvenv/bin/python -c "import execution.live_state, data.cache"
+
+  tla:
+    runs-on: ubuntu-latest
+    env:
+      # 固定不可变正式版 v1.7.4（TLC 2.19）；v1.8.0 为滚动预发布，asset 哈希会随上游重建变化
+      TLA2TOOLS_VERSION: v1.7.4
+      TLA2TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+      TLA2TOOLS_PATH: /tmp/tla2tools-v1.7.4.jar
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache tla2tools.jar
+        id: tla-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TLA2TOOLS_PATH }}
+          key: tla2tools-${{ env.TLA2TOOLS_VERSION }}-${{ env.TLA2TOOLS_SHA256 }}
+
+      - name: Download and verify tla2tools.jar
+        run: |
+          if [ ! -f "$TLA2TOOLS_PATH" ]; then
+            curl -fsSL \
+              "https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar" \
+              -o "$TLA2TOOLS_PATH"
+          fi
+          echo "${TLA2TOOLS_SHA256}  ${TLA2TOOLS_PATH}" | sha256sum -c -
+
+      - name: Run TLA+ model checks
+        run: TLA2TOOLS="$TLA2TOOLS_PATH" specs/tla/run_tlc.sh
