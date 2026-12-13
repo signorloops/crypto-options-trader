@@ -20,12 +20,24 @@ perp（持有的 USD）在崩盘中的盈利覆盖同名义 Put，在暴涨中�
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from math import exp, sqrt
+from typing import Any
 
 from config.schema import DEFAULTS, section_default
-from models.option_math import expiry_date, option_payoff_btc
+from models.instruments import PERP_COL
+from models.option_math import (
+    black_scholes_delta,
+    black_scholes_price_btc,
+    coerce_utc,
+    expiry_date,
+    expiry_timestamp_utc,
+    hours_to_expiry,
+    is_settled,
+    option_payoff_btc,
+    parse_option_symbol,
+)
 from models.perp import InversePerpSpec, btc_exposure_from_contracts, perp_pnl_btc
 from models.symbols import OptionQuote
 
@@ -337,6 +349,80 @@ def _perp_mm(contracts: float, spot: float, spec: InversePerpSpec, mc: MarginCon
 class ShortLegRef:
     quote: OptionQuote
     contracts: float
+
+
+def stress_legs_from_positions(
+    positions: Mapping[str, float],
+    *,
+    spot: float,
+    now: Any,
+    mc: MarginConfig | None = None,
+    quotes: Mapping[str, OptionQuote] | None = None,
+) -> tuple[list[ShortLegRef], float, OptionQuote | None, float, list[tuple[OptionQuote, float]]]:
+    """由交易所实际仓位构造压力损失估算腿（无 strategy 上下文时兜底，如 --adopt-state 当天）。
+
+    - 已过交割时刻（08:00 UTC）的期权自动忽略，与 committed strategy 路径一致；
+    - 优先使用 quotes 中提供的实时 OptionQuote；否则按合约名解析 strike/expiry/type，
+      用 stress_vol_floor 经 Black-Scholes 合成保守估值与 delta；
+    - 多头期权按「长到期 Put 优先作 tail，其余全进 extra_longs」拆出，支持同向多条保护翼。
+    """
+    mc = mc or MarginConfig()
+    now_utc = coerce_utc(now)
+    shorts: list[ShortLegRef] = []
+    longs: list[tuple[OptionQuote, float]] = []
+    perp_contracts = 0.0
+
+    for sym, raw_qty in sorted(positions.items()):
+        qty = float(raw_qty)
+        if abs(qty) <= 1e-9:
+            continue
+        if sym == PERP_COL:
+            perp_contracts += qty
+            continue
+
+        quote = quotes.get(sym) if quotes is not None else None
+        if quote is not None:
+            if is_settled(quote.expiration_utc, now_utc):
+                continue
+        else:
+            parsed = parse_option_symbol(sym)
+            if parsed is None:
+                logger.warning("无法解析期权合约 %s，跳过压力损失估算", sym)
+                continue
+            if is_settled(parsed.expiry_str, now_utc):
+                continue
+            exp_utc = expiry_timestamp_utc(parsed.expiry_str)
+            t_years = max(hours_to_expiry(exp_utc, now_utc), 0.0) / (365.0 * 24.0)
+            iv = mc.stress_vol_floor
+            mark = black_scholes_price_btc(spot, parsed.strike, t_years, iv, parsed.option_type)
+            delta = black_scholes_delta(spot, parsed.strike, t_years, iv, parsed.option_type)
+            quote = OptionQuote(
+                raw_symbol=sym,
+                underlying=parsed.underlying,
+                expiry_str=parsed.expiry_str,
+                strike=parsed.strike,
+                option_type=parsed.option_type,
+                mark_price=mark,
+                mark_iv=iv,
+                delta=delta,
+                index_price=spot,
+                timestamp=now_utc,
+                expiration_timestamp=exp_utc,
+            )
+
+        if qty < 0:
+            shorts.append(ShortLegRef(quote=quote, contracts=abs(qty)))
+        else:
+            longs.append((quote, qty))
+
+    if not longs:
+        return shorts, perp_contracts, None, 0.0, []
+
+    put_indices = [i for i, (q, _c) in enumerate(longs) if q.option_type == "P"]
+    primary_idx = max(put_indices, key=lambda i: (longs[i][0].expiry_str, longs[i][1])) if put_indices else 0
+    tail, tail_contracts = longs[primary_idx]
+    extra_longs = [item for i, item in enumerate(longs) if i != primary_idx]
+    return shorts, perp_contracts, tail, tail_contracts, extra_longs
 
 
 def estimate_span_lite_mm(

@@ -117,8 +117,46 @@ class MarginGateTwoChecksTest(unittest.TestCase):
         cfg = {"margin": {"new_risk_limit_calm": new_risk, "emergency_reduce_limit": emergency}}
         self.assertTrue(self._allowed(cfg, api_mm=0.05, contracts=0.2))
 
-    def test_no_strategy_checks_exchange_mm_only(self) -> None:
-        """无 strategy 上下文：只有交易所 MM 可校验（压力损失需要短腿 quote）。"""
+    def test_no_strategy_with_spot_estimates_stress_from_positions(self) -> None:
+        """无 strategy 上下文（如 --adopt-state 当天）但 spot 可用：仍须按目标仓位估算压力损失。"""
+        import pandas as pd
+
+        rebalancer = _Rebalancer(api_mm=0.05)
+        now = pd.Timestamp("2026-07-24 09:00", tz="UTC")
+        # 交易所 MM 很低（0.05 <= 0.10），但 1 张裸卖 Put 压力损失远超 0.10 预算 → 拒绝
+        blocked = _projected_margin_allowed(
+            {"margin": {"new_risk_limit_calm": 0.10, "emergency_reduce_limit": 0.10, "exchange_mm_limit": 0.50}},
+            execute=True,
+            rebalancer=rebalancer,
+            perp=_Perp(),
+            summary=_SUMMARY,
+            target={"BTC-20260731-90000-P": -1.0},
+            current={},
+            regime="normal",
+            strategy=None,
+            spot=100_000.0,
+            now=now,
+        )
+        self.assertFalse(blocked)
+
+        # 预算宽松时放行
+        allowed = _projected_margin_allowed(
+            {"margin": {"new_risk_limit_calm": 5.0, "emergency_reduce_limit": 5.0, "exchange_mm_limit": 0.50}},
+            execute=True,
+            rebalancer=rebalancer,
+            perp=_Perp(),
+            summary=_SUMMARY,
+            target={"BTC-20260731-90000-P": -1.0},
+            current={},
+            regime="normal",
+            strategy=None,
+            spot=100_000.0,
+            now=now,
+        )
+        self.assertTrue(allowed)
+
+    def test_no_spot_checks_exchange_mm_only(self) -> None:
+        """无 spot 时无法估算现货压力损失，只校验交易所 MM。"""
         rebalancer = _Rebalancer(api_mm=0.05)
         with patch("run_trade.margin_gate.portfolio_risk_btc") as risk:
             allowed = _projected_margin_allowed(
@@ -131,7 +169,7 @@ class MarginGateTwoChecksTest(unittest.TestCase):
                 current={},
                 regime="normal",
                 strategy=None,
-                spot=100_000.0,
+                spot=None,
             )
             risk.assert_not_called()
         self.assertTrue(allowed)

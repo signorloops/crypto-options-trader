@@ -206,6 +206,153 @@ class MonitorTest(unittest.TestCase):
         stress_plain = [line for line in r_plain.info if "压力损失" in line]
         self.assertEqual(stress_expired, stress_plain)
 
+    def test_adopt_state_empty_strategy_estimates_stress_from_actual_positions(self) -> None:
+        """--adopt-state 当天 strategy 为空时，仍须按交易所实际仓位估算压力损失并触发紧急线。"""
+        adopted_small = LiveExecutionState(
+            decision_date="2026-12-10",
+            status="confirmed",
+            desired_positions={SYM: -0.3},
+            actual_positions={SYM: -0.3},
+            phase="adopted",
+            strategy=None,
+        )
+        healthy = self._eval(live_state=adopted_small, actual={SYM: -0.3}, spot=100_000.0)
+        self.assertEqual(healthy.alerts, [], healthy.alerts)
+        self.assertTrue(
+            any("压力损失（按交易所仓位估算）" in line and "0.000000 BTC" not in line for line in healthy.info),
+            healthy.info,
+        )
+
+        # 交易所 MM 很低（5%）但崩盘后短腿压力损失越过 75% 紧急减仓线 → 必须告警
+        adopted_heavy = LiveExecutionState(
+            decision_date="2026-12-10",
+            status="confirmed",
+            desired_positions={SYM: -1.0},
+            actual_positions={SYM: -1.0},
+            phase="adopted",
+            strategy=None,
+        )
+        breached = self._eval(
+            live_state=adopted_heavy,
+            actual={SYM: -1.0},
+            summary={"equity": 1.0, "maintenance_margin": 0.05},
+            spot=60_000.0,
+        )
+        self.assertEqual(breached.exit_code, ALERT_EXIT_CODE)
+        self.assertTrue(any("紧急减仓线" in a for a in breached.alerts), breached.alerts)
+
+    def test_adopt_state_stress_respects_wings_perp_and_settled_options(self) -> None:
+        """无 strategy 时按实仓估算压力：计入保护翼抵扣、Perp 敞口，并剔除已交割合约。"""
+        from models.instruments import PERP_COL
+
+        wing_sym = "BTC-261225-75000-P"
+        adopted_naked = LiveExecutionState(
+            decision_date="2026-12-10", status="confirmed",
+            desired_positions={SYM: -1.0}, actual_positions={SYM: -1.0},
+            phase="adopted", strategy=None,
+        )
+        adopted_hedged = LiveExecutionState(
+            decision_date="2026-12-10", status="confirmed",
+            desired_positions={SYM: -1.0, wing_sym: 1.0},
+            actual_positions={SYM: -1.0, wing_sym: 1.0},
+            phase="adopted", strategy=None,
+        )
+        r_naked = self._eval(live_state=adopted_naked, actual={SYM: -1.0}, spot=80_000.0)
+        r_hedged = self._eval(live_state=adopted_hedged, actual={SYM: -1.0, wing_sym: 1.0}, spot=80_000.0)
+
+        def _extract_stress_btc(report) -> float:
+            for line in report.info:
+                if "压力损失" in line:
+                    # "... 0.123456 BTC = ..."
+                    return float(line.split(" BTC")[0].split()[-1])
+            raise AssertionError(f"missing stress line in {report.info}")
+
+        self.assertLess(_extract_stress_btc(r_hedged), _extract_stress_btc(r_naked))
+
+        # 多头 Perp（崩盘亏损）在无 strategy 时也能触发压力损失估算与告警
+        adopted_perp = LiveExecutionState(
+            decision_date="2026-12-10", status="confirmed",
+            desired_positions={PERP_COL: 20_000.0},
+            actual_positions={PERP_COL: 20_000.0},
+            phase="adopted", strategy=None,
+        )
+        r_perp = self._eval(live_state=adopted_perp, actual={PERP_COL: 20_000.0}, spot=100_000.0)
+        self.assertGreater(_extract_stress_btc(r_perp), 0.0)
+        self.assertTrue(any("紧急减仓线" in a for a in r_perp.alerts), r_perp.alerts)
+
+        # 已过交割时刻的合约不计压力损失
+        r_settled = self._eval(
+            live_state=LiveExecutionState(
+                decision_date="2026-12-18", status="confirmed",
+                desired_positions={SYM: -1.0}, actual_positions={SYM: -1.0},
+                phase="adopted", strategy=None,
+            ),
+            actual={SYM: -1.0},
+            summary={"equity": 1.0, "maintenance_margin": 0.0},
+            spot=60_000.0,
+            now=pd.Timestamp("2026-12-18 08:00", tz="UTC"),
+        )
+        self.assertEqual(_extract_stress_btc(r_settled), 0.0)
+
+    def test_no_local_state_with_dangerous_positions_also_alerts_stress(self) -> None:
+        """无本地状态且交易所存在高风险仓位时，同时提示 adopt-state 与压力损失超紧急线。"""
+        report = self._eval(live_state=None, actual={SYM: -1.0}, spot=60_000.0)
+        self.assertTrue(any("adopt-state" in a for a in report.alerts), report.alerts)
+        self.assertTrue(any("紧急减仓线" in a for a in report.alerts), report.alerts)
+
+    def test_run_monitor_fetches_live_ticker_when_strategy_empty_and_falls_back(self) -> None:
+        """run_monitor 在 strategy 为空时优先拉取 ticker 估值，ticker 失败则无缝回退 BS 估算。"""
+        from unittest.mock import MagicMock, patch
+
+        from run_trade.monitor import run_monitor
+
+        adopted = LiveExecutionState(
+            decision_date="2026-12-10", status="confirmed",
+            desired_positions={SYM: -1.0}, actual_positions={SYM: -1.0},
+            phase="adopted", strategy=None,
+        )
+        fake_rebalancer = MagicMock()
+        fake_rebalancer.get_account_summary.return_value = {"equity": 1.0, "maintenance_margin": 0.05}
+        fake_rebalancer.get_open_orders.return_value = []
+        fake_rebalancer.rest.private_get.return_value = []
+        fake_perp = MagicMock()
+        fake_perp.symbol = "BTC-PERPETUAL"
+
+        def public_get_ok(method, params):
+            if method == "public/get_index_price":
+                return {"index_price": 60_000.0}
+            if method == "public/ticker":
+                return {"mark_price": 0.55, "mark_iv": 95.0, "greeks": {"delta": -0.85}, "index_price": 60_000.0}
+            return {}
+
+        fake_rebalancer.rest.public_get.side_effect = public_get_ok
+        with (
+            patch("deribit.executor.OptionsRebalancer", return_value=fake_rebalancer),
+            patch("deribit.perp.PerpExecutor", return_value=fake_perp),
+            patch("run_trade.session._actual_positions", return_value={SYM: -1.0}),
+            patch("execution.lock.live_execution_lock_age", return_value=None),
+            patch("run_trade.monitor.LiveExecutionState.load", return_value=adopted),
+        ):
+            rc_live = run_monitor(self.cfg, now=NOW)
+        self.assertEqual(rc_live, ALERT_EXIT_CODE)
+
+        # ticker 报错时仍回退 BS 估算并告警，不崩溃
+        def public_get_ticker_fail(method, params):
+            if method == "public/get_index_price":
+                return {"index_price": 60_000.0}
+            raise RuntimeError("ticker unavailable")
+
+        fake_rebalancer.rest.public_get.side_effect = public_get_ticker_fail
+        with (
+            patch("deribit.executor.OptionsRebalancer", return_value=fake_rebalancer),
+            patch("deribit.perp.PerpExecutor", return_value=fake_perp),
+            patch("run_trade.session._actual_positions", return_value={SYM: -1.0}),
+            patch("execution.lock.live_execution_lock_age", return_value=None),
+            patch("run_trade.monitor.LiveExecutionState.load", return_value=adopted),
+        ):
+            rc_fallback = run_monitor(self.cfg, now=NOW)
+        self.assertEqual(rc_fallback, ALERT_EXIT_CODE)
+
 
 class _FakeResp:
     def __init__(self, status_code: int = 200, body: dict | None = None):

@@ -10,6 +10,8 @@ import json
 import logging
 import sys
 
+import pandas as pd
+
 from config.loader import load_config
 from config.logging_setup import log_setup
 from config.paths import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs
@@ -22,7 +24,7 @@ from execution.live_state import LiveExecutionState
 from execution.lock import live_execution_lock
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
-from models.margin import ShortLegRef, margin_config_from_dict
+from models.margin import ShortLegRef, margin_config_from_dict, stress_legs_from_positions
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from run_trade.executor import run_strategy
 from run_trade.monitor import run_monitor
@@ -113,7 +115,7 @@ def show_account(cfg: dict) -> None:
         last_pos = {}
     if last_pos:
         # 已提交目标组合的两类风险数字分别展示（量纲不同，不合成，见 PortfolioRisk）。
-        # 压力损失需要 strategy 上下文（短腿 quote / wings），无 live state 时只展示交易所 MM。
+        # 无 strategy 上下文（如 --adopt-state 当天）时由目标仓位估算压力损失。
         mc = margin_config_from_dict(cfg)
         try:
             spot_hint = float(perp._limit_price("buy", 0.0) or 0.0)
@@ -124,6 +126,10 @@ def show_account(cfg: dict) -> None:
             st, wings = strategy_from_dict(live_state.strategy)
             shorts = [ShortLegRef(leg.quote, leg.contracts) for leg in st.shorts]
             tail, tail_qty, extra = _primary_wing(wings)
+        elif spot_hint > 0:
+            shorts, _, tail, tail_qty, extra = stress_legs_from_positions(
+                last_pos, spot=spot_hint, now=pd.Timestamp.now(tz="UTC"), mc=mc,
+            )
         risk = portfolio_risk_btc(
             shorts, last_pos, spot=spot_hint,
             tail=tail, tail_contracts=tail_qty, extra_longs=extra,

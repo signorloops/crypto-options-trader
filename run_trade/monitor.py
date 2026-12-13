@@ -21,15 +21,30 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import pandas as pd
 
 from execution.live_state import LiveExecutionState, positions_match
 from execution.strategy_state import strategy_from_dict
-from models.margin import ShortLegRef, estimate_portfolio_mm, margin_config_from_dict
-from models.option_math import DEFAULT_DECISION_HOUR_UTC, is_settled
+from models.instruments import PERP_COL
+from models.margin import (
+    MarginConfig,
+    ShortLegRef,
+    estimate_portfolio_mm,
+    margin_config_from_dict,
+    stress_legs_from_positions,
+)
+from models.option_math import (
+    DEFAULT_DECISION_HOUR_UTC,
+    coerce_utc,
+    expiry_timestamp_utc,
+    is_settled,
+    parse_option_symbol,
+)
 from models.perp import get_perp_spec, get_perp_symbol
+from models.symbols import OptionQuote
 from strategy.tail_engine.state import _primary_wing
 
 logger = logging.getLogger(__name__)
@@ -49,6 +64,66 @@ class MonitorReport:
         return ALERT_EXIT_CODE if self.alerts else 0
 
 
+def _record_stress_loss(
+    report: MonitorReport,
+    cfg: dict,
+    *,
+    mc: MarginConfig,
+    equity: float,
+    spot: float,
+    actual: dict[str, float],
+    live_state: LiveExecutionState | None,
+    now: pd.Timestamp,
+    quotes: Mapping[str, OptionQuote] | None = None,
+) -> None:
+    if spot <= 0:
+        return
+    if live_state is not None and live_state.strategy:
+        st, wings = strategy_from_dict(live_state.strategy)
+        # 过滤已过交割时刻（08:00 UTC）的旧腿，避免跨日空仓时仍按已交割仓位计压力损失
+        active_shorts = [
+            ShortLegRef(leg.quote, leg.contracts)
+            for leg in st.shorts
+            if not is_settled(leg.quote.expiration_utc, now)
+        ]
+        active_wings = {
+            side: (quote, qty)
+            for side, (quote, qty) in wings.items()
+            if not is_settled(quote.expiration_utc, now)
+        }
+        tail, tail_qty, extra = _primary_wing(active_wings)
+        perp_contracts = st.perp_contracts
+        label = "压力损失"
+    elif actual or live_state is not None:
+        # --adopt-state 当天或无本地状态时 strategy 为空：基于交易所实际仓位估算压力损失
+        active_shorts, perp_contracts, tail, tail_qty, extra = stress_legs_from_positions(
+            actual, spot=spot, now=now, mc=mc, quotes=quotes,
+        )
+        label = "压力损失（按交易所仓位估算）"
+    else:
+        return
+
+    stress = estimate_portfolio_mm(
+        active_shorts,
+        spot=spot,
+        perp_contracts=perp_contracts,
+        tail=tail,
+        tail_contracts=tail_qty,
+        extra_longs=extra,
+        spec=get_perp_spec(get_perp_symbol(cfg), cfg),
+        mc=mc,
+    )
+    stress_pct = stress / equity
+    report.info.append(
+        f"{label} {stress:.6f} BTC = {stress_pct:.1%} 权益"
+        f"（新开上限 {mc.new_risk_limit_calm:.0%} / 紧急 {mc.emergency_reduce_limit:.0%}）"
+    )
+    if stress_pct > mc.emergency_reduce_limit:
+        report.alerts.append(
+            f"{label} {stress_pct:.1%} 超紧急减仓线 {mc.emergency_reduce_limit:.0%}"
+        )
+
+
 def evaluate_monitor(
     cfg: dict,
     *,
@@ -59,6 +134,7 @@ def evaluate_monitor(
     open_orders: int,
     now: pd.Timestamp,
     execution_running_seconds: float | None = None,
+    quotes: Mapping[str, OptionQuote] | None = None,
 ) -> MonitorReport:
     """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。
 
@@ -97,6 +173,10 @@ def evaluate_monitor(
     if live_state is None:
         if actual:
             transient("账户有仓位但无本地实盘状态（需 --adopt-state）")
+            _record_stress_loss(
+                report, cfg, mc=mc, equity=equity, spot=spot,
+                actual=actual, live_state=None, now=now, quotes=quotes,
+            )
         return report
 
     if live_state.status != "confirmed":
@@ -118,36 +198,58 @@ def evaluate_monitor(
             f"今日（{today.date()}）尚无成功决策：最近一次 {live_state.decision_date or '无'}（cron 漏跑？）"
         )
 
-    if live_state.strategy and spot > 0:
-        st, wings = strategy_from_dict(live_state.strategy)
-        # 过滤已过交割时刻（08:00 UTC）的旧腿，避免跨日空仓时仍按已交割仓位计压力损失
-        active_shorts = [
-            ShortLegRef(leg.quote, leg.contracts)
-            for leg in st.shorts
-            if not is_settled(leg.quote.expiration_utc, now)
-        ]
-        active_wings = {
-            side: (quote, qty)
-            for side, (quote, qty) in wings.items()
-            if not is_settled(quote.expiration_utc, now)
-        }
-        tail, tail_qty, extra = _primary_wing(active_wings)
-        stress = estimate_portfolio_mm(
-            active_shorts,
-            spot=spot, perp_contracts=st.perp_contracts,
-            tail=tail, tail_contracts=tail_qty, extra_longs=extra,
-            spec=get_perp_spec(get_perp_symbol(cfg), cfg), mc=mc,
-        )
-        stress_pct = stress / equity
-        report.info.append(
-            f"压力损失 {stress:.6f} BTC = {stress_pct:.1%} 权益"
-            f"（新开上限 {mc.new_risk_limit_calm:.0%} / 紧急 {mc.emergency_reduce_limit:.0%}）"
-        )
-        if stress_pct > mc.emergency_reduce_limit:
-            report.alerts.append(
-                f"压力损失 {stress_pct:.1%} 超紧急减仓线 {mc.emergency_reduce_limit:.0%}"
-            )
+    _record_stress_loss(
+        report, cfg, mc=mc, equity=equity, spot=spot,
+        actual=actual, live_state=live_state, now=now, quotes=quotes,
+    )
     return report
+
+
+def _fetch_position_quotes(
+    rest,
+    actual: Mapping[str, float],
+    *,
+    spot: float,
+    now: pd.Timestamp,
+) -> dict[str, OptionQuote]:
+    """strategy 为空时，尽力拉取交易所已持仓期权的实时 ticker 供压力损失估算。"""
+    from deribit.option_chain import _f, _normalize_iv
+
+    now_utc = coerce_utc(now)
+    quotes: dict[str, OptionQuote] = {}
+    for sym, qty in sorted(actual.items()):
+        if sym == PERP_COL or abs(float(qty)) <= 1e-9:
+            continue
+        parsed = parse_option_symbol(sym)
+        if parsed is None or is_settled(parsed.expiry_str, now_utc):
+            continue
+        try:
+            ticker = rest.public_get("public/ticker", {"instrument_name": sym}) or {}
+        except Exception:
+            continue
+        if not isinstance(ticker, dict):
+            continue
+        mark_price = _f(ticker.get("mark_price"))
+        mark_iv = _normalize_iv(_f(ticker.get("mark_iv")))
+        if mark_price is None and mark_iv is None:
+            continue
+        greeks = ticker.get("greeks") or {}
+        quotes[sym] = OptionQuote(
+            raw_symbol=sym,
+            underlying=parsed.underlying,
+            expiry_str=parsed.expiry_str,
+            strike=parsed.strike,
+            option_type=parsed.option_type,
+            bid_price=_f(ticker.get("best_bid_price")),
+            ask_price=_f(ticker.get("best_ask_price")),
+            mark_price=mark_price,
+            mark_iv=mark_iv,
+            delta=_f(greeks.get("delta")),
+            index_price=_f(ticker.get("index_price")) or spot,
+            timestamp=now_utc,
+            expiration_timestamp=expiry_timestamp_utc(parsed.expiry_str),
+        )
+    return quotes
 
 
 def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
@@ -172,9 +274,16 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     ) or []
     open_orders = len(rebalancer.get_open_orders() or []) + len(perp_orders)
 
+    live_state = LiveExecutionState.load()
+    quotes = (
+        _fetch_position_quotes(rebalancer.rest, actual, spot=spot, now=now)
+        if (live_state is None or not live_state.strategy) and actual and spot > 0
+        else None
+    )
     report = evaluate_monitor(
-        cfg, summary=summary, actual=actual, live_state=LiveExecutionState.load(),
+        cfg, summary=summary, actual=actual, live_state=live_state,
         spot=spot, open_orders=open_orders, now=now, execution_running_seconds=running,
+        quotes=quotes,
     )
     for line in report.info:
         logger.info(f"[monitor] {line}")

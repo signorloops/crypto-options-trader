@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import logging
 
+import pandas as pd
+
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import PortfolioRisk, portfolio_risk_btc, simulate_portfolio_mm
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
-from models.margin import ShortLegRef, margin_config_from_dict
+from models.margin import ShortLegRef, margin_config_from_dict, stress_legs_from_positions
 from strategy.tail_engine.state import _primary_wing
 
 logger = logging.getLogger(__name__)
@@ -35,22 +37,37 @@ def _target_risk(
     target: dict[str, float],
     strategy: dict | None,
     spot: float | None,
+    now: pd.Timestamp | None = None,
 ) -> PortfolioRisk:
-    """目标组合的压力损失（有 strategy 上下文时）+ 交易所 MM。"""
-    if not strategy or spot is None:
+    """目标组合的压力损失 + 交易所 MM。
+
+    有 strategy 时沿用已序列化腿；strategy 为空（如 --adopt-state 当天）但 spot 可用时，
+    按目标仓位合约解析并用 stress_vol_floor 估算压力损失，不再只靠交易所 MM 护航。
+    """
+    if spot is None or float(spot) <= 0:
         exchange = simulate_portfolio_mm(rebalancer.rest, rebalancer.currency, target, spec=perp.spec)
         return PortfolioRisk(stress_btc=0.0, exchange_mm_btc=exchange)
-    st, wings = strategy_from_dict(strategy)
-    tail, tail_contracts, extra = _primary_wing(wings)
+    mc = margin_config_from_dict(cfg)
+    if strategy:
+        st, wings = strategy_from_dict(strategy)
+        shorts = [ShortLegRef(quote=leg.quote, contracts=leg.contracts) for leg in st.shorts]
+        tail, tail_contracts, extra = _primary_wing(wings)
+    else:
+        shorts, _, tail, tail_contracts, extra = stress_legs_from_positions(
+            target,
+            spot=float(spot),
+            now=pd.Timestamp.now(tz="UTC") if now is None else now,
+            mc=mc,
+        )
     return portfolio_risk_btc(
-        [ShortLegRef(quote=leg.quote, contracts=leg.contracts) for leg in st.shorts],
+        shorts,
         target,
         spot=float(spot),
         tail=tail,
         tail_contracts=tail_contracts,
         extra_longs=extra,
         spec=perp.spec,
-        mc=margin_config_from_dict(cfg),
+        mc=mc,
         rest=rebalancer.rest,
         currency=rebalancer.currency,
     )
@@ -91,6 +108,7 @@ def _projected_margin_allowed(
     regime: str,
     strategy: dict | None = None,
     spot: float | None = None,
+    now: pd.Timestamp | None = None,
 ) -> bool:
     """下单前闸门：压力损失预算 + 交易所保证金可行性，见模块 docstring。"""
     if summary is None:
@@ -103,7 +121,9 @@ def _projected_margin_allowed(
         logger.warning(f"警告: {message}")
         return True
 
-    risk = _target_risk(cfg, rebalancer=rebalancer, perp=perp, target=target, strategy=strategy, spot=spot)
+    risk = _target_risk(
+        cfg, rebalancer=rebalancer, perp=perp, target=target, strategy=strategy, spot=spot, now=now,
+    )
     if risk.exchange_mm_btc is None:
         return _fail_closed("无法取得 Deribit 目标组合 projected maintenance margin")
     # 非空组合却返回 <=0：API 异常（rate-limit 截断 / simulated_positions 未识别 / 接口 bug），
