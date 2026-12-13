@@ -28,7 +28,7 @@ import pandas as pd
 from execution.live_state import LiveExecutionState, positions_match
 from execution.strategy_state import strategy_from_dict
 from models.margin import ShortLegRef, estimate_portfolio_mm, margin_config_from_dict
-from models.option_math import DEFAULT_DECISION_HOUR_UTC
+from models.option_math import DEFAULT_DECISION_HOUR_UTC, is_settled
 from models.perp import get_perp_spec, get_perp_symbol
 from strategy.tail_engine.state import _primary_wing
 
@@ -120,9 +120,20 @@ def evaluate_monitor(
 
     if live_state.strategy and spot > 0:
         st, wings = strategy_from_dict(live_state.strategy)
-        tail, tail_qty, extra = _primary_wing(wings)
+        # 过滤已过交割时刻（08:00 UTC）的旧腿，避免跨日空仓时仍按已交割仓位计压力损失
+        active_shorts = [
+            ShortLegRef(leg.quote, leg.contracts)
+            for leg in st.shorts
+            if not is_settled(leg.quote.expiration_utc, now)
+        ]
+        active_wings = {
+            side: (quote, qty)
+            for side, (quote, qty) in wings.items()
+            if not is_settled(quote.expiration_utc, now)
+        }
+        tail, tail_qty, extra = _primary_wing(active_wings)
         stress = estimate_portfolio_mm(
-            [ShortLegRef(leg.quote, leg.contracts) for leg in st.shorts],
+            active_shorts,
             spot=spot, perp_contracts=st.perp_contracts,
             tail=tail, tail_contracts=tail_qty, extra_longs=extra,
             spec=get_perp_spec(get_perp_symbol(cfg), cfg), mc=mc,
