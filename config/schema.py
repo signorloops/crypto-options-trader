@@ -180,6 +180,13 @@ SCHEMA: dict[str, dict[str, str]] = {
         "param_grid": "grid",
         "objective": "choice:sharpe_btc,cagr_btc,total_return_btc,calmar_btc",
     },
+    "monitor": {
+        "webhook_url": "str",
+        "webhook_format": "choice:auto,generic,feishu,telegram",
+        "webhook_timeout_seconds": "positive",
+        "telegram_chat_id": "str",
+        "feishu_secret": "str",
+    },
 }
 
 REQUIRED_SECTIONS = set(SCHEMA)
@@ -315,6 +322,13 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "step_days": 20,
         "param_grid": {},
         "objective": "sharpe_btc",
+    },
+    "monitor": {
+        "webhook_url": "",
+        "webhook_format": "auto",
+        "webhook_timeout_seconds": 10.0,
+        "telegram_chat_id": "",
+        "feishu_secret": "",
     },
 }
 

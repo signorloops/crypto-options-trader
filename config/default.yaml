@@ -151,3 +151,10 @@ walk_forward:
   # 例：{"wheel.call_delta": [0.15, 0.25], "wheel.put_delta": [0.15, 0.25]}
   param_grid: {}
   objective: sharpe_btc
+
+monitor:
+  webhook_url: ""                  # 告警 webhook URL（空 = 不发送；也可用 COT_ALERT_WEBHOOK_URL 环境变量）
+  webhook_format: auto             # auto / generic / feishu / telegram（auto 按 URL 自动识别）
+  webhook_timeout_seconds: 10.0    # webhook HTTP POST 超时（秒）
+  telegram_chat_id: ""             # Telegram sendMessage 目标 chat_id（或用 COT_TELEGRAM_CHAT_ID）
+  feishu_secret: ""                # 飞书自定义机器人签名密钥（可选，或用 COT_FEISHU_WEBHOOK_SECRET）

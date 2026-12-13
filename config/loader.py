@@ -45,6 +45,17 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
     if env_secret:
         deribit["api_secret"] = env_secret
 
+    monitor = cfg.setdefault("monitor", {})
+    for env_name, key in (
+        ("COT_ALERT_WEBHOOK_URL", "webhook_url"),
+        ("COT_ALERT_WEBHOOK_FORMAT", "webhook_format"),
+        ("COT_TELEGRAM_CHAT_ID", "telegram_chat_id"),
+        ("COT_FEISHU_WEBHOOK_SECRET", "feishu_secret"),
+    ):
+        env_val = os.environ.get(env_name)
+        if env_val:
+            monitor[key] = env_val
+
     validate_config(cfg)
     return cfg
 

@@ -180,6 +180,10 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         logger.info(f"[monitor] {line}")
     for line in report.alerts:
         logger.error(f"[monitor][ALERT] {line}")
-    if not report.alerts:
+    if report.alerts:
+        from run_trade.alerts import send_monitor_alert
+
+        send_monitor_alert(cfg, report, now=now)
+    else:
         logger.info("[monitor] 正常")
     return report.exit_code

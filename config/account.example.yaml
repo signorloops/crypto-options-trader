@@ -13,3 +13,11 @@ deribit:
 #
 # 注意：execution.dry_run 不是实盘开关——干跑/实盘由 CLI 参数决定
 # （python run_trade.py --plan 干跑 / --execute 实盘），改 yaml 无效果。
+#
+# --monitor webhook 告警（可选；也可用 COT_ALERT_WEBHOOK_URL 等环境变量注入，切勿提交真实 token）：
+# monitor:
+#   webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_HOOK_ID"
+#   # 或 Telegram: "https://api.telegram.org/botYOUR_BOT_TOKEN/sendMessage"
+#   webhook_format: auto              # auto / generic / feishu / telegram
+#   telegram_chat_id: ""              # Telegram 目标 chat_id（或用 COT_TELEGRAM_CHAT_ID）
+#   feishu_secret: ""                 # 飞书签名校验密钥（可选，或用 COT_FEISHU_WEBHOOK_SECRET）

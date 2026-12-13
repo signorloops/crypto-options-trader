@@ -207,5 +207,207 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(stress_expired, stress_plain)
 
 
+class _FakeResp:
+    def __init__(self, status_code: int = 200, body: dict | None = None):
+        self.status_code = status_code
+        self._body = body
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> dict:
+        if self._body is None:
+            raise ValueError("not json")
+        return self._body
+
+
+class MonitorWebhookAlertTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = load_config()
+        self.cfg["deribit"]["testnet"] = True
+
+    def _alert_report(self):
+        from run_trade.monitor import MonitorReport
+
+        return MonitorReport(
+            alerts=["交易所维持保证金 80.0% 超上限 50%"],
+            info=["交易所 MM 0.800000 BTC = 80.0% 权益（上限 50%）"],
+        )
+
+    def test_unconfigured_webhook_is_noop(self) -> None:
+        from run_trade.alerts import send_monitor_alert
+
+        calls = []
+        sent = send_monitor_alert(self.cfg, self._alert_report(), now=NOW, post=lambda *a, **kw: calls.append((a, kw)))
+        self.assertFalse(sent)
+        self.assertEqual(calls, [])
+
+    def test_healthy_report_never_triggers_webhook(self) -> None:
+        from run_trade.alerts import send_monitor_alert
+        from run_trade.monitor import MonitorReport
+
+        self.cfg["monitor"]["webhook_url"] = "https://hooks.example.com/cot-alert"
+        calls = []
+        sent = send_monitor_alert(self.cfg, MonitorReport(info=["正常"]), now=NOW, post=lambda *a, **kw: calls.append((a, kw)))
+        self.assertFalse(sent)
+        self.assertEqual(calls, [])
+
+    def test_generic_webhook_payload(self) -> None:
+        from run_trade.alerts import send_monitor_alert
+
+        self.cfg["monitor"]["webhook_url"] = "https://hooks.example.com/alert/secret-path"
+        captured = {}
+
+        def fake_post(url, *, json, timeout):
+            captured["url"] = url
+            captured["json"] = json
+            captured["timeout"] = timeout
+            return _FakeResp(200, {"ok": True})
+
+        sent = send_monitor_alert(self.cfg, self._alert_report(), now=NOW, post=fake_post)
+        self.assertTrue(sent)
+        self.assertEqual(captured["url"], "https://hooks.example.com/alert/secret-path")
+        self.assertEqual(captured["timeout"], 10.0)
+        self.assertEqual(captured["json"]["env"], "testnet")
+        self.assertIn("[TESTNET]", captured["json"]["title"])
+        self.assertEqual(captured["json"]["alerts"], ["交易所维持保证金 80.0% 超上限 50%"])
+        self.assertIn("交易所维持保证金 80.0%", captured["json"]["text"])
+
+    def test_feishu_webhook_auto_detect_signature_and_app_error(self) -> None:
+        import base64
+        import hashlib
+        import hmac
+
+        from run_trade.alerts import build_webhook_payload, detect_webhook_format, send_monitor_alert
+
+        url = "https://open.feishu.cn/open-apis/bot/v2/hook/FAKE-HOOK-ID"
+        self.assertEqual(detect_webhook_format(url, "auto"), "feishu")
+        payload = build_webhook_payload(
+            "feishu",
+            title="T",
+            text="hello",
+            env_label="TESTNET",
+            alerts=["a"],
+            info=[],
+            now=NOW,
+            feishu_secret="my-secret",
+            feishu_timestamp=1700000000,
+            url=url,
+        )
+        expected_sign = base64.b64encode(
+            hmac.new(b"1700000000\nmy-secret", digestmod=hashlib.sha256).digest()
+        ).decode("utf-8")
+        self.assertEqual(payload["msg_type"], "text")
+        self.assertEqual(payload["content"], {"text": "hello"})
+        self.assertEqual(payload["timestamp"], "1700000000")
+        self.assertEqual(payload["sign"], expected_sign)
+
+        # HTTP 200 但业务 code != 0 → 识别为失败且不抛异常
+        self.cfg["monitor"]["webhook_url"] = url
+        self.cfg["monitor"]["feishu_secret"] = "my-secret"
+        sent = send_monitor_alert(
+            self.cfg,
+            self._alert_report(),
+            now=NOW,
+            post=lambda *a, **kw: _FakeResp(200, {"code": 19021, "msg": "sign match fail"}),
+        )
+        self.assertFalse(sent)
+
+    def test_telegram_webhook_auto_detect_and_chat_id(self) -> None:
+        from run_trade.alerts import detect_webhook_format, send_monitor_alert
+
+        url = "https://api.telegram.org/botFAKE_TOKEN_123/sendMessage"
+        self.assertEqual(detect_webhook_format(url, "auto"), "telegram")
+        self.cfg["monitor"]["webhook_url"] = url
+
+        # 缺 chat_id 时安全失败，不抛异常、不发 HTTP
+        calls = []
+        self.assertFalse(send_monitor_alert(self.cfg, self._alert_report(), now=NOW, post=lambda *a, **kw: calls.append(a)))
+        self.assertEqual(calls, [])
+
+        # 配了 telegram_chat_id 后正常发送
+        self.cfg["monitor"]["telegram_chat_id"] = "-100123456"
+        captured = {}
+
+        def fake_post(u, *, json, timeout):
+            captured["json"] = json
+            return _FakeResp(200, {"ok": True})
+
+        self.assertTrue(send_monitor_alert(self.cfg, self._alert_report(), now=NOW, post=fake_post))
+        self.assertEqual(captured["json"]["chat_id"], "-100123456")
+        self.assertIn("Monitor Alert", captured["json"]["text"])
+
+        # ok: false 判失败
+        self.assertFalse(
+            send_monitor_alert(
+                self.cfg,
+                self._alert_report(),
+                now=NOW,
+                post=lambda *a, **kw: _FakeResp(200, {"ok": False, "description": "chat not found"}),
+            )
+        )
+
+    def test_webhook_failure_redacts_secrets_from_logs(self) -> None:
+        from run_trade.alerts import send_monitor_alert
+
+        secret_url = "https://api.telegram.org/botSUPER_SECRET_TOKEN/sendMessage"
+        self.cfg["monitor"]["webhook_url"] = secret_url
+        self.cfg["monitor"]["telegram_chat_id"] = "42"
+
+        def failing_post(url, *, json, timeout):
+            raise RuntimeError(f"connection failed for {url}")
+
+        with self.assertLogs("run_trade.alerts", level="ERROR") as logs:
+            sent = send_monitor_alert(self.cfg, self._alert_report(), now=NOW, post=failing_post)
+        self.assertFalse(sent)
+        joined = "\n".join(logs.output)
+        self.assertNotIn("SUPER_SECRET_TOKEN", joined)
+        self.assertIn("https://api.telegram.org/***", joined)
+
+    def test_env_vars_override_monitor_webhook_config(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        env = {
+            "COT_ALERT_WEBHOOK_URL": "https://open.feishu.cn/open-apis/bot/v2/hook/ENV-HOOK",
+            "COT_ALERT_WEBHOOK_FORMAT": "feishu",
+            "COT_TELEGRAM_CHAT_ID": "999",
+            "COT_FEISHU_WEBHOOK_SECRET": "env-secret",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            cfg = load_config()
+        self.assertEqual(cfg["monitor"]["webhook_url"], env["COT_ALERT_WEBHOOK_URL"])
+        self.assertEqual(cfg["monitor"]["webhook_format"], "feishu")
+        self.assertEqual(cfg["monitor"]["telegram_chat_id"], "999")
+        self.assertEqual(cfg["monitor"]["feishu_secret"], "env-secret")
+
+    def test_run_monitor_dispatches_webhook_and_preserves_exit_code_on_failure(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from run_trade.monitor import run_monitor
+
+        self.cfg["monitor"]["webhook_url"] = "https://hooks.example.com/alert"
+        fake_rebalancer = MagicMock()
+        fake_rebalancer.get_account_summary.return_value = {"equity": 1.0, "maintenance_margin": 0.8}
+        fake_rebalancer.get_open_orders.return_value = []
+        fake_rebalancer.rest.public_get.return_value = {"index_price": 100_000.0}
+        fake_rebalancer.rest.private_get.return_value = []
+        fake_perp = MagicMock()
+        fake_perp.symbol = "BTC-PERPETUAL"
+
+        with (
+            patch("deribit.executor.OptionsRebalancer", return_value=fake_rebalancer),
+            patch("deribit.perp.PerpExecutor", return_value=fake_perp),
+            patch("run_trade.session._actual_positions", return_value={SYM: -0.3}),
+            patch("execution.lock.live_execution_lock_age", return_value=None),
+            patch("run_trade.monitor.LiveExecutionState.load", return_value=_live()),
+            patch("run_trade.alerts.requests.post", side_effect=RuntimeError("network down")) as mock_post,
+        ):
+            rc = run_monitor(self.cfg, now=NOW)
+        self.assertEqual(rc, ALERT_EXIT_CODE)
+        mock_post.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
