@@ -1,0 +1,179 @@
+# Mainnet 上线前检查清单
+
+> 编写日期：2026-12-14（第三十轮，见交接文档 §0.27）
+> 适用范围：BTC 本位 Wheel + 远期翼套保（`run_trade` / `cot`）从 Deribit testnet 切换到 mainnet。
+> **本文件只是清单。** 编写时没有执行任何上线动作：没有改配置，没有碰凭据或 `account.yaml`，没有连接主网，也没有下单。每一项都由运营者本人核验、勾选、签字。
+
+---
+
+## 0. 使用方法
+
+- 每项都写了「通过标准」，标准应当能用证据核验，比如命令输出、截图、日志路径或提交号。任何一项不满足就**不上线**，除非在 §8 签字栏写明「接受风险」和理由。
+- §1 是 Go / No-Go 门槛，§2–§6 是上线前必须就绪的配置与预案，§7 是上线后的放量节奏。
+- 状态栏是 2026-12-14 的快照（依据 `docs/AI_AGENT_HANDOFF.md` §0.24–§0.27），核验时要按当时的 master 重新确认。
+
+---
+
+## 1. 前置条件（Go / No-Go 门槛）
+
+| # | 检查项 | 通过标准 / 证据 | 2026-12-14 状态 |
+|---|--------|----------------|-----------------|
+| 1.1 | 本地测试与静态检查 | `uv run ruff check .`、`uv run python scripts/check_docs_test_refs.py`、`uv run python -m pytest -q --cov=. --cov-fail-under=86` 全部通过 | ✅ 556 passed / 90.84% |
+| 1.2 | CI 全绿 | 上线提交在 GitHub Actions 的 `test`（含 wheel smoke）和 `tla` 两个 job 都通过 | ❌ 本地 master 未 push，§0.25 之后的提交从没在 CI 跑过 |
+| 1.3 | TLA+ 模型实跑 | `specs/tla/run_tlc.sh` 在真实 JDK 上 32/32 符合期望 | ❌ 本机没有 JDK，只用 mock 验证过退出码逻辑（§0.25）|
+| 1.4 | 真实数据回测 | 用真实 Tardis 期权链 bundle（manifest 里 `data_provenance: tardis`）跑严格交割价（`allow_delivery_price_proxy: false`）walk-forward，复核 `docs/param-sensitivity-analysis.md` 的参数区间 | ❌ 所有收益和参数区间结论都来自合成数据（smoke），不是收益证据 |
+| 1.5 | testnet 无人值守连跑 | launchd 每日 `--execute` 加每 15 分钟 `--monitor`，连续运行足够长且没有人工干预。建议至少 3 周，覆盖 ≥ 2 次周五周权交割、≥ 1 次 volatile 日权、≥ 1 次 partial 次日自动收敛 | ❌ 每日连跑 2026-12-14 才开始 |
+| 1.6 | 关键路径已在真实 testnet 跑过 | 下单顺序与降风险屏障 ✅（§0.24）；真实部分成交 → 超时撤单 → partial ✅（§0.26）；OTM 跨日交割 ✅（§0.24）；**ITM 交割后的币 ⇄ USD 轮转（Perp 调整）跨日路径** ❌；**strict 紧急减仓（压力损失超 `emergency_reduce_limit` 后强制买回）** ❌（交接文档中没有真实 testnet 触发记录）；`--adopt-state` 崩溃恢复：模拟交易所已覆盖，真实 testnet 未完整演练 | 部分满足 |
+| 1.7 | 已知未关闭项逐条处置 | 下列每条要么修复，要么在 §8 签字接受：A6 sizing 层与交易所粒度统一（另一半）；A10–A13（低优先审计项）；`LATE_LANDING` 客户端无法消除，只能靠轮末挂单检查和 `--monitor`；`--monitor` 只告警、不自动减仓；导入的 `--delivery-csv` / `--funding-csv` 无法判定来源 | ❌ 待处置 |
+| 1.8 | 应急停机能力 | 项目**没有**一键全撤或停机命令。要么补一个命令（如按 `execution.order_label_prefix` 撤单），要么把 §6 的人工流程在 testnet 上演练并计时 | ❌ 缺口 |
+
+---
+
+## 2. 资金
+
+- [ ] **专用子账户**：mainnet 使用独立的 Deribit 子账户，里面只放本策略的资金和仓位。策略遇到无法表示的仓位（多头 perp、同向多条多头期权、期权链里找不到的合约）会直接拒绝执行，和其他持仓混用会导致 fail-closed 停摆，或者让 `--adopt-state` 清空策略状态。
+- [ ] **起始仓位为空**：上线前子账户内期权、perp 仓位和挂单都为 0。如果不为空，必须先 `--adopt-state`，再用 `--plan` 审阅。
+- [ ] **计价口径确认**：策略按 BTC 本位记账，权益以 BTC 计。Call 由持有的币覆盖，Put 由持有的 USD（空 perp）覆盖。运营者要理解：USD 计价的净值会随币价波动，`docs/param-sensitivity-analysis.md` 里的收益是 BTC 计价。
+- [ ] **首阶段资金额度**：取能完全承受归零的金额，同时满足最小可交易粒度。
+  - 期权数量以交易所 `min_trade_amount` 为准（BTC 期权通常为 0.1 张），另有 `margin.min_contracts = 0.1`、`execution.min_order_value = 0.001 BTC`，perp 每张 10 USD。
+  - 在该权益下用 `--plan` 确认能生成目标仓位，**而且保护翼真的能买到**。小账户的溢价池可能长期低于 `tail.min_premium_btc = 0.005`，尾部覆盖率会明显低于回测。
+- [ ] **准备金**：账户外留出补充保证金的资金，并确认入金路径和到账时间。不依赖 API 入金。
+- [ ] **出入金纪律**：只在没有执行进行时出入金。出入金之后、下一次 `--execute` 之前，先跑 `--account` 和 `--monitor` 核对；sizing 跟随真实权益，下一轮仓位会随之变化。
+- [ ] **费率核对**：确认账户费率等级与 `backtest.option_trade_fee_btc` / `option_trade_fee_cap_pct` / `option_delivery_rate` 等回测假设一致或更优。实盘手续费读取的是交易所实际值。
+- [ ] **对账基线**：上线当天记录余额与仓位，建立日对账：交易所余额变化 = 账本期权净现金流 + 手续费 + perp 盈亏与 funding + 交割。testnet 演练能对到约 1e-6 BTC（`docs/testnet-partial-fill-drill.md` §3.3），mainnet 上任何无法解释的差异都算异常。
+
+---
+
+## 3. 凭据与环境隔离
+
+> 以下都是上线时由运营者执行的动作，本清单编写过程中一项都没有做。
+
+- [ ] **配置目录分离**：testnet 用 `~/.config/crypto-options-trader/testnet/`，mainnet 用另一个独立目录，通过 `CRYPTO_OPTIONS_CONFIG_DIR` 指定。两边 `account.yaml` 权限都是 600，不入库，不放进仓库目录。
+- [ ] **默认值指向主网，要警惕**：`config/default.yaml` 默认 `deribit.testnet: false`、`host: https://www.deribit.com`。没有覆盖 testnet 的调用都会指向主网。testnet 包装脚本（`cot-testnet`）和 mainnet 包装脚本都要显式指定配置目录和输出目录。
+- [ ] **输出目录分离**：mainnet 通过 `CRYPTO_OPTIONS_OUTPUT_DIR` 指向独立目录，不能和 `output/testnet/`、drill 目录或 `output/sim_exchange/` 共用。`execution.lock`、`execution_state.json`、`option_chain.pkl` 都在这个目录下。
+- [ ] **API key 最小权限**：只开账户读取和交易权限，**关闭钱包 / 提现权限**，并绑定 IP 白名单。key 只存放在 mainnet 配置目录；包装脚本里清掉 `DERIBIT_API_KEY` / `DERIBIT_API_SECRET` 环境变量，做法与 `cot-testnet` 一致。
+- [ ] **只读阶段单独用只读 key**：§7 阶段 0 只跑 `--account` / `--plan` / `--monitor`。如果某个命令因为权限不足失败，记下它需要的最小 scope，再决定交易 key 的权限范围。
+- [ ] **主机**：常开、不休眠（检查 macOS 电源设置）、NTP 时间同步（运行时刻守卫依赖 UTC 时钟）、磁盘空间充足、网络稳定。launchd 在唤醒后会补跑错过的任务，晚于 09:00 UTC 补跑的 `--execute` 会用更晚的行情做决策，偏离回测口径。
+- [ ] **代码版本冻结**：上线用打了 tag 的提交，`uv sync --locked`，记录 commit hash 和 `uv.lock` 哈希。上线期间不改代码；任何改动都要重新过 §1.1–§1.3。
+- [ ] **第一次 `--execute` 由人在场**：交互式键入 `MAINNET` 确认，不传 `--yes-mainnet`，盯完整一轮（下单、成交、状态 confirmed、`--monitor` 退出码 0）之后，才把定时任务改成 `--yes-mainnet`。
+
+---
+
+## 4. 风控参数
+
+> 建议区间与红线来自 `docs/param-sensitivity-analysis.md`，**只基于合成数据**。真实数据复核（§1.4）之前不放宽任何参数，也不靠放宽参数来放量。mainnet 配置只覆盖凭据和必要的连接键；风控参数要改就改在显式、可审阅的配置文件里。上线前导出 `load_config()` 的生效配置，与下表逐项比对后存档。
+
+| 参数 | 出厂默认 | 建议区间 | 红线 / 硬约束 | 核验 |
+|------|---------|---------|--------------|------|
+| `risk.strict` | `true` | — | 必须为 `true`，否则不会紧急减仓 | [ ] |
+| `wheel.allow_naked_puts` | `false` | — | 必须为 `false`：BTC 本位下裸 Put 的亏损 (K−S)/S 无界 | [ ] |
+| `tail.enabled` | `true` | — | 不得关闭 | [ ] |
+| `margin.new_risk_limit_calm` | `0.35` | `[0.25, 0.45]` | 不超过 `0.50` | [ ] |
+| `margin.new_risk_limit_volatile` | `0.20` | `[0.15, 0.25]` | 不高于 calm | [ ] |
+| `margin.emergency_reduce_limit` | `0.75` | `[0.65, 0.90]` | 至少比 `new_risk_limit_calm` 高 `0.30` | [ ] |
+| `margin.exchange_mm_limit` | `0.50` | — | 不放宽 | [ ] |
+| `margin.stress_sigmas` | `5.0` | `[4.5, 6.0]` | 不低于 `4.0` | [ ] |
+| `margin.leg_notional_pct` | `1.0` | 放量旋钮（§7） | 首阶段可以下调，不上调 | [ ] |
+| `tail.premium_pct_to_tail` | `0.50` | `[0.30, 0.55]` | 不低于 `0.30` | [ ] |
+| `tail.call_delta / put_delta` | `0.12` | `[0.08, 0.18]` | 不高于 `0.25`（翼太贵会断档） | [ ] |
+| `wheel.sell_mode` | `premium` | — | `premium` 模式下 `wheel.call_delta / put_delta` 不生效 | [ ] |
+| `wheel.max_sell_delta` | `0.35` | `[0.25, 0.40]` | — | [ ] |
+| `wheel.min_sell_premium_btc` | `0.010` | `[0.008, 0.015]` | — | [ ] |
+| `factor.iv_rank_min` | `0.30` | `[0.20, 0.45]` | 不设为 `0` | [ ] |
+| `wheel.decision_hour_utc` | `9` | — | 必须晚于 08:00 UTC 交割 | [ ] |
+| `execution.one_decision_per_day` | `true` | — | 必须为 `true` | [ ] |
+| `execution.limit_offset_pct` / `fill_timeout_seconds` / `min_order_value` | `0.02` / `15` / `0.001` | — | 与 testnet 实测一致，不随意修改 | [ ] |
+
+- [ ] 用 mainnet 只读 key 跑 `--plan`，核对 regime 判定、选腿、张数、保护翼与 testnet 同日计划在逻辑上一致（价格不同属于正常）。
+
+---
+
+## 5. 监控告警
+
+- [ ] **巡检调度**：`--monitor` 每 15 分钟运行一次（launchd 或 cron）。以下任一情况退出码为 2：
+  - 交易所 MM 超过 `exchange_mm_limit`；
+  - 按当前指数价重算的压力损失超过 `emergency_reduce_limit`；
+  - 本地状态与交易所仓位不一致；
+  - 上次执行停在 `partial`；
+  - 有残留挂单；
+  - 决策时刻 1 小时后当天仍未成功决策；
+  - `--execute` 持锁超过 30 分钟。
+- [ ] **webhook 实测送达**：在 mainnet 配置目录里配置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。上线前要实际制造一次告警并确认收到，比如在 testnet 配置下让当天决策缺失。token 不入库、不进日志（日志里只有脱敏后的 host）。
+- [ ] **双通道**：webhook 发送失败只会记日志，所以调度器还要按 `--monitor` 的非零退出码另走一条告警通道，例如包装脚本发邮件或推送。
+- [ ] **每日执行结果告警**：`--execute` 退出码非 0 时告警，不能只依赖下一次 `--monitor` 发现。
+- [ ] **监控本身的心跳**：如果 `--monitor` 自己停了（主机休眠、launchd 失效、Python 环境损坏），现在没有任何机制会发现。需要外部心跳，即「定期没收到就报警」的机制。**当前未实现，属于缺口。**
+- [ ] **日志**：`--execute` / `--monitor` 的输出与 `live.log` 都按 mainnet 输出目录落盘，并配置轮转和磁盘告警。
+- [ ] **值守安排**：指定告警接收人和确认时限（例如 15 分钟内确认）。加密市场 24/7 运行，要覆盖夜间和周末，尤其是周五 08:00 UTC 周权交割前后。
+- [ ] **认清处置边界**：`--monitor` 只告警，不减仓。盘中压力损失超过紧急线时，要等下一次 09:00 UTC `--execute` 才会自动强制买回，在那之前只能按 §6 人工处置。
+- [ ] **外部信息源**：订阅 Deribit 平台状态与维护公告，异常交割价或停机期间暂停执行。
+
+---
+
+## 6. 应急停机
+
+### 6.1 触发条件（满足任一即启动）
+
+- `--monitor` 告警在约定时限内无法解释；
+- 压力损失超过 `emergency_reduce_limit`，或交易所 MM 超过 `exchange_mm_limit`；
+- 本地状态与交易所仓位不一致，且同日重跑无法收敛；连续两次 partial；
+- 余额对账出现无法解释的差异；
+- Deribit 维护、交割价异常、API 大面积报错；
+- 怀疑凭据泄露或主机被入侵。
+
+### 6.2 处置步骤（按顺序）
+
+1. **停止新决策**：禁用 `--execute` 的定时任务（launchd 卸载对应 plist，或注释 cron 行），**保留 `--monitor`**。
+2. **确认没有执行在进行**：检查 mainnet 输出目录下的 `execution.lock` 和相关进程。正常执行几分钟内就会结束，应该等它结束；不要在下单中途强杀。如果已经杀掉，执行会停在 partial，按第 5 步对账。
+3. **撤挂单**：项目目前没有全撤命令。在 Deribit 网页端撤单，或者用 API 按 label 前缀 `cot`（`execution.order_label_prefix`）或按币种撤单。上线前应把这一步补成命令（§1.8）。
+4. **降风险（如需要）**：顺序与执行器的降风险屏障一致。
+   1. 先买回短期权（短 Put / 短 Call），**确认成交**后再处理 perp；
+   2. **不要先平空头 perp**：空 perp 就是持有的 USD，是短 Put 的覆盖，先平掉等于裸卖 Put，BTC 本位下跌时亏损无界；
+   3. 保护翼放到最后处理，也可以留到到期。
+5. **恢复前对账**：依次跑 `--status`、`--account`、`--monitor`。人工改过仓位之后，本地状态一定和交易所不一致，`--execute` 会拒绝执行（F4）。先用 `--adopt-state` 重建基线（它会清空不一致的 strategy），再用 `--plan` 审阅，确认无误后才恢复定时任务。
+6. **凭据泄露**：立刻在 Deribit 网页端禁用或删除 API key，检查账户的订单、成交和出入金记录，然后轮换 key 并更新 mainnet 配置目录。
+
+### 6.3 演练
+
+- [ ] 上线前在 testnet 上完整走一遍 6.2 的第 1–5 步：带仓位停机、撤单、按顺序降风险、`--adopt-state` 恢复。记录每一步的用时和遇到的问题。
+- [ ] 把 Deribit 网页端撤单和平仓的操作路径写进值守手册，确保值守人能在手机上完成。
+
+---
+
+## 7. 逐步放量
+
+| 阶段 | 规模 | 最短时长 | 进入条件 | 回滚条件 |
+|------|------|---------|---------|---------|
+| 0. 只读 | 0（只读 key，不下单） | 1–2 周 | §1–§6 全部通过或签字接受 | — |
+| 1. 最小规模 | 满足最小粒度、且能买到保护翼的最小资金（或下调 `leg_notional_pct`） | ≥ 4 周 | 阶段 0 期间 `--plan` 稳定、告警送达、交割价 / DVOL 回填正常 | 触发 §6.1 任一条件 |
+| 2. 扩大 | 阶段 1 资金的 2–3 倍 | ≥ 4 周 | 满足下方升级条件 | 同上，回到阶段 1 规模 |
+| 3. 目标规模 | 计划资金 | 持续 | 满足下方升级条件，且 §1.4 已用真实数据复核 | 同上，回到阶段 2 规模 |
+
+**阶段 0 要确认的事**：运行时刻守卫在 09:00 UTC 前拒绝 `--execute`（只读阶段不会走到下单）。`--plan` 每天都能生成计划，`data.history_backfill_days` 的交割价与 DVOL 回填正常。`--monitor` 在 mainnet 只读运行时没有误报。
+
+**升级条件（每个阶段结束时逐条确认）**：
+
+- [ ] 每日对账没有无法解释的差异；
+- [ ] 没有未处理的告警；出现过的 partial 都在同日重跑或次日自动收敛；
+- [ ] 实际手续费与滑点不高于回测假设（`backtest.option_slippage_pct`、`option_slippage_ticks`、费率表）；
+- [ ] 压力损失峰值低于 calm 预算，从未触及紧急线；
+- [ ] 本阶段内至少经历过一次 ITM 交割后的币 ⇄ USD 轮转，并核对无误（阶段 1 结束时必须满足）；
+- [ ] 实盘结果与同期 `--plan` 和回测的偏差都能解释。
+
+**放量方式**：优先通过增加子账户资金放量，sizing 会跟随真实权益。不通过放宽 §4 的风控参数来放量。每次放量都记录日期、资金额和 commit hash。
+
+**首次下单的时机**：避开周五 08:00 UTC 交割前后、重大宏观事件和 Deribit 维护窗口；第一次 `--execute` 按 §3 最后一条由人在场完成。
+
+---
+
+## 8. 签字
+
+| 章节 | 结论（通过 / 接受风险及理由） | 负责人 | 日期 |
+|------|------------------------------|--------|------|
+| §1 前置条件 | | | |
+| §2 资金 | | | |
+| §3 凭据与环境隔离 | | | |
+| §4 风控参数 | | | |
+| §5 监控告警 | | | |
+| §6 应急停机（含演练记录） | | | |
+| §7 放量计划 | | | |
+| **最终 Go / No-Go** | | | |
