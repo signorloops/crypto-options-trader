@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import gzip
 import io
 import tempfile
@@ -12,10 +13,13 @@ from unittest.mock import patch
 
 import pandas as pd
 
+from backtest.metrics import is_smoke_source
 from backtest.walk_forward import run_walk_forward
 from config.loader import load_config
 from data.historical import load_bundle, validate_spot_alignment_from_cfg
 from scripts.import_tardis_bundle import (
+    SYNTHETIC_EXCHANGE_TAG,
+    DataProvenanceError,
     TardisDownloadError,
     discover_tardis_files,
     extract_snapshot_from_file,
@@ -23,6 +27,7 @@ from scripts.import_tardis_bundle import (
     import_tardis_bundle,
     infer_date_from_filename,
     main,
+    resolve_source_label,
     stream_extract_tardis_day,
     write_tardis_csv_gz_from_snapshot,
 )
@@ -37,6 +42,31 @@ _CSV_HEADER = (
 
 def _us(iso_utc: str) -> int:
     return int(datetime.fromisoformat(iso_utc).replace(tzinfo=UTC).timestamp() * 1_000_000)
+
+
+def _retag_exchange(path: Path, exchange: str) -> Path:
+    """改写 .csv.gz 每行的 exchange 列：把合成样本改成 ``deribit`` 即模拟真实 Tardis 导出。"""
+    with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    col = rows[0].index("exchange")
+    for row in rows[1:]:
+        row[col] = exchange
+    with gzip.open(path, "wt", encoding="utf-8", newline="") as fh:
+        csv.writer(fh).writerows(rows)
+    return path
+
+
+def _write_days(raw_dir: Path, snaps: list, *, exchange: str | None = None) -> list[Path]:
+    """按 Tardis 命名写多日样本；exchange 非空时改写来源列（``deribit`` = 模拟真实导出）。"""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for snap in snaps:
+        out = raw_dir / f"deribit_options_chain_{snap.timestamp.strftime('%Y-%m-%d')}_OPTIONS.csv.gz"
+        write_tardis_csv_gz_from_snapshot(snap, out, include_noise_rows=True)
+        if exchange is not None:
+            _retag_exchange(out, exchange)
+        paths.append(out)
+    return paths
 
 
 class TardisStreamExtractionTest(unittest.TestCase):
@@ -182,7 +212,9 @@ class TardisBundleAndWalkForwardSmokeTest(unittest.TestCase):
             self.assertEqual(rc, 0)
 
             bundle = load_bundle(bundle_dir)
-            self.assertEqual(bundle.source, "tardis_options_chain")
+            # 样本由合成链转写：必须如实标 synthetic，不得冒充真实 Tardis 数据
+            self.assertEqual(bundle.source, "synthetic")
+            self.assertEqual(bundle.metadata["data_provenance"], "synthetic")
             self.assertEqual(len(bundle.snapshots), 75)
             self.assertEqual(len(bundle.delivery_prices), 75)
             self.assertEqual(len(bundle.funding_8h), 75)
@@ -203,6 +235,8 @@ class TardisBundleAndWalkForwardSmokeTest(unittest.TestCase):
             self.assertGreaterEqual(result.metadata["n_folds"], 2)
             self.assertEqual(len(result.fold_reports), result.metadata["n_folds"])
             self.assertFalse(result.oos_pnl.empty)
+            # 合成来源的 OOS 结果只能是 smoke_test，不能报成 research
+            self.assertEqual(result.aggregate.mode, "smoke_test")
 
     def test_empty_input_files_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
@@ -234,6 +268,113 @@ class TardisBundleAndWalkForwardSmokeTest(unittest.TestCase):
             self.assertEqual(len(loaded.snapshots), 3)
             self.assertIn(gap_day, loaded.delivery_prices.index)
             self.assertAlmostEqual(float(loaded.delivery_prices.loc[gap_day]), float(close.iloc[1, 0]))
+
+
+
+class TardisProvenanceTest(unittest.TestCase):
+    """bundle 的 source / data_provenance 必须如实反映数据来源，真实与合成不得混淆。"""
+
+    def setUp(self) -> None:
+        _close, self.snaps = generate_synthetic_option_chain("BTC", trading_days=4, seed=5)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_writer_tags_every_row_as_synthetic(self) -> None:
+        out = write_tardis_csv_gz_from_snapshot(self.snaps[0], self.root / "x_2025-01-01.csv.gz", include_noise_rows=True)
+        with gzip.open(out, "rt", encoding="utf-8", newline="") as fh:
+            exchanges = {row["exchange"] for row in csv.DictReader(fh)}
+        self.assertEqual(exchanges, {SYNTHETIC_EXCHANGE_TAG})
+
+    def test_synthetic_samples_default_to_synthetic_source(self) -> None:
+        files = _write_days(self.root / "raw", self.snaps)
+        summary = import_tardis_bundle(files, self.root / "bundle")
+        self.assertEqual((summary["source"], summary["data_provenance"]), ("synthetic", "synthetic"))
+        bundle = load_bundle(self.root / "bundle")
+        self.assertEqual(bundle.source, "synthetic")
+        self.assertTrue(is_smoke_source(bundle.source))
+        self.assertEqual(bundle.metadata["data_provenance"], "synthetic")
+        self.assertEqual(bundle.metadata["input_format"], "tardis_options_chain_csv")
+        self.assertEqual(bundle.metadata["n_input_files"], 4)
+
+    def test_real_tardis_rows_default_to_tardis_source(self) -> None:
+        files = _write_days(self.root / "raw", self.snaps, exchange="deribit")
+        summary = import_tardis_bundle(files, self.root / "bundle")
+        self.assertEqual((summary["source"], summary["data_provenance"]), ("tardis_options_chain", "tardis"))
+        bundle = load_bundle(self.root / "bundle")
+        self.assertEqual(bundle.source, "tardis_options_chain")
+        self.assertFalse(is_smoke_source(bundle.source))
+        self.assertEqual(bundle.metadata["data_provenance"], "tardis")
+
+    def test_mixing_real_and_synthetic_files_is_rejected_before_writing(self) -> None:
+        raw = self.root / "raw"
+        _write_days(raw, self.snaps[:3], exchange="deribit")
+        _write_days(raw, self.snaps[3:])  # 一个合成样本混进真实数据目录
+        with self.assertRaises(DataProvenanceError) as ctx:
+            import_tardis_bundle(discover_tardis_files(raw), self.root / "bundle")
+        self.assertIn("混有", str(ctx.exception))
+        self.assertFalse((self.root / "bundle").exists())
+
+    def test_synthetic_samples_cannot_be_labelled_as_real_data(self) -> None:
+        raw = self.root / "raw"
+        files = _write_days(raw, self.snaps)
+        with self.assertRaises(DataProvenanceError):
+            import_tardis_bundle(files, self.root / "bundle", source_label="tardis_options_chain")
+        with self.assertRaises(DataProvenanceError):
+            main(["--input-dir", str(raw), "--output-dir", str(self.root / "cli"), "--source-label", "tardis_options_chain"])
+        self.assertFalse((self.root / "bundle").exists())
+        self.assertFalse((self.root / "cli").exists())
+        # smoke 标签仍可显式指定
+        summary = import_tardis_bundle(files, self.root / "ok", source_label="smoke_test")
+        self.assertEqual((summary["source"], summary["data_provenance"]), ("smoke_test", "synthetic"))
+
+    def test_single_file_mixing_real_and_synthetic_rows_is_rejected(self) -> None:
+        exp_near = _us("2025-03-08T08:00:00")
+        lines = [
+            _CSV_HEADER,
+            f"deribit,BTC-8MAR25-90000-C,{_us('2025-03-01T08:50:00')},{_us('2025-03-01T08:50:00')},"
+            f"call,90000,{exp_near},100,0.02,0.019,3,60.0,0.021,4,62.0,0.020,61.0,SYN.BTC-8MAR25,90000,0.50,,,,\n",
+            f"{SYNTHETIC_EXCHANGE_TAG},BTC-8MAR25-95000-C,{_us('2025-03-01T08:55:00')},{_us('2025-03-01T08:55:00')},"
+            f"call,95000,{exp_near},100,0.01,0.009,3,60.0,0.011,4,62.0,0.010,61.0,SYN.BTC-8MAR25,90000,0.30,,,,\n",
+        ]
+        with self.assertRaises(DataProvenanceError):
+            extract_snapshot_from_stream(io.StringIO("".join(lines)), currency="BTC")
+
+    def test_dates_download_path_labels_real_data(self) -> None:
+        raw = _write_days(self.root / "raw", self.snaps[:1], exchange="deribit")[0]
+        payload = raw.read_bytes()
+
+        class _Resp:
+            status_code = 200
+
+            def __init__(self) -> None:
+                self.raw = io.BytesIO(payload)
+
+            def close(self) -> None:
+                pass
+
+        day = self.snaps[0].timestamp.strftime("%Y-%m-%d")
+        with patch("scripts.import_tardis_bundle.requests.get", return_value=_Resp()):
+            rc = main(["--dates", day, "--output-dir", str(self.root / "online")])
+        self.assertEqual(rc, 0)
+        bundle = load_bundle(self.root / "online")
+        self.assertEqual(bundle.source, "tardis_options_chain")
+        self.assertEqual(bundle.metadata["data_provenance"], "tardis")
+        self.assertEqual(bundle.metadata["n_input_files"], 1)
+
+    def test_resolve_source_label_rules(self) -> None:
+        real, syn = [("a", False), ("b", False)], [("c", True)]
+        self.assertEqual(resolve_source_label(real), ("tardis_options_chain", "tardis"))
+        self.assertEqual(resolve_source_label(syn), ("synthetic", "synthetic"))
+        self.assertEqual(resolve_source_label(syn, " Smoke "), ("Smoke", "synthetic"))
+        # 真实数据允许自定义标签；data_provenance 仍如实记 tardis
+        self.assertEqual(resolve_source_label(real, "tardis_2025q1"), ("tardis_2025q1", "tardis"))
+        with self.assertRaises(DataProvenanceError):
+            resolve_source_label(syn, "historical")
+        with self.assertRaises(DataProvenanceError):
+            resolve_source_label(real + syn)
 
 
 if __name__ == "__main__":

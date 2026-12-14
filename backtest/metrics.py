@@ -12,6 +12,15 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+# 合成 / smoke 数据源标签。报告据此标 smoke_test（不作收益结论），step4 / walk-forward
+# 入口据此开启交割价代理，Tardis 导入脚本据此拒绝把合成样本标成真实数据——三处必须同口径。
+SMOKE_DATA_SOURCES = frozenset({"synthetic", "smoke", "smoke_test"})
+
+
+def is_smoke_source(source: object) -> bool:
+    """数据源标签是否属于合成 / smoke（大小写、首尾空白不敏感）。"""
+    return str(source).strip().lower() in SMOKE_DATA_SOURCES
+
 
 @dataclass(frozen=True)
 class PerformanceReport:
@@ -179,7 +188,7 @@ def build_performance_report(
     initial_equity_btc: float = 1.0,
     data_source: str = "synthetic",
 ) -> PerformanceReport:
-    mode = "smoke_test" if str(data_source).lower() in {"synthetic", "smoke", "smoke_test"} else "research"
+    mode = "smoke_test" if is_smoke_source(data_source) else "research"
     if pnl is None or pnl.empty or "equity_btc" not in getattr(pnl, "columns", []):
         z = 0.0
         return PerformanceReport(

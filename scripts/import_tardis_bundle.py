@@ -13,6 +13,12 @@
    ``OptionQuote.index_price``，并经 ``validate_spot_alignment`` 强校验。
 5. **免费辅助数据合并**：支持传入 ``--delivery-csv`` / ``--funding-csv``（如由
    ``scripts/fetch_deribit_aux_history.py`` 拉取的 Deribit 官方免费数据）并入同一 bundle。
+6. **数据来源如实标注**：``write_tardis_csv_gz_from_snapshot`` 生成的合成样本逐行在
+   ``exchange`` 列写 ``SYNTHETIC_EXCHANGE_TAG``（真实 Tardis 导出恒为交易所名，如 ``deribit``）。
+   导入时按行判定来源：合成样本的 bundle ``source`` 自动为 ``synthetic``（回测报告据此标
+   ``smoke_test``），真实数据为 ``tardis_options_chain``；manifest 另记 ``data_provenance``。
+   同一批输入混有真实与合成数据，或显式把合成样本标成非 smoke 标签，一律拒绝
+   （``DataProvenanceError``）。
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ from typing import Any, TextIO
 import pandas as pd
 import requests
 
+from backtest.metrics import SMOKE_DATA_SOURCES, is_smoke_source
 from config.logging_setup import log_setup
 from data.historical import (
     HistoricalMarketBundle,
@@ -49,8 +56,53 @@ TARDIS_DATASET_URL = (
 _DATE_IN_NAME_RE = re.compile(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})")
 
 
+TARDIS_SOURCE_LABEL = "tardis_options_chain"
+SYNTHETIC_SOURCE_LABEL = "synthetic"
+# 合成样本写入 ``exchange`` 列的来源标记。标记跟着每一行走，文件改名、挪进真实数据目录
+# 后导入时仍能识别；真实 Tardis 导出的该列恒为交易所名（``deribit``），不会撞上。
+SYNTHETIC_EXCHANGE_TAG = "synthetic"
+INPUT_FORMAT = "tardis_options_chain_csv"
+PROVENANCE_TARDIS = "tardis"
+PROVENANCE_SYNTHETIC = "synthetic"
+
+
 class TardisDownloadError(RuntimeError):
     """Tardis 数据下载受限或失败（如匿名 IP 触发 429 transfer limit 或需 API Key）。"""
+
+
+class DataProvenanceError(ValueError):
+    """数据来源与标签不符：合成样本被标成真实数据，或真实与合成数据混在同一批输入里。"""
+
+
+def resolve_source_label(
+    synthetic_by_input: list[tuple[str, bool]],
+    source_label: str | None = None,
+) -> tuple[str, str]:
+    """按逐个输入的来源判定 bundle ``source`` 标签，返回 ``(source, data_provenance)``。
+
+    - 真实与合成输入混在一起 → ``DataProvenanceError``（不得合并成同一 bundle）；
+    - 未显式给标签 → 真实数据 ``tardis_options_chain``，合成样本 ``synthetic``；
+    - 合成样本只能用 smoke 标签（``SMOKE_DATA_SOURCES``），否则 ``DataProvenanceError``：
+      非 smoke 标签会让回测报告标 ``research``，把合成结果当成研究结论；
+    - 真实数据允许自定义标签（如带区间后缀）；``data_provenance`` 始终如实记录。
+    """
+    synthetic = [name for name, is_syn in synthetic_by_input if is_syn]
+    real = [name for name, is_syn in synthetic_by_input if not is_syn]
+    if synthetic and real:
+        raise DataProvenanceError(
+            f"输入混有 {len(real)} 个真实 Tardis 数据与 {len(synthetic)} 个合成样本"
+            f"（合成如 {synthetic[0]}，真实如 {real[0]}），拒绝合并为同一 bundle"
+        )
+    provenance = PROVENANCE_SYNTHETIC if synthetic else PROVENANCE_TARDIS
+    label = (source_label or "").strip()
+    if not label:
+        return (SYNTHETIC_SOURCE_LABEL if synthetic else TARDIS_SOURCE_LABEL), provenance
+    if synthetic and not is_smoke_source(label):
+        raise DataProvenanceError(
+            f"输入是合成样本（exchange={SYNTHETIC_EXCHANGE_TAG!r}），source 标签只能是 "
+            f"{sorted(SMOKE_DATA_SOURCES)} 之一，不能标为 {label!r}"
+        )
+    return label, provenance
 
 
 def _parse_float(value: str | None) -> float | None:
@@ -176,10 +228,12 @@ def extract_snapshot_from_stream(
         _init_cutoff(pd.Timestamp(target_date))
 
     latest_by_symbol: dict[str, dict[str, Any]] = {}
-    stats = {"rows_scanned": 0, "rows_matched": 0, "stopped_early": 0}
+    stats = {"rows_scanned": 0, "rows_matched": 0, "stopped_early": 0, "synthetic_rows": 0, "synthetic": 0}
 
     for row in reader:
         stats["rows_scanned"] += 1
+        if (row.get("exchange") or "").strip().lower() == SYNTHETIC_EXCHANGE_TAG:
+            stats["synthetic_rows"] += 1
         ts_us = _parse_int(row.get("timestamp"))
         if ts_us is None:
             continue
@@ -239,6 +293,14 @@ def extract_snapshot_from_stream(
             "theta": _parse_float(row.get("theta")),
         }
         stats["rows_matched"] += 1
+
+    if 0 < stats["synthetic_rows"] < stats["rows_scanned"]:
+        day_hint = cutoff_dt.date() if cutoff_dt is not None else "?"
+        raise DataProvenanceError(
+            f"{day_hint} 的数据混有 {stats['synthetic_rows']}/{stats['rows_scanned']} 行合成标记"
+            f"（exchange={SYNTHETIC_EXCHANGE_TAG!r}），真实与合成数据不得出现在同一文件"
+        )
+    stats["synthetic"] = int(stats["synthetic_rows"] > 0)
 
     if cutoff_dt is None or not latest_by_symbol:
         raise ValueError(f"流中未提取到有效 {currency} 期权横截面（scanned={stats['rows_scanned']}）")
@@ -414,21 +476,21 @@ def import_tardis_bundle(
     max_staleness_minutes: int = 540,
     delivery_csv: Path | str | None = None,
     funding_csv: Path | str | None = None,
-    source_label: str = "tardis_options_chain",
+    source_label: str | None = None,
     spot_median_tol: float = 0.01,
     spot_max_tol: float = 0.08,
 ) -> dict[str, Any]:
-    """将多日 Tardis options_chain CSV(.gz) 导入并落盘为项目 HistoricalMarketBundle。"""
+    """将多日 Tardis options_chain CSV(.gz) 导入并落盘为项目 HistoricalMarketBundle。
+
+    ``source_label`` 缺省时按数据来源自动标注（见 ``resolve_source_label``）。
+    """
     if not input_files:
         raise ValueError("input_files 不能为空")
 
     delivery = _load_optional_series(delivery_csv, "price")
     funding = _load_optional_series(funding_csv, "rate_8h")
 
-    by_day: dict[pd.Timestamp, tuple[OptionChainSnapshot, float]] = {}
-    total_scanned = 0
-    early_stopped_days = 0
-
+    extracted: list[tuple[str, OptionChainSnapshot, float, dict[str, int]]] = []
     for item in sorted(Path(p) for p in input_files):
         inferred = infer_date_from_filename(item)
         fallback = float(delivery.loc[inferred]) if inferred is not None and inferred in delivery.index else None
@@ -440,6 +502,46 @@ def import_tardis_bundle(
             max_staleness_minutes=max_staleness_minutes,
             fallback_spot=fallback,
         )
+        extracted.append((item.name, snap, spot, stats))
+
+    return _save_extracted_bundle(
+        extracted,
+        output_dir,
+        currency=currency,
+        target_hour_utc=target_hour_utc,
+        target_minute_utc=target_minute_utc,
+        delivery=delivery,
+        funding=funding,
+        source_label=source_label,
+        spot_median_tol=spot_median_tol,
+        spot_max_tol=spot_max_tol,
+    )
+
+
+def _save_extracted_bundle(
+    extracted: list[tuple[str, OptionChainSnapshot, float, dict[str, int]]],
+    output_dir: Path | str,
+    *,
+    currency: str,
+    target_hour_utc: int,
+    target_minute_utc: int,
+    delivery: pd.Series,
+    funding: pd.Series,
+    source_label: str | None,
+    spot_median_tol: float = 0.01,
+    spot_max_tol: float = 0.08,
+) -> dict[str, Any]:
+    """本地文件与 ``--dates`` 在线下载共用：判定来源 → 组装 bundle → 校验 spot → 落盘。"""
+    # 先判来源再做任何落盘，混合 / 误标的输入不会留下半成品 bundle
+    source, provenance = resolve_source_label(
+        [(name, bool(stats.get("synthetic", 0))) for name, _snap, _spot, stats in extracted],
+        source_label,
+    )
+
+    by_day: dict[pd.Timestamp, tuple[OptionChainSnapshot, float]] = {}
+    total_scanned = 0
+    early_stopped_days = 0
+    for _name, snap, spot, stats in extracted:
         day = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
         by_day[day] = (snap, spot)
         total_scanned += stats["rows_scanned"]
@@ -465,8 +567,11 @@ def import_tardis_bundle(
         snapshots=snapshots,
         funding_8h=funding,
         delivery_prices=delivery,
-        source=source_label,
+        source=source,
         metadata={
+            "data_provenance": provenance,
+            "input_format": INPUT_FORMAT,
+            "n_input_files": len(extracted),
             "currency": currency.upper(),
             "target_hour_utc": int(target_hour_utc),
             "target_minute_utc": int(target_minute_utc),
@@ -482,6 +587,8 @@ def import_tardis_bundle(
 
     summary = {
         "bundle_dir": str(out_root),
+        "source": source,
+        "data_provenance": provenance,
         "n_days": len(ordered_days),
         "start_date": str(ordered_days[0].date()),
         "end_date": str(ordered_days[-1].date()),
@@ -493,8 +600,10 @@ def import_tardis_bundle(
         "spot_alignment": alignment,
     }
     logger.info(
-        "Tardis 导入完成 -> %s | %s 天 [%s..%s], 日均 %.0f 合约, delivery=%s, funding=%s, spot偏差 med=%.3f%%",
+        "Tardis 导入完成 -> %s | source=%s (%s) | %s 天 [%s..%s], 日均 %.0f 合约, delivery=%s, funding=%s, spot偏差 med=%.3f%%",
         out_root,
+        source,
+        provenance,
         summary["n_days"],
         summary["start_date"],
         summary["end_date"],
@@ -503,6 +612,8 @@ def import_tardis_bundle(
         summary["has_funding_8h"],
         100.0 * alignment["median"],
     )
+    if provenance == PROVENANCE_SYNTHETIC:
+        logger.warning("输入为合成样本，bundle 标为 %r：回测结果只是 smoke test，不作收益结论", source)
     return summary
 
 
@@ -517,6 +628,10 @@ def write_tardis_csv_gz_from_snapshot(
 
     包含微秒时间戳、百分数 IV（×100）、早于截帧时刻的过期合约、非 BTC/线性合约噪声行，
     以及 09:05 UTC 截帧后更新行（用于验证流式提前停止）。
+
+    每一行的 ``exchange`` 列都写 ``SYNTHETIC_EXCHANGE_TAG`` 作来源标记：导入后 bundle 自动
+    标 ``source: synthetic`` / ``data_provenance: synthetic``，不会被当成真实 Tardis 数据，
+    也不能与真实文件混在同一批导入（见 ``resolve_source_label``）。
     """
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -556,7 +671,7 @@ def write_tardis_csv_gz_from_snapshot(
         # 1) 08:00 UTC 已交割合约（须被过滤）
         exp_past = datetime(base_dt.year, base_dt.month, base_dt.day, 8, 0, tzinfo=UTC)
         rows.append({
-            "exchange": "deribit",
+            "exchange": SYNTHETIC_EXCHANGE_TAG,
             "symbol": f"BTC-{base_dt.strftime('%d%b%y').upper()}-90000-C",
             "timestamp": ts_us - 3_600_000_000,
             "local_timestamp": ts_us - 3_600_000_000,
@@ -571,7 +686,7 @@ def write_tardis_csv_gz_from_snapshot(
         future_exp_us = int((base_dt + timedelta(days=7)).timestamp() * 1_000_000)
         for noisy_sym in ("ETH-28MAR26-3000-C", "BTC_USDC-28MAR26-90000-C"):
             rows.append({
-                "exchange": "deribit",
+                "exchange": SYNTHETIC_EXCHANGE_TAG,
                 "symbol": noisy_sym,
                 "timestamp": ts_us - 60_000_000,
                 "local_timestamp": ts_us - 60_000_000,
@@ -587,7 +702,7 @@ def write_tardis_csv_gz_from_snapshot(
         exp_us = int(q.expiration_utc.timestamp() * 1_000_000)
         up = spot_override if spot_override is not None else q.index_price
         rows.append({
-            "exchange": "deribit",
+            "exchange": SYNTHETIC_EXCHANGE_TAG,
             "symbol": q.raw_symbol,
             "timestamp": ts_us - 5_000_000,
             "local_timestamp": ts_us - 4_000_000,
@@ -617,7 +732,7 @@ def write_tardis_csv_gz_from_snapshot(
         # 3) 09:05 UTC 截帧后数据（流式扫描须提前终止且不把该行混入 09:00 快照）
         q0 = snap.quotes[0]
         rows.append({
-            "exchange": "deribit",
+            "exchange": SYNTHETIC_EXCHANGE_TAG,
             "symbol": q0.raw_symbol,
             "timestamp": ts_us + 300_000_000,
             "local_timestamp": ts_us + 300_000_000,
@@ -650,7 +765,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-staleness-minutes", type=int, default=540, help="单合约报价最大陈旧分钟数（默认 540 = 当日 00:00 起）")
     parser.add_argument("--delivery-csv", type=str, default="", help="可选：Deribit 交割价 CSV（date,price）")
     parser.add_argument("--funding-csv", type=str, default="", help="可选：Deribit 8h funding CSV（date,rate_8h）")
-    parser.add_argument("--source-label", type=str, default="tardis_options_chain", help="写入 manifest 的 source 标签")
+    parser.add_argument(
+        "--source-label",
+        type=str,
+        default="",
+        help="写入 manifest 的 source 标签（默认按数据来源自动标注：真实 tardis_options_chain / 合成 synthetic；合成样本只能用 smoke 标签）",
+    )
     parser.add_argument("--api-key", type=str, default="", help="可选 Tardis API Key（也可通过 TARDIS_API_KEY 传入）")
     args = parser.parse_args(argv)
 
@@ -660,11 +780,11 @@ def main(argv: list[str] | None = None) -> int:
         delivery = _load_optional_series(args.delivery_csv or None, "price")
         funding = _load_optional_series(args.funding_csv or None, "rate_8h")
         api_key = args.api_key or os.environ.get("TARDIS_API_KEY", "")
-        by_day: dict[pd.Timestamp, tuple[OptionChainSnapshot, float]] = {}
+        extracted: list[tuple[str, OptionChainSnapshot, float, dict[str, int]]] = []
         for d in args.dates:
             day_ts = pd.Timestamp(d).tz_localize(None).normalize()
             fallback = float(delivery.loc[day_ts]) if day_ts in delivery.index else None
-            snap, spot, _stats = stream_extract_tardis_day(
+            snap, spot, stats = stream_extract_tardis_day(
                 d,
                 currency=args.currency,
                 target_hour_utc=args.target_hour_utc,
@@ -673,25 +793,17 @@ def main(argv: list[str] | None = None) -> int:
                 api_key=api_key,
                 fallback_spot=fallback,
             )
-            by_day[day_ts] = (snap, spot)
-        ordered = sorted(by_day)
-        bundle = HistoricalMarketBundle(
-            underlying_close=pd.DataFrame(
-                {args.currency.upper(): [by_day[d][1] for d in ordered]},
-                index=pd.DatetimeIndex(ordered),
-            ),
-            snapshots=[by_day[d][0] for d in ordered],
-            funding_8h=funding.reindex(pd.DatetimeIndex(ordered)).dropna() if not funding.empty else pd.Series(dtype=float),
-            delivery_prices=(
-                delivery.loc[(delivery.index >= ordered[0]) & (delivery.index <= ordered[-1])].dropna()
-                if not delivery.empty
-                else pd.Series(dtype=float)
-            ),
-            source=args.source_label,
-            metadata={"currency": args.currency.upper(), "target_hour_utc": args.target_hour_utc},
+            extracted.append((f"tardis:{d}", snap, spot, stats))
+        _save_extracted_bundle(
+            extracted,
+            args.output_dir,
+            currency=args.currency,
+            target_hour_utc=args.target_hour_utc,
+            target_minute_utc=args.target_minute_utc,
+            delivery=delivery,
+            funding=funding,
+            source_label=args.source_label or None,
         )
-        validate_spot_alignment(bundle)
-        save_bundle(bundle, args.output_dir)
         return 0
 
     exclude_paths = {Path(p) for p in (args.delivery_csv, args.funding_csv) if p}
@@ -712,7 +824,7 @@ def main(argv: list[str] | None = None) -> int:
         max_staleness_minutes=args.max_staleness_minutes,
         delivery_csv=args.delivery_csv or None,
         funding_csv=args.funding_csv or None,
-        source_label=args.source_label,
+        source_label=args.source_label or None,
     )
     return 0
 

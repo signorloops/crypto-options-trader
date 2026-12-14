@@ -10,7 +10,7 @@ import logging
 
 import pandas as pd
 
-from backtest.metrics import attach_usd_nav, build_performance_report
+from backtest.metrics import attach_usd_nav, build_performance_report, is_smoke_source
 from backtest.research.backtest import build_mark_matrix, run_wheel_backtest
 from config.loader import load_config
 from config.logging_setup import log_setup
@@ -33,7 +33,7 @@ def run_step4(positions: pd.DataFrame | None = None, cfg: dict | None = None) ->
     spec = get_perp_spec(get_perp_symbol(cfg), cfg)
     data_source = str(cache.get("data_source") or cfg.get("data", {}).get("source", "synthetic"))
     # 审计 DC2：默认关闭 proxy；synthetic smoke 入口显式开启
-    if str(data_source).lower() in {"synthetic", "smoke", "smoke_test"}:
+    if is_smoke_source(data_source):
         cfg.setdefault("backtest", {})["allow_delivery_price_proxy"] = True
 
     if positions is None:

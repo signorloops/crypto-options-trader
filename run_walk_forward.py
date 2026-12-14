@@ -19,6 +19,7 @@ import logging
 import numpy as np
 import pandas as pd
 
+from backtest.metrics import is_smoke_source
 from backtest.walk_forward import run_walk_forward
 from config.loader import load_config
 from config.logging_setup import log_setup
@@ -91,7 +92,7 @@ def main() -> None:
     stats = validate_spot_alignment_from_cfg(bundle, cfg)
     logger.info("spot 对齐校验: %s 日, 偏差中位数 %.3f%%, 最大 %.3f%%", stats["days"], 100 * stats["median"], 100 * stats["max"])
     # 审计 DC2：默认关闭 proxy；synthetic smoke walk-forward 显式开启
-    if str(bundle.source).lower() in {"synthetic", "smoke", "smoke_test"}:
+    if is_smoke_source(bundle.source):
         cfg.setdefault("backtest", {})["allow_delivery_price_proxy"] = True
     result = run_walk_forward(
         bundle,
