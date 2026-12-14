@@ -40,6 +40,9 @@ def _parse() -> argparse.Namespace:
     scen = sub.add_parser("scenarios", help="故障注入 + 顺序 / 屏障，全部通过时退出码 0")
     scen.add_argument("--offline", action="store_true", help="离线固定行情，不连网")
     sub.add_parser("testnet-ordering", help="真实 testnet 上跑顺序 / 屏障场景（DERIBIT_API_KEY / SECRET）")
+    pdrill = sub.add_parser("testnet-partial-drill", help="真实 testnet 上跑保留基线仓位的超时撤单与部分成交演练")
+    pdrill.add_argument("--timeout", type=float, default=3.0, help="超时撤单等待秒数（默认 3.0）")
+    pdrill.add_argument("--attempts", type=int, default=2, help="部分成交最多尝试次数（默认 2）")
     sub.add_parser("reset", help="清空模拟账户与输出")
     args, rest = parser.parse_known_args()
     if rest and args.cmd != "run":
@@ -51,8 +54,14 @@ def _parse() -> argparse.Namespace:
 def main() -> int:
     args = _parse()
     out_dir = args.dir.resolve()
-    if out_dir == (ROOT / "output").resolve():
-        sys.exit("拒绝使用 output/ 本身作模拟目录：会与实盘状态 output/live/ 混在一起")
+    forbidden_dirs = {
+        (ROOT / "output").resolve(),
+        (ROOT / "output" / "live").resolve(),
+        (ROOT / "output" / "testnet").resolve(),
+        (ROOT / "output" / "testnet" / "live").resolve(),
+    }
+    if out_dir in forbidden_dirs:
+        sys.exit(f"拒绝使用 {out_dir} 作演练/模拟目录：不得与实盘或主 testnet live 状态混在一起")
     # 必须在导入项目模块之前设置：config.paths 在导入时读取输出目录
     os.environ["CRYPTO_OPTIONS_OUTPUT_DIR"] = str(out_dir)
     sys.path.insert(0, str(ROOT))
@@ -70,7 +79,7 @@ def main() -> int:
         return 0
 
     def sim_config(*, real_credentials: bool = False) -> dict:
-        cfg = load_config()
+        cfg = load_config(ROOT / "config" / "default.yaml")
         cfg["deribit"]["testnet"] = True
         if not real_credentials:
             cfg["deribit"]["api_key"] = cfg["deribit"]["api_secret"] = "sim"
@@ -99,23 +108,36 @@ def main() -> int:
 
     from . import scenarios
 
-    if args.cmd == "testnet-ordering":
+    if args.cmd in {"testnet-ordering", "testnet-partial-drill"}:
         from deribit.rest import DeribitRest
 
         cfg = sim_config(real_credentials=True)
         d = cfg["deribit"]
+        if not d.get("testnet"):
+            sys.exit("拒绝运行：配置中 deribit.testnet 非 true")
         if not d.get("api_key") or not d.get("api_secret"):
-            sys.exit("缺少 testnet 凭据：设置 DERIBIT_API_KEY / DERIBIT_API_SECRET 环境变量")
+            sys.exit("缺少 testnet 凭据：设置 CRYPTO_OPTIONS_CONFIG_DIR 或 DERIBIT_API_KEY / DERIBIT_API_SECRET")
         cfg["execution"]["order_label_prefix"] = "simdrill"
         rest = DeribitRest(testnet=True, api_key=d["api_key"], api_secret=d["api_secret"], timeout=15.0)
         if rest.base_url != "https://test.deribit.com/api/v2":
             sys.exit(f"拒绝运行：base_url={rest.base_url}")
         rest.assert_clock_synced()
-        ctx = scenarios.make_context(cfg, rest)
-        ctx.log(f"合约：{ctx.names}")
-        results = scenarios.ordering_and_barrier(ctx)
-        if not any(r["problems"] for r in results):
-            results += scenarios.partial_fill(ctx)
+        if args.cmd == "testnet-ordering":
+            ctx = scenarios.make_context(cfg, rest)
+            ctx.log(f"合约：{ctx.names}")
+            results = scenarios.ordering_and_barrier(ctx)
+            if not any(r["problems"] for r in results):
+                results += scenarios.partial_fill(ctx)
+        else:
+            from deribit.executor import OptionsRebalancer
+            from deribit.perp import PerpExecutor
+
+            rebalancer = OptionsRebalancer(cfg, rest=rest)
+            perp = PerpExecutor(rest, cfg["deribit"].get("perp_symbol", "BTC-PERPETUAL"), cfg)
+            ctx = scenarios.Context(cfg=cfg, rebalancer=rebalancer, perp=perp, exchange=None)
+            ctx.log(f"演练前基线仓位：{ctx.actual()}")
+            results = scenarios.partial_fill_drill(ctx, timeout_seconds=args.timeout, max_attempts=args.attempts)
+            ctx.log(f"演练后最终仓位：{ctx.actual()}")
         for r in results:
             ctx.log(f"==> {'OK ' if not r['problems'] else 'BAD'} {r['name']} {r['problems'] or ''} {r.get('note', '')}")
     else:  # scenarios

@@ -127,6 +127,71 @@ class SimExchangeScenariosTest(unittest.TestCase):
         self.assertEqual((partial["name"], partial["status"]), ("部分成交", "partial"))
         self.assertLess(partial["filled"], partial["ordered"])
 
+    def test_partial_fill_drill_preserves_baseline_and_blocks_phase_d(self) -> None:
+        """离线模拟：保留已有基线空头仓位不动，完整跑通零成交超时撤单 + 部分成交超时撤单 + Phase B 屏障。"""
+        script = """
+import json, os, sys
+from pathlib import Path
+os.environ["CRYPTO_OPTIONS_OUTPUT_DIR"] = sys.argv[1]
+from config.loader import load_config
+from deribit.executor import OptionsRebalancer
+from deribit.perp import PerpExecutor
+from scripts.sim_exchange.exchange import SimExchange, rest_class
+from scripts.sim_exchange.market import StaticMarket
+from scripts.sim_exchange import scenarios
+
+market = StaticMarket()
+# 挑第一个合约当作不可触碰的基线空头（模拟 101.7 BTC-18DEC26-50000-C）
+baseline_sym = next(iter(market.options))
+ex = SimExchange(Path(sys.argv[1]) / "ex.json", market)
+rest = rest_class(ex)()
+# 预置基线空头仓位（直接写入模拟账户，不污染订单历史）
+st = ex.load()
+st["positions"][baseline_sym] = -101.7
+ex.save(st)
+
+cfg = load_config(Path("config/default.yaml"))
+cfg["deribit"]["testnet"] = True
+cfg["deribit"]["api_key"] = cfg["deribit"]["api_secret"] = "sim"
+cfg["execution"]["dry_run"] = False
+cfg["execution"]["order_label_prefix"] = "simdrill"
+cfg["execution"]["fill_poll_interval_seconds"] = 0.02
+
+rebalancer = OptionsRebalancer(cfg, rest=rest)
+perp = PerpExecutor(rest, cfg["deribit"].get("perp_symbol", "BTC-PERPETUAL"), cfg)
+ctx = scenarios.Context(cfg=cfg, rebalancer=rebalancer, perp=perp, exchange=ex)
+results = scenarios.partial_fill_drill(ctx, timeout_seconds=0.15, max_attempts=2, max_excess=1.0)
+baseline_orders = [o for o in ex.orders().values() if o["instrument_name"] == baseline_sym]
+payload = {
+    "results": results,
+    "final_positions": ctx.actual(),
+    "baseline_sym": baseline_sym,
+    "baseline_orders": len(baseline_orders),
+}
+Path(sys.argv[1], "drill.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, tmp],
+                cwd=ROOT, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads((Path(tmp) / "drill.json").read_text(encoding="utf-8"))
+        results = payload["results"]
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["name"], "零成交超时撤单")
+        self.assertEqual(results[0]["problems"], [])
+        self.assertEqual(results[0]["filled"], 0.0)
+        self.assertEqual(results[1]["problems"], [])
+        self.assertEqual(results[1]["outcome"], "partial_fill_verified")
+        self.assertGreater(results[1]["filled"], 0.0)
+        self.assertLess(results[1]["filled"], results[1]["ordered"])
+        self.assertTrue(results[1]["partial_cancelled_flag"])
+        self.assertTrue(results[1]["dependent_blocked"])
+        # 基线空头仓位毫发无损且零订单触碰
+        self.assertEqual(payload["final_positions"], {payload["baseline_sym"]: -101.7})
+        self.assertEqual(payload["baseline_orders"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -278,6 +278,314 @@ def cleanup(ctx: Context) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 保留现有仓位的部分成交 + 超时撤单演练（适用于已有实盘仓位的 testnet 账户）
+# ---------------------------------------------------------------------------
+
+def _positions_equal(a: dict[str, float], b: dict[str, float], tol: float = 1e-9) -> bool:
+    return all(abs(a.get(k, 0.0) - b.get(k, 0.0)) <= tol for k in set(a) | set(b))
+
+
+def _cancel_non_baseline_open_orders(ctx: Context, baseline: dict[str, float]) -> list[str]:
+    cancelled: list[str] = []
+    opens = ctx.rest.private_get("private/get_open_orders_by_currency", {"currency": "BTC"}) or []
+    for order in opens:
+        if order.get("instrument_name") in baseline:
+            continue
+        oid = order.get("order_id")
+        if oid:
+            ctx.rest.private_get("private/cancel", {"order_id": oid})
+            cancelled.append(str(oid))
+    return cancelled
+
+
+def restore_to_baseline(ctx: Context, baseline: dict[str, float]) -> list[str]:
+    """只平掉演练新增的非基线仓位并清扫非基线挂单，严格保留 baseline 仓位不动。"""
+    problems: list[str] = []
+    _cancel_non_baseline_open_orders(ctx, baseline)
+    current = ctx.actual()
+    if not _positions_equal(current, baseline):
+        base_opts = {k: v for k, v in baseline.items() if k != PERP_COL}
+        base_perp = float(baseline.get(PERP_COL, 0.0))
+        old_offset = ctx.rebalancer.limit_offset_pct
+        old_timeout = ctx.rebalancer.fill_timeout_seconds
+        try:
+            ctx.rebalancer.limit_offset_pct = max(float(old_offset), 0.05)
+            ctx.rebalancer.fill_timeout_seconds = max(float(old_timeout), 15.0)
+            # 对每个非基线合约显式给 0.0，基线合约保持原值（delta=0 不下单）
+            target_opts = {**base_opts}
+            for sym in current:
+                if sym != PERP_COL and sym not in base_opts:
+                    target_opts[sym] = 0.0
+            run_target(ctx, tag="restore", option_target=target_opts, perp_target=base_perp)
+        finally:
+            ctx.rebalancer.limit_offset_pct = old_offset
+            ctx.rebalancer.fill_timeout_seconds = old_timeout
+    left = ctx.actual()
+    if not _positions_equal(left, baseline):
+        problems.append(f"恢复后仓位 {left} != 基线 {baseline}")
+    remaining_opens = [
+        o.get("order_id")
+        for o in (ctx.rest.private_get("private/get_open_orders_by_currency", {"currency": "BTC"}) or [])
+        if o.get("instrument_name") not in baseline
+    ]
+    if remaining_opens:
+        problems.append(f"恢复后仍有非基线挂单: {remaining_opens}")
+    return problems
+
+
+def pick_partial_fill_candidates(
+    rest,
+    *,
+    exclude: set[str] | None = None,
+    max_ask_depth: float = 15.0,
+    min_price: float = 0.0015,
+    max_price: float = 0.03,
+) -> tuple[list[dict], list[dict]]:
+    """挑选适合演练「精确吃掉 ask0 并在 ask0<ask1 阶梯挂单超时」的廉价期权。
+
+    返回 (primary_candidates, dependent_short_candidates)：
+    - primary：ask0 深度小（0.2..max_ask_depth）、存在阶梯价差（无 ask1 或 ask1 > ask0）、
+      买盘深度足以在最坏全成时一键平仓；优先按「有档位断层 → ask0 最小 → 买盘最深」排序。
+    - dependent_short：用于验证 Phase B 屏障（非基线、价差可控的廉价合约）。
+    """
+    excluded = set(exclude or ())
+    summaries = rest.public_get("public/get_book_summary_by_currency", {"currency": "BTC", "kind": "option"}) or []
+    instruments = {
+        i["instrument_name"]: i
+        for i in (rest.public_get("public/get_instruments", {"currency": "BTC", "kind": "option", "expired": False}) or [])
+    }
+    soon = int(time.time() * 1000) + 2 * 86_400_000
+    pre: list[tuple[float, float, float, str]] = []
+    for s in summaries:
+        name = str(s.get("instrument_name", ""))
+        if not name or name in excluded:
+            continue
+        inst = instruments.get(name)
+        if not inst or int(inst.get("expiration_timestamp", 0)) < soon:
+            continue
+        bid = float(s.get("bid_price") or 0.0)
+        ask = float(s.get("ask_price") or 0.0)
+        mark = float(s.get("mark_price") or 0.0)
+        if min_price <= ask <= max_price and bid >= 0.001:
+            pre.append((ask, bid, mark, name))
+    pre.sort()
+
+    primaries: list[dict] = []
+    dependents: list[dict] = []
+    for _ask, _bid, mark, name in pre[:35]:
+        book = rest.public_get("public/get_order_book", {"instrument_name": name, "depth": 5}) or {}
+        asks = book.get("asks") or []
+        bids = book.get("bids") or []
+        if not asks or not bids:
+            continue
+        ask0_p, ask0_q = float(asks[0][0]), float(asks[0][1])
+        ask1_p = float(asks[1][0]) if len(asks) > 1 else None
+        bid0_p, bid0_q = float(bids[0][0]), float(bids[0][1])
+        total_bid = sum(float(q) for _, q in bids)
+        has_gap = ask1_p is None or ask1_p > ask0_p + 1e-12
+        gap_ratio = 1.0 if ask1_p is None else (ask1_p - ask0_p) / max(ask0_p, 1e-9)
+        entry = {
+            "instrument": name,
+            "ask0_price": ask0_p,
+            "ask0_size": ask0_q,
+            "ask1_price": ask1_p,
+            "bid0_price": bid0_p,
+            "bid0_size": bid0_q,
+            "total_bid": total_bid,
+            "mark_price": mark or (ask0_p + bid0_p) / 2.0,
+            "has_gap": has_gap,
+            "gap_ratio": gap_ratio,
+        }
+        if bid0_q >= 0.5 and ask0_q >= 0.5:
+            dependents.append(entry)
+        if has_gap and 0.2 <= ask0_q <= max_ask_depth and total_bid >= ask0_q + 0.5:
+            primaries.append(entry)
+
+    # 排序：优先 ask0 小（最易一次性吃空、名义极低）且买盘深（平仓零压力），其次档位断层大
+    primaries.sort(key=lambda x: (0 if x["total_bid"] >= x["ask0_size"] + 5.0 else 1, x["ask0_size"], -x["gap_ratio"], -x["bid0_size"]))
+    return primaries, dependents
+
+
+def partial_fill_drill(
+    ctx: Context,
+    *,
+    timeout_seconds: float = 3.0,
+    max_attempts: int = 2,
+    max_excess: float = 10.0,
+) -> list[dict]:
+    """保留基线仓位的两阶段演练：
+    1) 零成交超时撤单（远离市价限价单 limit_offset_pct=-0.40）；
+    2) 阶梯盘口部分成交 → 超时撤单 → Phase B 屏障阻断 D 腿（limit_offset_pct=0.0 精确挂 ask0）。
+    每阶段结束后自动恢复到演练前基线仓位。
+    """
+    baseline = ctx.actual()
+    base_opts = {k: v for k, v in baseline.items() if k != PERP_COL}
+    base_perp = float(baseline.get(PERP_COL, 0.0))
+    primaries, dependents = pick_partial_fill_candidates(ctx.rest, exclude=set(baseline))
+    if not primaries:
+        return [{"name": "部分成交演练", "problems": ["未找到符合阶梯盘口条件的非基线期权合约"]}]
+
+    results: list[dict] = []
+    min_order_val = float(ctx.cfg.get("execution", {}).get("min_order_value", 0.001))
+    old_offset = ctx.rebalancer.limit_offset_pct
+    old_timeout = ctx.rebalancer.fill_timeout_seconds
+
+    # --- 阶段 1：远离市价限价单 → 零成交超时撤单 ---
+    c0 = primaries[0]
+    sym0 = c0["instrument"]
+    # 保证按 mid 计算名义价值 >= min_order_value（不会被规划期跳过）
+    amt0 = max(1.0, round((min_order_val * 1.5) / max(c0["mark_price"], 1e-4), 1))
+    try:
+        ctx.rebalancer.limit_offset_pct = -0.40
+        ctx.rebalancer.fill_timeout_seconds = float(timeout_seconds)
+        t0 = int(time.time() * 1000)
+        rc0, plan0 = run_target(
+            ctx,
+            tag="timeout-zero-fill",
+            option_target={**base_opts, sym0: amt0},
+            perp_target=base_perp,
+        )
+        got0 = ctx.actual().get(sym0, 0.0)
+        probs0 = check_books_by_history(ctx, t0, [sym0])
+        status0 = _live_status()
+        opens0 = [
+            o.get("order_id")
+            for o in (ctx.rest.private_get("private/get_open_orders_by_currency", {"currency": "BTC"}) or [])
+            if o.get("instrument_name") not in baseline
+        ]
+        if got0 > 1e-9:
+            probs0.append(f"远离市价单意外成交 {got0}/{amt0}")
+        if rc0 != 1 or status0 != "partial":
+            probs0.append(f"零成交超时返回码 {rc0} / 状态 {status0}，期望 1 / partial")
+        if opens0:
+            probs0.append(f"超时后仍有非基线挂单: {opens0}")
+        limit_px0 = plan0.orders[0].limit_price if plan0.orders else None
+        results.append({
+            "name": "零成交超时撤单",
+            "instrument": sym0,
+            "limit_price": limit_px0,
+            "ask0_price": c0["ask0_price"],
+            "ordered": amt0,
+            "filled": got0,
+            "rc": rc0,
+            "status": status0,
+            "messages": list(getattr(plan0, "messages", [])),
+            "problems": probs0,
+        })
+    finally:
+        ctx.rebalancer.limit_offset_pct = old_offset
+        ctx.rebalancer.fill_timeout_seconds = old_timeout
+        restore_probs = restore_to_baseline(ctx, baseline)
+        if restore_probs and results:
+            results[-1]["problems"].extend(restore_probs)
+
+    # --- 阶段 2：精确挂 ask0 阶梯盘口部分成交 → 超时撤单 → Phase B 屏障阻断 D 腿 ---
+    attempt_records: list[dict] = []
+    triggered_partial = False
+    for attempt_idx, cand in enumerate(primaries[: max(max_attempts, 1)], start=1):
+        sym = cand["instrument"]
+        dep_list = [d for d in dependents if d["instrument"] != sym]
+        dep = dep_list[0] if dep_list else None
+        dep_sym = dep["instrument"] if dep else None
+        dep_amt = max(0.5, round((min_order_val * 1.5) / max(dep["mark_price"], 1e-4), 1)) if dep else 0.0
+
+        # 下单前实时重读盘口，取最新 ask0 深度与价差
+        live_book = ctx.rest.public_get("public/get_order_book", {"instrument_name": sym, "depth": 5}) or {}
+        asks = live_book.get("asks") or []
+        bids = live_book.get("bids") or []
+        if not asks or not bids:
+            continue
+        ask0_p, ask0_q = float(asks[0][0]), float(asks[0][1])
+        ask1_p = float(asks[1][0]) if len(asks) > 1 else None
+        total_bid = sum(float(q) for _, q in bids)
+        excess = min(float(max_excess), max(0.5, round(total_bid - ask0_q, 1)))
+        ordered = round(ask0_q + excess, 1)
+        if ordered * ask0_p < min_order_val:
+            ordered = round(max(ordered, (min_order_val * 1.5) / max(ask0_p, 1e-4)), 1)
+
+        try:
+            ctx.rebalancer.limit_offset_pct = 0.0
+            ctx.rebalancer.fill_timeout_seconds = float(timeout_seconds)
+            t1 = int(time.time() * 1000)
+            target_opts = {**base_opts, sym: ordered}
+            if dep_sym:
+                target_opts[dep_sym] = -dep_amt
+            rc1, plan1 = run_target(
+                ctx,
+                tag=f"partial-attempt-{attempt_idx}",
+                option_target=target_opts,
+                perp_target=base_perp,
+            )
+            actual_after = ctx.actual()
+            got = actual_after.get(sym, 0.0)
+            dep_got = actual_after.get(dep_sym, 0.0) if dep_sym else 0.0
+            checked_syms = [sym] + ([dep_sym] if dep_sym else [])
+            probs1 = check_books_by_history(ctx, t1, checked_syms)
+            status1 = _live_status()
+            opens1 = [
+                o.get("order_id")
+                for o in (ctx.rest.private_get("private/get_open_orders_by_currency", {"currency": "BTC"}) or [])
+                if o.get("instrument_name") not in baseline
+            ]
+            if opens1:
+                probs1.append(f"超时后仍有非基线挂单: {opens1}")
+
+            dep_submitted = _labelled_history(ctx, dep_sym, t1) if dep_sym else []
+            blocked = list(getattr(plan1, "blocked_dependents", []))
+            confirmed_orders = list(getattr(plan1, "confirmed_orders", []))
+            partial_flagged = any(bool(o.get("partial_cancelled")) for o in confirmed_orders)
+            limit_px1 = plan1.orders[0].limit_price if plan1.orders else None
+
+            rec = {
+                "name": f"部分成交超时撤单(attempt {attempt_idx})",
+                "instrument": sym,
+                "dependent_short": dep_sym,
+                "ask0_price": ask0_p,
+                "ask0_size_before": ask0_q,
+                "ask1_price": ask1_p,
+                "limit_price": limit_px1,
+                "ordered": ordered,
+                "filled": got,
+                "dependent_filled": dep_got,
+                "dependent_blocked": (dep_sym in blocked and not dep_submitted) if dep_sym else True,
+                "partial_cancelled_flag": partial_flagged,
+                "confirmed_orders": confirmed_orders,
+                "rc": rc1,
+                "status": status1,
+                "messages": list(getattr(plan1, "messages", [])),
+                "problems": probs1,
+            }
+            if 1e-9 < got < ordered - 1e-9:
+                triggered_partial = True
+                if rc1 != 1 or status1 != "partial":
+                    probs1.append(f"部分成交 {got}/{ordered} 但返回码 {rc1} / 状态 {status1}，期望 1 / partial")
+                if not partial_flagged:
+                    probs1.append("confirmed_orders 缺少 partial_cancelled=True 标记")
+                if dep_sym and (dep_submitted or dep_sym not in blocked):
+                    probs1.append(f"Phase B 部分成交后未阻断 D 腿 {dep_sym}: submitted={len(dep_submitted)}, blocked={blocked}")
+                rec["outcome"] = "partial_fill_verified"
+            elif got <= 1e-9:
+                rec["outcome"] = "zero_fill_timeout"
+                rec["note"] = "下单瞬间 ask0 已被吃走，形成零成交超时撤单"
+            else:
+                rec["outcome"] = "full_fill_by_mm"
+                rec["note"] = f"等待 {timeout_seconds}s 期间盘口被补满全成（{got}/{ordered}），账本已核对"
+            attempt_records.append(rec)
+        finally:
+            ctx.rebalancer.limit_offset_pct = old_offset
+            ctx.rebalancer.fill_timeout_seconds = old_timeout
+            restore_probs = restore_to_baseline(ctx, baseline)
+            if restore_probs and attempt_records:
+                attempt_records[-1]["problems"].extend(restore_probs)
+
+        if triggered_partial:
+            break
+
+    results.extend(attempt_records)
+    return results
+
+
+# ---------------------------------------------------------------------------
 # 故障注入（只在模拟交易所上）
 # ---------------------------------------------------------------------------
 
