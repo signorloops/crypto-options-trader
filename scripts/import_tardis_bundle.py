@@ -453,7 +453,10 @@ def import_tardis_bundle(
     )
 
     if not delivery.empty:
-        delivery = delivery.reindex(underlying_close.index).dropna()
+        # 保留 [start, end] 区间内全部交割价（含快照缺口日），避免次日补结算时丢交割价
+        delivery = delivery.loc[
+            (delivery.index >= ordered_days[0]) & (delivery.index <= ordered_days[-1])
+        ].dropna()
     if not funding.empty:
         funding = funding.reindex(underlying_close.index).dropna()
 
@@ -679,7 +682,11 @@ def main(argv: list[str] | None = None) -> int:
             ),
             snapshots=[by_day[d][0] for d in ordered],
             funding_8h=funding.reindex(pd.DatetimeIndex(ordered)).dropna() if not funding.empty else pd.Series(dtype=float),
-            delivery_prices=delivery.reindex(pd.DatetimeIndex(ordered)).dropna() if not delivery.empty else pd.Series(dtype=float),
+            delivery_prices=(
+                delivery.loc[(delivery.index >= ordered[0]) & (delivery.index <= ordered[-1])].dropna()
+                if not delivery.empty
+                else pd.Series(dtype=float)
+            ),
             source=args.source_label,
             metadata={"currency": args.currency.upper(), "target_hour_utc": args.target_hour_utc},
         )

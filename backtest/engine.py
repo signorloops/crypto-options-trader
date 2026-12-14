@@ -301,11 +301,12 @@ class BacktestEngine:
 
     @staticmethod
     def _collect_creation_dates(snapshots: list | None) -> dict[str, str]:
+        """收集每个合约最早出现的 creation_date（避免后日快照覆盖导致周权误判为日权）。"""
         creation_dates: dict[str, str] = {}
         for snap in snapshots or []:
             for q in getattr(snap, "quotes", []):
                 cd = getattr(q, "creation_date", None)
-                if cd:
+                if cd and (q.raw_symbol not in creation_dates or cd < creation_dates[q.raw_symbol]):
                     creation_dates[q.raw_symbol] = cd
         return creation_dates
 

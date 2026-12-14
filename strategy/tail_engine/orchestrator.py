@@ -369,6 +369,12 @@ def simulate_wheel_with_tail(
         if track_nav else None
     )
 
+    norm_delivery: pd.Series | None = None
+    if delivery_prices is not None and len(delivery_prices):
+        norm_delivery = delivery_prices.copy()
+        norm_delivery.index = pd.DatetimeIndex(norm_delivery.index).tz_localize(None).normalize()
+        norm_delivery = norm_delivery[~norm_delivery.index.duplicated(keep="last")].sort_index().dropna()
+
     for i, date in enumerate(underlying_close.index):
         snap, _ts = resolve_decision_snapshot(
             snapshots, date, decision_hour_utc, on_missing="skip",
@@ -385,9 +391,13 @@ def simulate_wheel_with_tail(
             else underlying_close[col].iloc[: i + 1]
         )
 
-        day_delivery: float | None = None
-        if delivery_prices is not None and date in delivery_prices.index:
-            day_delivery = float(delivery_prices.loc[date])
+        day_delivery: dict[str, float] | None = None
+        if norm_delivery is not None:
+            # 传截至当日的因果交割价映射（<= date，无前视），使缺口日后补结算的腿
+            # 按各自到期日取价，与 BacktestEngine / 实盘口径一致。
+            causal = norm_delivery.loc[norm_delivery.index <= pd.Timestamp(date).normalize()]
+            if len(causal):
+                day_delivery = {d.date().isoformat(): float(v) for d, v in causal.items()}
 
         sizing_equity = tracker.mark_to_market(date, snap, spot) if tracker is not None else None
 

@@ -208,6 +208,33 @@ class TardisBundleAndWalkForwardSmokeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             import_tardis_bundle([], tmp)
 
+    def test_import_preserves_gap_day_delivery_prices(self) -> None:
+        """Tardis 原始 CSV 缺某一天时，导入的 bundle 须保留该缺口日在 delivery_csv 中的交割价。"""
+        close, snaps = generate_synthetic_option_chain("BTC", trading_days=4, seed=11)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            raw_dir = tmp_root / "raw"
+            bundle_dir = tmp_root / "bundle"
+            raw_dir.mkdir()
+            # 跳过第 2 天（snaps[1]），模拟单日断流
+            gap_day = close.index[1]
+            for idx in (0, 2, 3):
+                snap = snaps[idx]
+                out_gz = raw_dir / f"deribit_options_chain_{snap.timestamp.strftime('%Y-%m-%d')}_OPTIONS.csv.gz"
+                write_tardis_csv_gz_from_snapshot(snap, out_gz, include_noise_rows=False)
+            delivery_csv = tmp_root / "delivery_prices.csv"
+            close.iloc[:, 0].rename("price").to_csv(delivery_csv)
+
+            import_tardis_bundle(
+                discover_tardis_files(raw_dir),
+                bundle_dir,
+                delivery_csv=delivery_csv,
+            )
+            loaded = load_bundle(bundle_dir)
+            self.assertEqual(len(loaded.snapshots), 3)
+            self.assertIn(gap_day, loaded.delivery_prices.index)
+            self.assertAlmostEqual(float(loaded.delivery_prices.loc[gap_day]), float(close.iloc[1, 0]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -59,10 +59,19 @@ class HistoricalMarketBundle:
             funding.index = pd.DatetimeIndex(funding.index).tz_localize(None).normalize()
             funding = funding.reindex(close.index).dropna(how="all")
         delivery = self.delivery_prices
-        if not delivery.empty:
+        if not delivery.empty and not close.empty:
             delivery = delivery.copy()
             delivery.index = pd.DatetimeIndex(delivery.index).tz_localize(None).normalize()
-            delivery = delivery.reindex(close.index).dropna()
+            # 按起止日期范围切片而非 reindex(close.index)：快照缺口日（如交易所/Tardis
+            # 单日断流）对应的交割价必须保留，否则次日结算缺口日到期腿会误报
+            # DeliveryPriceMissingError。
+            if start is not None:
+                delivery = delivery.loc[delivery.index >= pd.Timestamp(start).normalize()]
+            if end is not None:
+                delivery = delivery.loc[delivery.index <= pd.Timestamp(end).normalize()]
+            delivery = delivery.dropna()
+        elif not delivery.empty:
+            delivery = pd.Series(dtype=float)
 
         return HistoricalMarketBundle(
             underlying_close=close,
