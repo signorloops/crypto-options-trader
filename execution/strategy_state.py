@@ -7,17 +7,20 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
 from execution.fills import option_fill_cashflow
 from models.instruments import PERP_COL
-from models.option_math import coerce_utc
+from models.option_math import coerce_utc, dte_at, is_settled, parse_option_symbol
 from models.symbols import OptionQuote
 from strategy.lots import (
     UsdLot,
     close_lots_when_perp_flat,
     open_usd_lot,
+    reduce_lots_usd,
+    short_perp_usd,
     weighted_basis_usd,
 )
 from strategy.premium_pool import PremiumPool
@@ -431,3 +434,243 @@ def strategy_from_positions(
         raise RuntimeError("无法由实际仓位重建策略状态: " + "; ".join(problems))
     sync_phase(st)
     return st, wings
+
+
+def converge_partial_strategy(
+    committed: dict | None,
+    pending: dict | None,
+    *,
+    recorded: dict[str, float],
+    actual: dict[str, float],
+    fills: list[dict],
+    partial_decision_ts: Any,
+    decision_ts: Any,
+    decision_date: str,
+    quote_for: Callable[[str], OptionQuote | None],
+    spot: Callable[[], float | None] | float | None = None,
+    daily_max_dte: int = 3,
+    daily_take_profit_pct: float | None = None,
+    perp_spec=None,
+    perp_tolerance: float = 1.0,
+) -> tuple[WheelState, dict[str, tuple[OptionQuote, float]], dict[str, Any]]:
+    """partial 次日自动收敛（审查 P1-1）：由交易所仓位与两份账本重建「就是交易所仓位」的策略状态。
+
+    partial 不推进 committed strategy（S0 = 当日起点账本），本轮 propose 的结果
+    （S1 = pending）随 partial 一起落盘。次日 S0 已不是交易所仓位（F4 / SoundBasis），
+    旧实现在这里整体拒绝、直到人工 --adopt-state 清空 strategy。本函数改为按腿重建：
+
+    - 仓位一律以交易所为准：实时仓位 ``actual`` 给出未到期的腿与 perp；partial 结束时
+      记录的 ``recorded`` 给出「partial 之后才到期、仍待策略结算」的腿（交易所已交割，
+      实时仓位里看不到）——仅当 perp 自记录以来没变（记录之后没有未落盘的运行动过
+      它，否则这些腿的转换可能已做过）。自动收敛前 positions_match 已保证这一点；
+      --adopt-state（崩溃之后）则可能不满足，此时这些腿不再结算。
+    - 每条腿的策略字段按 S1 → S0 查找：tenor、exit_policy_id、take_profit_pct、quote
+      原样保留；entry_mark 与 reconcile_strategy_to_actual 同源（全量 fills 的开仓 VWAP，
+      无成交时沿用账本值）。两份账本都不认识的实时腿按快照重建（与冷启动同口径），
+      exit policy 按 tenor 取开仓时的规则。
+    - perp 张数取交易所。USD lots：交易所 perp 与 S1 一致 → 用 S1 的 lots（本轮的
+      币/USD 转换已成交）；与 S0 一致 → 用 S0 的 lots，并**保留 S0 中在 partial 之前
+      已到期的腿**，由本次 propose 重做结算与 perp 转换（转换没有成交，等于把 C3 的
+      同日重跑推迟一天）；两者都不一致（perp 部分成交）→ 以 S1（无 S1 时 S0）为底、
+      按差额 FIFO 缩减 lots 或补一笔按当前 spot 计价的 lot，不重做结算，绝不重复转换。
+    - 权利金池与 commit 同口径：从全量 fills 重建。
+
+    无法表示的仓位（多头 perp、同向两条多头期权、快照里找不到的未知实时合约）抛
+    RuntimeError——调用方据此拒绝按策略决策（降风险通道仍按实际仓位运行）。
+
+    返回 (state, wings, audit)；audit 记录每条腿 / lots 的来源，供落盘审计。
+    """
+    from models.perp import PERP_INSTRUMENT, get_perp_spec
+    from strategy.tail_engine.state import _merge_wings
+    from strategy.wheel import wheel_positions
+
+    spec = perp_spec or get_perp_spec(PERP_INSTRUMENT)
+    s0, w0 = strategy_from_dict(committed)
+    s1, w1 = strategy_from_dict(pending) if pending else (None, None)
+    problems: list[str] = []
+    notes: list[str] = []
+
+    p_perp = float(actual.get(PERP_COL, 0.0))
+    if p_perp > perp_tolerance - 1e-9:
+        problems.append(f"多头 perp {p_perp:g} 张（BTC 本位策略只持有空 perp = USD）")
+
+    if s1 is not None and abs(p_perp - s1.perp_contracts) < perp_tolerance:
+        base, base_name, redo = s1, "pending", False
+    elif abs(p_perp - s0.perp_contracts) < perp_tolerance:
+        base, base_name, redo = s0, "committed", True
+    else:
+        base, base_name, redo = (s1, "pending", False) if s1 is not None else (s0, "committed", False)
+
+    known_shorts: dict[str, tuple[ShortLeg, str]] = {}
+    known_wings: dict[str, tuple[str, OptionQuote, str]] = {}
+    for label, st_src, wings_src in (("committed", s0, w0), ("pending", s1, w1)):
+        if st_src is None:
+            continue
+        for leg in st_src.shorts:  # 后写覆盖先写：S1 优先
+            known_shorts[leg.quote.raw_symbol] = (leg, label)
+        for side, (quote, _qty) in (wings_src or {}).items():
+            known_wings[quote.raw_symbol] = (side, quote, label)
+
+    vwaps = _fill_vwap_by_instrument(fills)
+    leg_sources: dict[str, str] = {}
+    wing_sources: dict[str, str] = {}
+    shorts: list[ShortLeg] = []
+    wings: dict[str, tuple[OptionQuote, float]] = {}
+
+    def _short(sym: str, contracts: float, *, allow_rebuild: bool) -> ShortLeg | None:
+        known = known_shorts.get(sym)
+        if known is not None:
+            leg, source = copy.deepcopy(known[0]), known[1]
+        elif allow_rebuild:
+            quote = quote_for(sym)
+            if quote is None:
+                problems.append(f"{sym} 不在两份账本中，也不在当前期权链快照中")
+                return None
+            daily = dte_at(quote.expiry_str, decision_date) <= daily_max_dte
+            leg = ShortLeg(
+                quote, float(quote.mark), "daily" if daily else "weekly", quote.option_type, contracts,
+                exit_policy_id="daily_take_profit" if daily else "default",
+                take_profit_pct=daily_take_profit_pct if daily else None,
+            )
+            source = "rebuilt"
+        else:
+            notes.append(f"已交割的 {sym}（{contracts:g} 张）两份账本都不认识，交易所已结算，跳过")
+            return None
+        leg.contracts = contracts
+        if sym in vwaps:
+            leg.entry_mark = vwaps[sym]
+        leg_sources[sym] = source
+        return leg
+
+    def _wing(sym: str, qty: float, *, live: bool) -> None:
+        known = known_wings.get(sym)
+        if known is not None:
+            side, quote, source = known
+        elif live:
+            quote = quote_for(sym)
+            if quote is None:
+                problems.append(f"{sym} 不在两份账本中，也不在当前期权链快照中")
+                return
+            side, source = quote.option_type, "rebuilt"
+        else:
+            notes.append(f"已交割的多头 {sym} 两份账本都不认识，跳过")
+            return
+        if side in wings:
+            message = f"同向多头期权不止一条（{wings[side][0].raw_symbol} 与 {sym}）"
+            if live:
+                problems.append(message)
+            else:
+                notes.append(message + "，已交割的一条不计入")
+            return
+        wings[side] = (quote, qty)
+        wing_sources[sym] = source
+
+    # 1) 未到期的实时仓位（交易所为准）
+    for sym, raw_qty in sorted(actual.items()):
+        qty = float(raw_qty)
+        if sym == PERP_COL or abs(qty) < 1e-9:
+            continue
+        parsed = parse_option_symbol(sym)
+        if parsed is None:
+            problems.append(f"无法识别的合约 {sym}")
+            continue
+        if is_settled(parsed.expiry_str, decision_ts):
+            continue
+        if qty < 0:
+            leg = _short(sym, -qty, allow_rebuild=True)
+            if leg is not None:
+                shorts.append(leg)
+        else:
+            _wing(sym, qty, live=True)
+
+    # 2) partial 结束时仍持有、此后才到期的腿：交易所已交割，策略尚未结算。
+    #    记录之后若有未落盘的运行（崩溃后 --adopt-state）动过 perp，这些腿的币/USD 转换
+    #    可能已经做过——不再结算（宁可少转一次，绝不重复转换，F4 反例 A）。自动收敛前
+    #    positions_match 已核对记录 = 交易所，这一条件恒成立。
+    recorded_perp = float(recorded.get(PERP_COL, 0.0))
+    settle_held = abs(p_perp - recorded_perp) < perp_tolerance
+    for sym, raw_qty in sorted(recorded.items()):
+        qty = float(raw_qty)
+        if sym == PERP_COL or abs(qty) < 1e-9:
+            continue
+        parsed = parse_option_symbol(sym)
+        if parsed is None or not is_settled(parsed.expiry_str, decision_ts):
+            continue
+        if is_settled(parsed.expiry_str, partial_decision_ts):
+            continue  # partial 之前已交割：交给下面的 redo 判定
+        if not settle_held:
+            notes.append(
+                f"{sym} 记录后已交割，但 perp 自记录以来已变（{recorded_perp:g} → {p_perp:g}），"
+                "可能已被未落盘的运行结算，不再结算"
+            )
+            continue
+        if qty < 0:
+            leg = _short(sym, -qty, allow_rebuild=False)
+            if leg is not None:
+                shorts.append(leg)
+        else:
+            _wing(sym, qty, live=False)
+
+    # 3) perp 转换没有成交（交易所 perp = S0）：S0 中 partial 之前已到期的腿留给本次 propose 重做结算
+    redo_legs: list[str] = []
+    if redo:
+        held = {leg.quote.raw_symbol for leg in shorts}
+        for leg in s0.shorts:
+            sym = leg.quote.raw_symbol
+            if sym in held or not is_settled(leg.quote.expiration_utc, partial_decision_ts):
+                continue
+            shorts.append(copy.deepcopy(leg))
+            leg_sources[sym] = "committed:redo_settlement"
+            redo_legs.append(sym)
+
+    if problems:
+        raise RuntimeError("partial 次日自动收敛失败: " + "; ".join(problems))
+
+    st = WheelState(shorts=shorts, perp_contracts=p_perp, lots=copy.deepcopy(base.lots))
+    lots_note = "kept"
+    if abs(p_perp - base.perp_contracts) >= perp_tolerance:
+        if abs(p_perp) < perp_tolerance:
+            close_lots_when_perp_flat(st.lots)
+            lots_note = "closed (perp flat)"
+        else:
+            diff_usd = short_perp_usd(p_perp, spec) - short_perp_usd(base.perp_contracts, spec)
+            if diff_usd < 0:
+                reduce_lots_usd(st.lots, -diff_usd)
+                lots_note = f"reduced {-diff_usd:,.0f} USD (FIFO)"
+            else:
+                spot_value = spot() if callable(spot) else spot
+                strike = float(spot_value) if spot_value and float(spot_value) > 0 else float(base.basis_strike)
+                if strike <= 0:
+                    raise RuntimeError("partial 次日自动收敛失败: perp 多出的 USD 无法计价（无 spot / basis）")
+                st.lots.append(open_usd_lot(
+                    source_call_symbol="converged",
+                    settlement_event_id=f"converge:{decision_date}",
+                    option_contracts=diff_usd / strike,
+                    strike_usd=strike,
+                    perp_instrument=spec.symbol,
+                    perp_contracts=-diff_usd / spec.contract_size_usd,
+                ))
+                lots_note = f"added {diff_usd:,.0f} USD @ {strike:,.0f}"
+    st.basis_strike = weighted_basis_usd(st.lots)
+    apply_fills_to_premium(st.premium, fills, date=decision_date)
+    sync_phase(st)
+
+    book = wheel_positions(st)
+    _merge_wings(book, wings)
+    audit = {
+        "kind": "auto_converge",
+        "decision_date": decision_date,
+        "base": base_name,
+        "perp": {
+            "exchange": p_perp,
+            "pending": s1.perp_contracts if s1 is not None else None,
+            "committed": s0.perp_contracts,
+        },
+        "lots": lots_note,
+        "legs": leg_sources,
+        "wings": wing_sources,
+        "redo_settlement": redo_legs,
+        "notes": notes,
+        "book": book,
+    }
+    return st, wings, audit

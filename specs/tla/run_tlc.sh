@@ -115,9 +115,17 @@ run FAIL OrderLifecycle "$c" "fixed    / NoOrphanOnReturn + late landing"
 
 echo "== RunProtocol：跨轮 / 跨日状态推进 =="
 run FAIL RunProtocol "$HERE/RunProtocol.cfg"       "current  / SoundBasis"
-run PASS RunProtocol "$HERE/RunProtocol_fixed.cfg" "fixed    / SoundBasis"
+run PASS RunProtocol "$HERE/RunProtocol_fixed.cfg" "fixed    / SoundBasis + NoStaleRefusal"
+# F4 单独（审查 P1-1 修复前）：SoundBasis 成立，但 partial 次日被拒（NoStaleRefusal 反例）
+for inv in SoundBasis NoStaleRefusal; do
+  cfg "rp_f4only_${inv}" "CONSTANTS FIX = TRUE CONVERGE = FALSE PARTIALS = TRUE MaxDay = 4
+SPECIFICATION Spec
+INVARIANTS $inv
+CHECK_DEADLOCK FALSE"; c="$CFG"
+  run "$([[ $inv == SoundBasis ]] && echo PASS || echo FAIL)" RunProtocol "$c" "F4 only  / $inv"
+done
 for fix in FALSE TRUE; do
-  cfg "rp_adopt_${fix}" "CONSTANTS FIX = $fix PARTIALS = FALSE MaxDay = 4
+  cfg "rp_adopt_${fix}" "CONSTANTS FIX = $fix CONVERGE = $fix PARTIALS = FALSE MaxDay = 4
 SPECIFICATION Spec
 INVARIANTS SoundBasis
 CHECK_DEADLOCK FALSE"; c="$CFG"

@@ -31,6 +31,11 @@ class LiveExecutionState:
     # P0-5：committed WheelState + wings 快照；缺省 None = 冷启动 mark-replay。
     strategy: dict | None = None
     strategy_committed_at: str = ""
+    # 审查 P1-1：partial 时本轮 propose 出的策略状态（未 commit）。次日自动收敛用它
+    # 找回当日新开腿的 tenor / exit policy / 止盈与本轮的 lots 变化；其余状态一律为 None。
+    pending_strategy: dict | None = None
+    # 只追加的审计记录：自动收敛（auto_converge）、降风险通道（emergency_reduce）。
+    audit_log: list[dict] = field(default_factory=list)
     version: int = 2
 
     @classmethod

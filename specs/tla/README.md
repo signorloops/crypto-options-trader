@@ -135,6 +135,16 @@ D3  决策基于 {put}@D1：它不知道 D2 的 perp 和 lots，会重新做一�
 
 最初的规则（adopt 一律清空、partial 次日一律拒绝）同样通过，但会丢掉一致的 strategy、拒绝无害的 partial；现规则在 `FIX = TRUE` 下穷举通过（78,768 / 20,736 个状态）。
 
+**F4 的可用性缺口（深度审查 P1-1，2026-12-15 修复）。** 上面的规则保住了 `SoundBasis`，但「partial 改动了仓位 → 次日 strategy 必然与交易所不一致 → `--execute` 永久拒绝」；唯一出路 `--adopt-state` 又会清空 strategy，丢掉 lots / basis / entry_mark / 止盈策略。模型新增常量 `CONVERGE` 与不变式 `NoStaleRefusal`（空闲、partial、跨日、本地记录的仓位与交易所一致时不得拒绝）：`FIX = TRUE, CONVERGE = FALSE`（即 P1-1 修复前）下 `SoundBasis` 通过、`NoStaleRefusal` 失败，反例为「D1 冷启动卖 put → D2 partial（只买到 perp）→ D3 拒绝」。修复规则（`CONVERGE = TRUE`）：
+- partial 时把本轮 proposed strategy（S1）存为 `pending_strategy`，committed（S0）不变。
+- 次日（`status = partial` 且 `decision_date < 今天`）在 `_check_strategy_basis` 之前自动收敛（`execution/strategy_state.py::converge_partial_strategy`）：按 perp 选基准——交易所 perp ≈ S1 → 以 S1 为基准（partial 轮的结算已执行，不重做）；≈ S0 → 以 S0 为基准，并把 partial 轮之前到期的 S0 腿留给本次 `propose` 重做结算；都不像 → 以 S1（否则 S0）为基准并按交易所 perp 调整 lots（缩减 FIFO / 按 spot 补一笔 / 归零）。仍持有的腿按交易所账本取，元数据 S1 → S0 → 按快照重建；partial 结束时还持有、之后已到期的腿只在交易所 perp ≈ 记录 perp（结算尚未发生）时才保留给结算。收敛结果必须通过 `strategy_book_matches` 才会写回；无法表示的仓位照旧拒绝。
+- `--adopt-state` 在 strategy 不一致时同样先尝试收敛（以 strategy 为 S0、本地记录仓位为 P_rec），只有收敛失败才退回旧行为（清空 strategy）。崩溃后 adopt 的反例 A 由上面「已到期腿的 perp 参照」规则堵住：D2 已执行的接管（perp 已变）不会在 D3 重做。
+- 模型中收敛决策以 `CvBook` 为账本、持久化到 `st`；`FIX = TRUE, CONVERGE = TRUE` 下 `SoundBasis + NoStaleRefusal` 同时成立。
+
+> 验证说明：修改模型的那台机器没有 Java，TLC 没有在本地跑，结果以 CI `tla` job 为准。本地用逐 action 对照的 Python 广度优先复刻做了穷举：复刻在去掉 `pend` 字段时精确复现上面的 78,768 / 20,736 个状态；新模型 `FIX = CONVERGE = TRUE` 下 `SoundBasis + NoStaleRefusal` 通过（112,360 个状态），`PARTIALS = FALSE` 通过（24,488），`FIX = TRUE, CONVERGE = FALSE` 下 `SoundBasis` 通过（83,160）、`NoStaleRefusal` 失败，`current` 照旧失败。
+
+布尔账本模型无法表达「perp 数量」，所以「双重结算」只能在模型里以「到期腿是否保留」近似；数量层面由 `tests/test_partial_convergence.py::RedoSettlementEndToEndTest` 用真实 `propose_live_day` 覆盖（漏掉的接管次日补做、已执行的接管不重做）。
+
 **F5 + F6：** 引入显式的 `UNKNOWN` 结果，它与 ABORTED 同样中止本轮并拉下屏障：
 - `reconcile_after_transient`：查挂单失败或撤单失败时返回 UNKNOWN，不再当作「无挂单」；撤单后按 label 查本腿成交（`get_user_trades_by_instrument` 过滤 label，或 `get_order_history_by_instrument`）并记入 `confirmed_orders`。
 - `_capture_partial_fill` 失败、`_try_cancel` 复查失败时都返回 UNKNOWN。
@@ -149,7 +159,7 @@ JAVA=/path/to/java TLA2TOOLS=/path/to/tla2tools.jar specs/tla/run_tlc.sh      # 
 JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh -v                                  # 附反例轨迹
 ```
 
-期望输出：`current` 对应 F1–F6 的行为 FAIL（含 `BTC_*` 场景与 `ANY, btc wheel`）；`current / FilledIsTrue` 与全部 `fixed` / `AtomicSave` 行为 PASS；`fixed / late landing` FAIL（剩余风险）；`AtomicSave macOS` FAIL。脚本逐项断言结果与期望一致（不符或出现 `ERROR` 时退出码 1），已接入 CI（`.github/workflows/ci.yml` `tla` job，固定 `v1.7.4` 并校验 SHA-256）。整套在 M 系列 Mac 上约 30 秒。
+期望输出：`current` 对应 F1–F6 的行为 FAIL（含 `BTC_*` 场景与 `ANY, btc wheel`）；`current / FilledIsTrue` 与全部 `fixed` / `AtomicSave` 行为 PASS；`fixed / late landing` FAIL（剩余风险）；`AtomicSave macOS` FAIL；`F4 only / SoundBasis` PASS、`F4 only / NoStaleRefusal` FAIL（P1-1 修复前的行为）。脚本逐项断言结果与期望一致（不符或出现 `ERROR` 时退出码 1），已接入 CI（`.github/workflows/ci.yml` `tla` job，固定 `v1.7.4` 并校验 SHA-256）。整套在 M 系列 Mac 上约 30 秒。
 
 ## 5. 抽象的边界
 
@@ -174,6 +184,7 @@ JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh -v                                  
 | F5 | `execution/orders.py`：`_capture_partial_fill` 失败抛 `OrderStateUnknown`；`fills_by_label` 按 label + 时间窗清扫成交，提交超时后已成交的腿记 FILLED | `test_executor_order_pipeline.py::OrderStateUnknownTest` |
 | F6 | `reconcile_after_transient`：查挂单失败 / 撤单失败（复查不能证明订单已终态）抛 `OrderStateUnknown`；执行器对其一律 ABORTED（含 reduce_only 腿）；`deribit/perp.py` 同样上抛 | 同上 |
 | F7 | `io_durability.durable_fsync`：darwin 用 `fcntl(F_FULLFSYNC)`，失败回退 `os.fsync`；`.bak` 也落盘 | `tests/test_io_durability.py` |
+| P1-1 | `execution/strategy_state.py::converge_partial_strategy`；`run_trade/convergence.py`；`run_trade/executor.py::_converge_partial_basis`；`run_trade/session.py`（`pending_strategy` / `audit_log`、`adopt_live_state` 收敛）；`run_trade/emergency.py`（拒绝时的紧急减仓通道） | `tests/test_partial_convergence.py`、`test_live_state_reconciliation.py::StaleStrategyBasisTest` |
 
 新增测试在原代码上均失败（准入行为的测试除外，如同日 partial 重跑、到期腿不算不一致）。全套 492 个测试通过，ruff 无告警。
 

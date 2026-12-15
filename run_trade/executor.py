@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 
 import pandas as pd
 
@@ -28,12 +29,15 @@ from models.option_math import (
     parse_option_symbol,
 )
 from models.perp import PERP_INSTRUMENT
+from run_trade.convergence import LazyMarket, converge_live_state, decision_ts_for, describe
+from run_trade.emergency import emergency_reduce_on_refusal
 from run_trade.margin_gate import _projected_margin_allowed
 from run_trade.session import (
     _actual_positions,
     _persist_live_state,
     _prepare_fill_state,
     _prepare_live_context,
+    persist_converged_strategy,
     strategy_book_matches,
 )
 from step1_data import run_step1
@@ -235,9 +239,11 @@ def _check_strategy_basis(
     """committed strategy 必须就是交易所的仓位才能据以决策（F4 / SoundBasis）。
 
     例外：同日 partial 重跑——strategy 仍是当日起点账本，同日重新 propose 得到
-    同一目标，重跑收敛（设计 C3）。其余不一致（partial 次日、崩溃后 adopt
-    保留了旧 strategy）在 execute 下拒绝，提示 --adopt-state（会清空不一致的
-    strategy，下一次运行由实际仓位重建）；plan 模式只告警。
+    同一目标，重跑收敛（设计 C3）。partial 次日不再走到这里报不一致：
+    _resolve_strategy_target 先做自动收敛（_converge_partial_basis，审查 P1-1），
+    这里对收敛结果再核一遍。其余不一致（崩溃后仓位与记录不符、adopt 保留了旧
+    strategy）在 execute 下拒绝（run_strategy 随后按实际仓位跑降风险通道），提示
+    --adopt-state；plan 模式只告警。
     """
     if actual is None:
         return
@@ -260,6 +266,49 @@ def _check_strategy_basis(
     if execute:
         raise RuntimeError(message)
     logger.warning(message)
+
+
+def _needs_partial_convergence(live_state: LiveExecutionState, decision_date: str) -> bool:
+    """上一轮停在 partial、且是更早的决策日：committed strategy 已不是交易所仓位。"""
+    return (
+        live_state.status == "partial"
+        and bool(live_state.decision_date)
+        and live_state.decision_date < decision_date
+        and bool(live_state.strategy or live_state.pending_strategy)
+    )
+
+
+def _converge_partial_basis(
+    cfg: dict,
+    *,
+    live_state: LiveExecutionState,
+    actual: dict[str, float] | None,
+    decision_date: str,
+    execute: bool,
+) -> LiveExecutionState:
+    """partial 次日自动收敛（审查 P1-1）：按交易所仓位重建 committed strategy，保留策略字段。
+
+    规则见 execution/strategy_state.converge_partial_strategy。收敛结果再过一遍
+    strategy_book_matches（不一致即 RuntimeError，交给降风险通道）；execute 下先落盘
+    （审计记录进 audit_log）再决策，plan 只在内存里用。无交易所仓位（plan 无凭据）时
+    以 partial 记录的仓位为准。
+    """
+    current = dict(actual) if actual is not None else dict(live_state.actual_positions)
+    blob, audit = converge_live_state(
+        cfg,
+        live_state,
+        actual=current,
+        decision_date=decision_date,
+        decision_ts=decision_ts_for(cfg, decision_date),
+        market=LazyMarket(cfg, decision_date, cache_loader=lambda: load_cache(cache_path_for(cfg))),
+    )
+    logger.warning(
+        f"上一轮 {live_state.decision_date} 停在 partial：已按交易所仓位自动收敛 committed strategy"
+        f"（{describe(audit)}）"
+    )
+    if execute:
+        return persist_converged_strategy(live_state, blob, audit)
+    return replace(live_state, strategy=blob, pending_strategy=None)
 
 
 def _resolve_strategy_target(
@@ -296,6 +345,11 @@ def _resolve_strategy_target(
             live_state.phase,
             live_state.regime,
             live_state.strategy,
+        )
+
+    if live_state is not None and _needs_partial_convergence(live_state, decision_date):
+        live_state = _converge_partial_basis(
+            cfg, live_state=live_state, actual=actual, decision_date=decision_date, execute=execute,
         )
 
     if live_state is not None and live_state.strategy:
@@ -477,6 +531,7 @@ def _execute_live_target(
             phase=phase,
             regime=regime,
             commit_strategy=False,
+            pending_strategy=proposed_strategy,
         )
         logger.error(f"调仓未完成，已保存 partial 状态: {type(exc).__name__}: {exc}")
         return 1
@@ -530,6 +585,7 @@ def _execute_live_target(
             phase=phase,
             regime=regime,
             commit_strategy=False,
+            pending_strategy=proposed_strategy,
         )
         logger.error(f"成交后状态推进失败，已保存 partial 状态: {type(exc).__name__}: {exc}")
         return 1
@@ -574,8 +630,29 @@ def run_strategy(cfg: dict, execute: bool) -> int:
             actual=actual,
             decision_date=decision_date,
         )
-    except RuntimeError as exc:
-        logger.error(f"状态核对失败，拒绝执行: {exc}")
+    except Exception as exc:
+        # 只捕获 Exception（KeyboardInterrupt / SystemExit 照常上抛）。拒绝按策略决策
+        # 时策略内的 force-reduce 也一起停摆（审查 P1-1）：按交易所实际仓位单独评估
+        # 压力损失，超紧急线只买回短腿（reduce-only），不依赖任何本地状态。
+        # 非 RuntimeError 是意料之外的失败（以前会直接抛出），保留 traceback 便于排查。
+        logger.error(
+            f"状态核对失败，拒绝按策略决策: {type(exc).__name__}: {exc}",
+            exc_info=not isinstance(exc, RuntimeError),
+        )
+        try:
+            emergency_reduce_on_refusal(
+                cfg,
+                execute=execute,
+                rebalancer=rebalancer,
+                perp=perp,
+                summary=summary,
+                actual=actual,
+                cache=cache,
+                decision_date=decision_date,
+                reason=f"{type(exc).__name__}: {exc}",
+            )
+        except Exception as emergency_exc:
+            logger.error(f"降风险通道失败: {type(emergency_exc).__name__}: {emergency_exc}")
         return 1
 
     opt_target = {k: float(v) for k, v in target_dict.items() if k != PERP_COL}

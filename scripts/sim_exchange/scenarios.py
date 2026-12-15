@@ -2,7 +2,9 @@
 
 - ordering / barrier：在模拟交易所或真实 testnet 上都能跑，核对下单顺序与降风险屏障；
 - FAULT_SCENARIOS：只在模拟交易所上跑，注入交易所故障，核对 fills 账本与落盘仓位
-  和交易所逐笔一致。
+  和交易所逐笔一致；
+- partial_next_day_convergence：滚仓日 D 腿部分成交 → partial，次日按交易所仓位自动
+  收敛（审查 P1-1），只在模拟交易所上跑。
 
 本模块在导入时读取 config.paths（输出目录），调用方须先设好
 CRYPTO_OPTIONS_OUTPUT_DIR（__main__ 负责）。
@@ -19,9 +21,15 @@ from dataclasses import dataclass, field
 from config.paths import LIVE_STATE_PATH
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
+from execution.live_state import LiveExecutionState
+from execution.strategy_state import strategy_from_dict, strategy_to_dict
 from models.instruments import PERP_COL
+from models.option_math import parse_option_symbol
+from models.symbols import OptionQuote
+from run_trade.convergence import LazyMarket, converge_live_state, decision_ts_for
 from run_trade.executor import _execute_live_target
 from run_trade.session import _actual_positions
+from strategy.wheel import ShortLeg, WheelState
 
 from .exchange import SimExchange
 
@@ -82,7 +90,8 @@ def pick_instruments(rest) -> dict[str, str]:
 
 
 def run_target(ctx: Context, *, tag: str, option_target: dict[str, float], perp_target: float,
-               phase_hooks_override: dict | None = None) -> tuple[int, object]:
+               phase_hooks_override: dict | None = None,
+               proposed_strategy: dict | None = None) -> tuple[int, object]:
     """以 option_target / perp_target 为目标走一轮实盘执行；phase_hooks_override 注入 hook 失败。"""
     actual = ctx.actual()
     spot = float(ctx.rest.public_get("public/get_index_price", {"index_name": "btc_usd"})["index_price"])
@@ -107,6 +116,7 @@ def run_target(ctx: Context, *, tag: str, option_target: dict[str, float], perp_
             perp_plan=perp_plan, target=target, actual=actual,
             decision_date=time.strftime("%Y-%m-%d", time.gmtime()),
             phase=f"sim-{tag}", regime="normal", option_plan=option_plan,
+            proposed_strategy=proposed_strategy,
         )
     finally:
         ctx.rebalancer.execute_rebalance = original
@@ -677,14 +687,93 @@ def run_fault_scenario(ctx: Context, sc: FaultScenario) -> dict:
     return {"name": sc.name, "rc": rc, "status": _live_status(), "problems": problems}
 
 
+def _sim_leg(name: str, contracts: float, *, policy: str, take_profit: float | None) -> ShortLeg:
+    parsed = parse_option_symbol(name)
+    assert parsed is not None, name
+    quote = OptionQuote(name, "BTC", parsed.expiry_str, parsed.strike, parsed.option_type, mark_price=0.02)
+    return ShortLeg(quote, 0.02, "weekly", parsed.option_type, contracts,
+                    exit_policy_id=policy, take_profit_pct=take_profit)
+
+
+def partial_next_day_convergence(ctx: Context) -> dict:
+    """审查 P1-1：滚仓日 A 腿买回 S 成交、D 腿卖 N 只成交一半 → partial；次日自动收敛。
+
+    核对：partial 落盘带 pending_strategy；次日收敛出的 strategy 就是交易所仓位（S 不在、
+    N 为实际成交量），N 保留 pending 里的 exit policy / 止盈，entry_mark = 成交均价；
+    fills 账本与交易所逐笔一致。（决策本身需要行情 cache，由 tests/test_partial_convergence.py 覆盖。）
+    """
+    assert ctx.exchange is not None, "收敛场景只在模拟交易所上跑"
+    name = "partial 次日自动收敛（P1-1）"
+    ctx.exchange.reset()
+    shutil.rmtree(LIVE_STATE_PATH.parent, ignore_errors=True)
+    n = ctx.names
+    rc, _ = run_target(ctx, tag="setup", option_target={n["S"]: -AMOUNT}, perp_target=0)
+    if rc != 0:
+        return {"name": name, "problems": [f"起点仓位未建成（返回码 {rc}）"]}
+    state = LiveExecutionState.load()
+    state.strategy = strategy_to_dict(
+        WheelState(shorts=[_sim_leg(n["S"], AMOUNT, policy="default", take_profit=None)]), {},
+    )
+    state.save()  # 起点：committed strategy = 交易所仓位（S）
+
+    pending = strategy_to_dict(
+        WheelState(shorts=[_sim_leg(n["N"], 2 * AMOUNT, policy="sim_rolled", take_profit=0.5)]), {},
+    )
+    ctx.exchange.inject("partial_only", 2)  # 第 1 笔 = A 买回 S，第 2 笔 = D 卖 N
+    t0 = int(time.time() * 1000)
+    rc, _ = run_target(ctx, tag=name, option_target={n["S"]: 0.0, n["N"]: -2 * AMOUNT}, perp_target=0,
+                       proposed_strategy=pending)
+    problems = check_books(ctx, t0)
+    state = LiveExecutionState.load()
+    if rc != 1 or state.status != "partial":
+        problems.append(f"返回码 {rc} / 状态 {state.status}，期望 1 / partial")
+    if state.pending_strategy != pending:
+        problems.append("partial 未保存本轮 pending_strategy")
+
+    actual = ctx.actual()
+    tomorrow = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 86_400))
+    try:
+        blob, audit = converge_live_state(
+            ctx.cfg, state, actual=actual, decision_date=tomorrow,
+            decision_ts=decision_ts_for(ctx.cfg, tomorrow),
+            market=LazyMarket(ctx.cfg, tomorrow, cache_loader=lambda: None),
+        )
+    except RuntimeError as exc:
+        problems.append(f"次日收敛失败: {exc}")
+        return {"name": name, "rc": rc, "status": state.status, "problems": problems}
+    legs = {leg.quote.raw_symbol: leg for leg in strategy_from_dict(blob)[0].shorts}
+    sold = -float(actual.get(n["N"], 0.0))
+    fills = [f for f in state.fills if f["instrument"] == n["N"] and f["action"] == "sell"]
+    vwap = (sum(float(f["filled_amount"]) * float(f["average_price"]) for f in fills)
+            / sum(float(f["filled_amount"]) for f in fills)) if fills else None
+    if n["S"] in legs or n["S"] in actual:
+        problems.append(f"已买回的 S 仍在：账本 {sorted(legs)} / 交易所 {sorted(actual)}")
+    leg = legs.get(n["N"])
+    if leg is None or not 0 < sold < 2 * AMOUNT:
+        problems.append(f"期望 N 部分成交并进入收敛账本：交易所 {actual}，账本 {sorted(legs)}")
+    else:
+        if abs(leg.contracts - sold) > 1e-9:
+            problems.append(f"N 张数 {leg.contracts}，交易所 {sold}")
+        if (leg.exit_policy_id, leg.take_profit_pct) != ("sim_rolled", 0.5):
+            problems.append(f"N 的 exit policy 丢失：{leg.exit_policy_id} / {leg.take_profit_pct}")
+        if vwap is None or abs(leg.entry_mark - vwap) > 1e-12:
+            problems.append(f"N 的 entry_mark {leg.entry_mark} ≠ 成交均价 {vwap}")
+    if audit["base"] != "pending":
+        problems.append(f"收敛底账 {audit['base']}，期望 pending")
+    return {"name": name, "rc": rc, "status": state.status, "problems": problems}
+
+
 def run_all(ctx: Context) -> list[dict]:
-    """模拟交易所：全部故障场景 + 顺序与屏障。每个场景从空账户开始。"""
+    """模拟交易所：全部故障场景 + partial 次日收敛 + 顺序与屏障。每个场景从空账户开始。"""
     assert ctx.exchange is not None
     results = []
     for sc in FAULT_SCENARIOS:
         result = run_fault_scenario(ctx, sc)
         ctx.log(f"==> {'OK ' if not result['problems'] else 'BAD'} {sc.name} {result['problems'] or ''}")
         results.append(result)
+    result = partial_next_day_convergence(ctx)
+    ctx.log(f"==> {'OK ' if not result['problems'] else 'BAD'} {result['name']} {result['problems'] or ''}")
+    results.append(result)
     ctx.exchange.reset()
     shutil.rmtree(LIVE_STATE_PATH.parent, ignore_errors=True)
     for result in ordering_and_barrier(ctx):

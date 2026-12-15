@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pandas as pd
@@ -126,8 +127,15 @@ def _persist_live_state(
     regime: str,
     strategy: dict | None = None,
     commit_strategy: bool = False,
+    pending_strategy: dict | None = None,
+    audit: dict | None = None,
 ) -> None:
+    """落盘一轮结果。pending_strategy 只随 partial 保存（次日自动收敛用，审查 P1-1）；
+    confirmed / adopt 一律清空。audit_log 只追加、跨轮保留（audit 非空时追加一条）。"""
     previous, _new_fills, all_fills, option_cashflow = _prepare_fill_state(fills)
+    audit_log = list(previous.audit_log) if previous else []
+    if audit:
+        audit_log.append({**audit, "at": datetime.now(UTC).isoformat()})
 
     if commit_strategy:
         committed_strategy = strategy
@@ -149,7 +157,92 @@ def _persist_live_state(
         regime=regime,
         strategy=committed_strategy,
         strategy_committed_at=committed_at,
+        pending_strategy=pending_strategy if status == "partial" else None,
+        audit_log=audit_log,
     ).save()
+
+
+def persist_converged_strategy(previous: LiveExecutionState, strategy: dict, audit: dict) -> LiveExecutionState:
+    """partial 次日自动收敛的结果落盘（审查 P1-1）。
+
+    只换 committed strategy：status / decision_date / actual_positions（partial 结束时的
+    记录，含此后才到期的腿）/ fills 原样保留。收敛结果先落盘再决策——本轮若再次
+    partial，下一次收敛以它为 S0，不会退回更旧的账本、丢掉中间已交割的腿。
+    """
+    committed_at = datetime.now(UTC).isoformat()
+    state = replace(
+        previous,
+        strategy=strategy,
+        strategy_committed_at=committed_at,
+        pending_strategy=None,
+        audit_log=[*previous.audit_log, {**audit, "at": committed_at, "partial_date": previous.decision_date}],
+    )
+    state.save()
+    return state
+
+
+def persist_emergency_fills(
+    fills: list[dict],
+    *,
+    decision_date: str,
+    audit: dict,
+) -> None:
+    """降风险通道的成交落盘（审查 P1-1 ③）：只追加 fills 与审计记录，不动其余字段。
+
+    通道只在「状态核对拒绝按策略决策」时运行，本地记录的仓位 / strategy 本来就不
+    可信；保持 actual_positions 不变，下一次运行仍因仓位不一致拒绝，直到人工
+    --adopt-state（adopt 沿用这里追加的 fills，权利金现金流不丢）。无本地状态时
+    新建一份 actual_positions 为空的 partial 记录，效果相同。
+    """
+    previous, new_fills, all_fills, option_cashflow = _prepare_fill_state(fills)
+    record = {**audit, "at": datetime.now(UTC).isoformat()}
+    if previous is None:
+        if not new_fills:
+            return  # 无本地状态、也没有成交：不新建状态文件（保持「无状态」的拒绝语义）
+        state = LiveExecutionState(
+            decision_date=decision_date,
+            status="partial",
+            fills=all_fills,
+            gross_option_cashflow_btc=option_cashflow,
+            phase="emergency_reduce",
+            audit_log=[record],
+        )
+    else:
+        state = replace(
+            previous,
+            fills=all_fills,
+            gross_option_cashflow_btc=option_cashflow,
+            audit_log=[*previous.audit_log, record],
+        )
+    if new_fills:
+        logger.warning(f"降风险通道成交已记账：新增 {len(new_fills)} 笔 fills")
+    state.save()
+
+
+def _converge_for_adopt(
+    cfg: dict,
+    previous: LiveExecutionState,
+    actual: dict[str, float],
+    rebalancer: OptionsRebalancer,
+    date: str,
+    now: pd.Timestamp,
+) -> tuple[dict, dict]:
+    """--adopt-state 的按腿收敛：spot 取交易所指数价（退回实盘 cache），快照取实盘 cache。"""
+    from run_trade.convergence import LazyMarket, converge_live_state  # 避免循环导入
+
+    def index_price() -> float:
+        currency = str(getattr(rebalancer, "currency", "BTC") or "BTC").lower()
+        payload = rebalancer.rest.public_get("public/get_index_price", {"index_name": f"{currency}_usd"})
+        return float(payload["index_price"])
+
+    return converge_live_state(
+        cfg,
+        previous,
+        actual=actual,
+        decision_date=date,
+        decision_ts=now,
+        market=LazyMarket(cfg, date, spot_hint=index_price),
+    )
 
 
 def adopt_live_state(cfg: dict) -> int:
@@ -165,12 +258,18 @@ def adopt_live_state(cfg: dict) -> int:
         return 1
     if actual is None:
         raise RuntimeError("无法读取交易所实际持仓")
-    date = str(pd.Timestamp.utcnow().date())
-    # strategy 与采纳的仓位不一致时清空（F4）：下一次运行走冷启动，由
-    # strategy_from_positions 从真实仓位重建。一致时保留——lots / basis /
-    # entry_mark 无法从仓位恢复。premium 池在 commit 时从全量 fills 重建，不受影响。
+    now = pd.Timestamp.utcnow()
+    now = now if now.tzinfo is not None else now.tz_localize("UTC")
+    date = str(now.date())
+    # strategy 与采纳的仓位一致时原样保留——lots / basis / entry_mark 无法从仓位恢复。
+    # 不一致（F4）：先按腿收敛（审查 P1-1，规则见 converge_partial_strategy：仍持有的腿
+    # 保留策略字段、lots 按 perp 差额调整、perp 自记录以来变过则不重做结算——崩溃后
+    # adopt 不会把未落盘运行做过的币/USD 转换再做一遍）；收敛不了才清空，下一次运行
+    # 由 strategy_from_positions 冷启动重建。premium 池在 commit 时从全量 fills 重建。
     previous = LiveExecutionState.load()
-    drop_strategy = False
+    commit = False
+    strategy: dict | None = None
+    audit: dict | None = None
     if previous is not None and previous.strategy:
         consistent, mismatches = strategy_book_matches(
             previous.strategy,
@@ -179,11 +278,21 @@ def adopt_live_state(cfg: dict) -> int:
             option_tolerance=float(cfg["execution"].get("rebalance_threshold", 0.1)),
         )
         if not consistent:
-            drop_strategy = True
-            logger.warning(
-                "committed strategy 与交易所仓位不一致，已清空，下次运行由实际仓位重建: "
-                + "; ".join(mismatches)
-            )
+            commit = True
+            try:
+                strategy, audit = _converge_for_adopt(cfg, previous, actual, rebalancer, date, now)
+            except Exception as exc:
+                logger.warning(
+                    f"committed strategy 与交易所仓位不一致且无法按腿收敛（{exc}），已清空，"
+                    "下次运行由实际仓位重建: " + "; ".join(mismatches)
+                )
+            else:
+                from run_trade.convergence import describe
+
+                logger.warning(
+                    "committed strategy 与交易所仓位不一致，已按交易所仓位收敛并保留策略字段"
+                    f"（{describe(audit)}）: " + "; ".join(mismatches)
+                )
     _persist_live_state(
         decision_date=date,
         status="confirmed",
@@ -192,8 +301,9 @@ def adopt_live_state(cfg: dict) -> int:
         order_ids=[],
         phase="adopted",
         regime="normal",
-        strategy=None,
-        commit_strategy=drop_strategy,
+        strategy=strategy,
+        commit_strategy=commit,
+        audit={**audit, "kind": "adopt_converge"} if audit else None,
     )
     logger.info(f"已采纳交易所实际持仓，共 {len(actual)} 个非零仓位")
     return 0

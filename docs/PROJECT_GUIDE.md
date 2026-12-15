@@ -697,7 +697,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 | `--chain` | 期权链合约数、到期范围 |
 | `--plan` | Step1(deribit)→2→3，生成调仓计划（不下单） |
 | `--execute` | 真实权益 sizing、目标双闸门预检、逐腿成交确认与最终仓位核对；主网须键入 `MAINNET` 或传 `--yes-mainnet` |
-| `--adopt-state` | 首次接管已有账户仓位，写入本地实盘状态基线 |
+| `--adopt-state` | 首次接管已有账户仓位，写入本地实盘状态基线；strategy 与仓位不一致时先尝试收敛，失败才清空 |
 | `--monitor` | 只读风控巡检（`run_trade/monitor.py`）：有告警退出码 2，供 cron 每 15 分钟运行 |
 
 ### 14.2 执行流程 `run_strategy`
@@ -706,7 +706,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 2. 查询永续合约规格、账户权益、期权与永续实际持仓；失败时真实执行直接停止
 3. 将真实 `equity` 注入配置，再执行 Step1(deribit，写独立的 `output/live/option_chain.pkl`，并回填交割价 + DVOL 历史) → Step2
 4. 运行时刻守卫：早于「决策日 + `wheel.decision_hour_utc`」（默认 09:00 UTC，08:00 交割之后）`--execute` 拒绝执行
-5. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`。有 committed strategy → 单日 propose；无 → 以交易所实际仓位重建策略状态（`strategy_from_positions`）后单日 propose（不做历史重放）。已到期腿按其自身到期日的 Deribit 交割价结算，缺价时 `--execute` fail-closed
+5. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`。有 committed strategy → 单日 propose；无 → 以交易所实际仓位重建策略状态（`strategy_from_positions`）后单日 propose（不做历史重放）。已到期腿按其自身到期日的 Deribit 交割价结算，缺价时 `--execute` fail-closed。上一轮停在 partial 且是前一天及更早时，先自动收敛（`run_trade/convergence.py`，规则见 `execution/strategy_state.py::converge_partial_strategy`）：以 committed strategy 与 partial 时保存的 `pending_strategy` 为元数据来源，按交易所实际仓位重建 strategy，`--execute` 写回并记 `audit_log`，`--plan` 只在内存中使用。committed strategy 与交易所仍不一致（F4）时拒绝决策；拒绝时按实际仓位走紧急减仓通道（`run_trade/emergency.py`），压力损失超过 `emergency_reduce_limit` 只买回空头期权
 6. 下单前双闸门（`run_trade/margin_gate.py`）：目标压力损失 ≤ max(new_risk, emergency) × 权益，且 `simulate_portfolio(add_positions=false)` 维持保证金 ≤ `exchange_mm_limit` × 权益；任一不过仅净减仓放行
 7. 按降风险屏障顺序成交：A 买回短腿 → Perp 减仓 → B 买保护腿 → Perp 加仓 → C 卖旧长腿 → D 开新短腿（F3，`specs/tla/RebalanceOrdering.tla`）。A、B 或 Perp 任一未足额确认即拉下屏障，之后只继续 A/B；Perp 反转拆成「平到 0」与「开新仓」两段
 8. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；撤单失败先复查订单状态（成交竞态按成交入账），仍挂着才判定为未完成
