@@ -80,6 +80,7 @@ class FakeDeribitRest:
         "maintenance_margin": 0, "initial_margin": 0,
     }
     positions: ClassVar[list] = []
+    perp_position: ClassVar[dict] = {"size": 0.0}
     open_orders_by_currency: ClassVar[list] = []
     open_orders_by_instrument: ClassVar[list] = []
     # 提交瞬时错误后按 label 清扫成交（execution.orders.fills_by_label）
@@ -98,6 +99,8 @@ class FakeDeribitRest:
             return dict(self.account_summary)
         if method == "private/get_positions":
             return list(self.positions)
+        if method == "private/get_position":
+            return dict(self.perp_position)
         if method == "private/get_open_orders_by_currency":
             return list(self.open_orders_by_currency)
         if method == "private/get_open_orders_by_instrument":

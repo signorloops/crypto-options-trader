@@ -7,14 +7,23 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
+import re
 from collections import defaultdict, deque
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from execution.fills import option_fill_cashflow
 from models.instruments import PERP_COL
-from models.option_math import coerce_utc, dte_at, is_settled, parse_option_symbol
+from models.option_math import (
+    coerce_utc,
+    dte_at,
+    expiry_date,
+    is_settled,
+    normalize_expiry,
+    parse_option_symbol,
+)
 from models.symbols import OptionQuote
 from strategy.lots import (
     UsdLot,
@@ -40,15 +49,81 @@ class UnrepresentablePositionsError(RuntimeError):
     """
 
 
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_VALID_LEDGER_TYPES = frozenset({"credit", "debit", "reverse_credit", "reverse_debit"})
+_VALID_LOT_STATUSES = frozenset({"open", "partially_closed", "closed"})
+_VALID_OPTION_TYPES = frozenset({"C", "P"})
+
+
+def _require_dict(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TypeError(f"{label} 应为 dict，实际 {type(value).__name__}")
+    return value
+
+
+def _require_str(value: Any, label: str, *, non_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{label} 应为 str，实际 {type(value).__name__}")
+    if non_empty and not value.strip():
+        raise ValueError(f"{label} 不能为空字符串")
+    return value
+
+
+def _require_finite_float(
+    value: Any,
+    label: str,
+    *,
+    min_value: float | None = None,
+    positive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{label} 应为有限数值，实际 {value!r}")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label} 超出浮点范围: {value!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{label} 非有限数值: {value!r}")
+    if positive and out <= 0.0:
+        raise ValueError(f"{label} 必须大于 0，实际 {out!r}")
+    if min_value is not None and out < min_value:
+        raise ValueError(f"{label} 不能小于 {min_value}，实际 {out!r}")
+    return out
+
+
+def _optional_finite_float(
+    value: Any,
+    label: str,
+    *,
+    min_value: float | None = None,
+) -> float | None:
+    if value is None:
+        return None
+    return _require_finite_float(value, label, min_value=min_value)
+
+
+def _require_iso_date(value: Any, label: str) -> str:
+    text = _require_str(value, label, non_empty=True)
+    if not _ISO_DATE_RE.match(text):
+        raise ValueError(f"{label} 必须为 YYYY-MM-DD 日期，实际 {value!r}")
+    try:
+        date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} 不是合法日期: {value!r}") from exc
+    return text
+
+
 def _dt_to_iso(value: datetime | None) -> str | None:
     if value is None:
         return None
     return coerce_utc(value).isoformat()
 
 
-def _dt_from_iso(value: Any) -> datetime | None:
+def _dt_from_iso(value: Any, label: str = "timestamp") -> datetime | None:
     if value is None or value == "":
         return None
+    if not isinstance(value, str | datetime):
+        raise TypeError(f"{label} 应为 ISO 时间字符串，实际 {type(value).__name__}")
     return coerce_utc(value)
 
 
@@ -81,30 +156,69 @@ def quote_to_dict(quote: OptionQuote) -> dict[str, Any]:
 
 
 def quote_from_dict(payload: dict[str, Any]) -> OptionQuote:
+    payload = _require_dict(payload, "quote")
+    raw_symbol = _require_str(payload["raw_symbol"], "quote.raw_symbol", non_empty=True)
+    underlying = _require_str(payload["underlying"], "quote.underlying", non_empty=True)
+    expiry_str = _require_str(payload["expiry_str"], "quote.expiry_str", non_empty=True)
+    try:
+        norm_expiry = normalize_expiry(expiry_str)
+        exp_date = expiry_date(norm_expiry)
+    except ValueError as exc:
+        raise ValueError(f"quote.expiry_str 日期非法: {expiry_str!r}") from exc
+    strike = _require_finite_float(payload["strike"], "quote.strike", positive=True)
+    option_type = _require_str(payload["option_type"], "quote.option_type", non_empty=True)
+    if option_type not in _VALID_OPTION_TYPES:
+        raise ValueError(f"quote.option_type 必须为 C / P，实际 {option_type!r}")
+    expiration_timestamp = _dt_from_iso(payload.get("expiration_timestamp"), "quote.expiration_timestamp")
+    if expiration_timestamp is not None and coerce_utc(expiration_timestamp).date() != exp_date:
+        raise ValueError(
+            f"quote.expiration_timestamp ({expiration_timestamp.isoformat()}) 与 quote.expiry_str ({expiry_str}) 日期矛盾"
+        )
+    # 复审 R5：对可解析合约名，强制核对标的、规范化到期日、行权价与期权类型，短腿与保护翼共用校验
+    parsed = parse_option_symbol(raw_symbol.strip())
+    if parsed is not None:
+        parsed_norm_expiry = normalize_expiry(parsed.expiry_str)
+        expiry_date(parsed_norm_expiry)
+        if parsed.underlying.upper() != underlying.strip().upper():
+            raise ValueError(
+                f"quote.underlying ({underlying!r}) 与合约名 {raw_symbol!r} 标的 ({parsed.underlying!r}) 不一致"
+            )
+        if parsed_norm_expiry != norm_expiry:
+            raise ValueError(
+                f"quote.expiry_str ({norm_expiry!r}) 与合约名 {raw_symbol!r} 到期日 ({parsed_norm_expiry!r}) 不一致"
+            )
+        if not math.isclose(parsed.strike, strike, rel_tol=0.0, abs_tol=1e-6):
+            raise ValueError(
+                f"quote.strike ({strike!r}) 与合约名 {raw_symbol!r} 行权价 ({parsed.strike!r}) 不一致"
+            )
+        if parsed.option_type != option_type:
+            raise ValueError(
+                f"quote.option_type ({option_type!r}) 与合约名 {raw_symbol!r} 类型 ({parsed.option_type!r}) 不一致"
+            )
     return OptionQuote(
-        raw_symbol=str(payload["raw_symbol"]),
-        underlying=str(payload["underlying"]),
-        expiry_str=str(payload["expiry_str"]),
-        strike=float(payload["strike"]),
-        option_type=str(payload["option_type"]),
-        bid_price=payload.get("bid_price"),
-        ask_price=payload.get("ask_price"),
-        bid_size=payload.get("bid_size"),
-        ask_size=payload.get("ask_size"),
-        last_price=payload.get("last_price"),
-        mark_price=payload.get("mark_price"),
-        mark_iv=payload.get("mark_iv"),
-        bid_iv=payload.get("bid_iv"),
-        ask_iv=payload.get("ask_iv"),
-        delta=payload.get("delta"),
-        gamma=payload.get("gamma"),
-        vega=payload.get("vega"),
-        theta=payload.get("theta"),
-        index_price=payload.get("index_price"),
-        volume=payload.get("volume"),
-        open_interest=payload.get("open_interest"),
-        timestamp=_dt_from_iso(payload.get("timestamp")),
-        expiration_timestamp=_dt_from_iso(payload.get("expiration_timestamp")),
+        raw_symbol=raw_symbol,
+        underlying=underlying,
+        expiry_str=expiry_str,
+        strike=strike,
+        option_type=option_type,
+        bid_price=_optional_finite_float(payload.get("bid_price"), "quote.bid_price", min_value=0.0),
+        ask_price=_optional_finite_float(payload.get("ask_price"), "quote.ask_price", min_value=0.0),
+        bid_size=_optional_finite_float(payload.get("bid_size"), "quote.bid_size", min_value=0.0),
+        ask_size=_optional_finite_float(payload.get("ask_size"), "quote.ask_size", min_value=0.0),
+        last_price=_optional_finite_float(payload.get("last_price"), "quote.last_price", min_value=0.0),
+        mark_price=_optional_finite_float(payload.get("mark_price"), "quote.mark_price", min_value=0.0),
+        mark_iv=_optional_finite_float(payload.get("mark_iv"), "quote.mark_iv", min_value=0.0),
+        bid_iv=_optional_finite_float(payload.get("bid_iv"), "quote.bid_iv", min_value=0.0),
+        ask_iv=_optional_finite_float(payload.get("ask_iv"), "quote.ask_iv", min_value=0.0),
+        delta=_optional_finite_float(payload.get("delta"), "quote.delta"),
+        gamma=_optional_finite_float(payload.get("gamma"), "quote.gamma"),
+        vega=_optional_finite_float(payload.get("vega"), "quote.vega"),
+        theta=_optional_finite_float(payload.get("theta"), "quote.theta"),
+        index_price=_optional_finite_float(payload.get("index_price"), "quote.index_price", min_value=0.0),
+        volume=_optional_finite_float(payload.get("volume"), "quote.volume", min_value=0.0),
+        open_interest=_optional_finite_float(payload.get("open_interest"), "quote.open_interest", min_value=0.0),
+        timestamp=_dt_from_iso(payload.get("timestamp"), "quote.timestamp"),
+        expiration_timestamp=expiration_timestamp,
     )
 
 
@@ -119,13 +233,48 @@ def premium_to_dict(pool: PremiumPool) -> dict[str, Any]:
 
 
 def premium_from_dict(payload: dict[str, Any] | None) -> PremiumPool:
-    payload = payload or {}
+    if payload is None:
+        return PremiumPool()
+    payload = _require_dict(payload, "premium")
+    raw_ledger = payload.get("ledger")
+    if raw_ledger is None:
+        ledger: list[dict[str, Any]] = []
+    else:
+        if not isinstance(raw_ledger, list):
+            raise TypeError(f"premium.ledger 应为 list，实际 {type(raw_ledger).__name__}")
+        ledger = []
+        for idx, item in enumerate(raw_ledger):
+            entry = _require_dict(item, f"premium.ledger[{idx}]")
+            entry_type = _require_str(entry.get("type"), f"premium.ledger[{idx}].type", non_empty=True)
+            if entry_type not in _VALID_LEDGER_TYPES:
+                raise ValueError(
+                    f"premium.ledger[{idx}].type 必须为 {sorted(_VALID_LEDGER_TYPES)} 之一，实际 {entry_type!r}"
+                )
+            amount = _require_finite_float(entry.get("amount"), f"premium.ledger[{idx}].amount", min_value=0.0)
+            entry_date = _require_iso_date(entry.get("date"), f"premium.ledger[{idx}].date")
+            reason = entry.get("reason", "")
+            if reason is not None:
+                _require_str(reason, f"premium.ledger[{idx}].reason")
+            for flag_key in ("forced", "capped"):
+                if flag_key in entry and entry[flag_key] is not None and not isinstance(entry[flag_key], bool):
+                    raise TypeError(f"premium.ledger[{idx}].{flag_key} 应为 bool")
+            validated = dict(entry)
+            validated["date"] = entry_date
+            validated["type"] = entry_type
+            validated["amount"] = amount
+            ledger.append(validated)
     return PremiumPool(
-        balance_btc=float(payload.get("balance_btc", 0.0)),
-        total_earned_btc=float(payload.get("total_earned_btc", 0.0)),
-        total_spent_btc=float(payload.get("total_spent_btc", 0.0)),
-        overdraft_btc=float(payload.get("overdraft_btc", 0.0)),
-        ledger=list(payload.get("ledger") or []),
+        balance_btc=_require_finite_float(payload.get("balance_btc", 0.0), "premium.balance_btc"),
+        total_earned_btc=_require_finite_float(
+            payload.get("total_earned_btc", 0.0), "premium.total_earned_btc", min_value=0.0,
+        ),
+        total_spent_btc=_require_finite_float(
+            payload.get("total_spent_btc", 0.0), "premium.total_spent_btc", min_value=0.0,
+        ),
+        overdraft_btc=_require_finite_float(
+            payload.get("overdraft_btc", 0.0), "premium.overdraft_btc", min_value=0.0,
+        ),
+        ledger=ledger,
     )
 
 
@@ -146,22 +295,34 @@ def lot_to_dict(lot: UsdLot) -> dict[str, Any]:
 
 
 def lot_from_dict(payload: dict[str, Any]) -> UsdLot | None:
-    """反序列化 USD lot；旧版（多头 perp 合成 BTC lot）记录返回 None 并由调用方丢弃。"""
+    """反序列化 USD lot；旧版（多头 perp 合成 BTC lot）记录显式识别并降级返回 None。"""
+    payload = _require_dict(payload, "lot")
     if "remaining_usd" not in payload:
-        logger.warning("忽略旧版合成 BTC lot %s（BTC 本位改造前的状态格式）", payload.get("lot_id"))
-        return None
+        if "remaining_synthetic_btc" in payload:
+            logger.warning("忽略旧版合成 BTC lot %s（BTC 本位改造前的状态格式）", payload.get("lot_id"))
+            return None
+        raise KeyError("lot 缺少 remaining_usd（且非旧版合成 BTC lot）")
+    status = _require_str(payload.get("status", "open"), "lot.status", non_empty=True)
+    if status not in _VALID_LOT_STATUSES:
+        raise ValueError(f"lot.status 非法: {status!r}")
     return UsdLot(
-        lot_id=str(payload["lot_id"]),
-        source_call_symbol=str(payload["source_call_symbol"]),
-        source_settlement_event_id=str(payload["source_settlement_event_id"]),
-        option_contracts=float(payload["option_contracts"]),
-        strike_usd=float(payload["strike_usd"]),
-        usd_notional=float(payload["usd_notional"]),
-        perp_instrument=str(payload["perp_instrument"]),
-        perp_contracts_opened=float(payload["perp_contracts_opened"]),
-        opened_at=_dt_from_iso(payload.get("opened_at")),
-        remaining_usd=float(payload["remaining_usd"]),
-        status=payload.get("status", "open"),
+        lot_id=_require_str(payload["lot_id"], "lot.lot_id", non_empty=True),
+        source_call_symbol=_require_str(payload["source_call_symbol"], "lot.source_call_symbol"),
+        source_settlement_event_id=_require_str(
+            payload["source_settlement_event_id"], "lot.source_settlement_event_id",
+        ),
+        option_contracts=_require_finite_float(
+            payload["option_contracts"], "lot.option_contracts", min_value=0.0,
+        ),
+        strike_usd=_require_finite_float(payload["strike_usd"], "lot.strike_usd", positive=True),
+        usd_notional=_require_finite_float(payload["usd_notional"], "lot.usd_notional", min_value=0.0),
+        perp_instrument=_require_str(payload["perp_instrument"], "lot.perp_instrument", non_empty=True),
+        perp_contracts_opened=_require_finite_float(
+            payload["perp_contracts_opened"], "lot.perp_contracts_opened",
+        ),
+        opened_at=_dt_from_iso(payload.get("opened_at"), "lot.opened_at"),
+        remaining_usd=_require_finite_float(payload["remaining_usd"], "lot.remaining_usd", min_value=0.0),
+        status=status,
     )
 
 
@@ -178,14 +339,28 @@ def short_leg_to_dict(leg: ShortLeg) -> dict[str, Any]:
 
 
 def short_leg_from_dict(payload: dict[str, Any]) -> ShortLeg:
+    payload = _require_dict(payload, "short_leg")
+    quote = quote_from_dict(payload["quote"])
+    entry_mark = _require_finite_float(payload["entry_mark"], "short_leg.entry_mark", min_value=0.0)
+    tenor = _require_str(payload["tenor"], "short_leg.tenor", non_empty=True)
+    option_type = _require_str(payload["option_type"], "short_leg.option_type", non_empty=True)
+    if option_type not in _VALID_OPTION_TYPES:
+        raise ValueError(f"short_leg.option_type 必须为 C / P，实际 {option_type!r}")
+    if option_type != quote.option_type:
+        raise ValueError(f"short_leg.option_type ({option_type}) 与 quote.option_type ({quote.option_type}) 不一致")
+    contracts = _require_finite_float(payload.get("contracts", 1.0), "short_leg.contracts", positive=True)
+    exit_policy_id = _require_str(payload.get("exit_policy_id", "default"), "short_leg.exit_policy_id")
+    take_profit_pct = _optional_finite_float(
+        payload.get("take_profit_pct"), "short_leg.take_profit_pct", min_value=0.0,
+    )
     return ShortLeg(
-        quote=quote_from_dict(payload["quote"]),
-        entry_mark=float(payload["entry_mark"]),
-        tenor=str(payload["tenor"]),
-        option_type=str(payload["option_type"]),
-        contracts=float(payload.get("contracts", 1.0)),
-        exit_policy_id=str(payload.get("exit_policy_id", "default")),
-        take_profit_pct=payload.get("take_profit_pct"),
+        quote=quote,
+        entry_mark=entry_mark,
+        tenor=tenor,
+        option_type=option_type,
+        contracts=contracts,
+        exit_policy_id=exit_policy_id,
+        take_profit_pct=take_profit_pct,
     )
 
 
@@ -197,11 +372,20 @@ def wings_to_dict(wings: dict[str, tuple[OptionQuote, float]]) -> dict[str, Any]
 
 
 def wings_from_dict(payload: dict[str, Any] | None) -> dict[str, tuple[OptionQuote, float]]:
+    if payload is None:
+        return {}
+    payload = _require_dict(payload, "wings")
     result: dict[str, tuple[OptionQuote, float]] = {}
-    for side, body in (payload or {}).items():
-        if not isinstance(body, dict):
-            continue
-        result[str(side)] = (quote_from_dict(body["quote"]), float(body.get("contracts", 0.0)))
+    for side, body in payload.items():
+        side_str = _require_str(side, "wings key", non_empty=True)
+        if side_str not in _VALID_OPTION_TYPES:
+            raise ValueError(f"wings 方向键必须为 C / P，实际 {side!r}")
+        entry = _require_dict(body, f"wings[{side_str}]")
+        quote = quote_from_dict(entry["quote"])
+        if quote.option_type != side_str:
+            raise ValueError(f"wings[{side_str}] 与 quote.option_type ({quote.option_type}) 不一致")
+        contracts = _require_finite_float(entry["contracts"], f"wings[{side_str}].contracts", min_value=0.0)
+        result[side_str] = (quote, contracts)
     return result
 
 
@@ -218,19 +402,32 @@ def strategy_to_dict(st: WheelState, wings: dict[str, tuple[OptionQuote, float]]
 
 
 def strategy_from_dict(payload: dict[str, Any] | None) -> tuple[WheelState, dict[str, tuple[OptionQuote, float]]]:
+    if payload is None:
+        return WheelState(), {}
+    payload = _require_dict(payload, "strategy")
     if not payload:
         return WheelState(), {}
     phase_raw = payload.get("phase", "cash")
-    try:
-        phase = WheelPhase(phase_raw)
-    except ValueError:
-        phase = WheelPhase.CASH
-    lots = [lot_from_dict(item) for item in payload.get("lots") or []]
+    if not isinstance(phase_raw, str):
+        raise TypeError(f"strategy.phase 应为 str，实际 {type(phase_raw).__name__}")
+    # 显式兼容旧版 BTC 本位改造前相位，由 sync_phase 重新推导
+    phase = WheelPhase.CASH if phase_raw == "long_perp" else WheelPhase(phase_raw)
+    raw_lots = payload.get("lots")
+    if raw_lots is None:
+        raw_lots = []
+    elif not isinstance(raw_lots, list):
+        raise TypeError(f"strategy.lots 应为 list，实际 {type(raw_lots).__name__}")
+    raw_shorts = payload.get("shorts")
+    if raw_shorts is None:
+        raw_shorts = []
+    elif not isinstance(raw_shorts, list):
+        raise TypeError(f"strategy.shorts 应为 list，实际 {type(raw_shorts).__name__}")
+    lots = [lot_from_dict(item) for item in raw_lots]
     st = WheelState(
         phase=phase,
-        shorts=[short_leg_from_dict(item) for item in payload.get("shorts") or []],
-        perp_contracts=float(payload.get("perp_contracts", 0.0)),
-        basis_strike=float(payload.get("basis_strike", 0.0)),
+        shorts=[short_leg_from_dict(item) for item in raw_shorts],
+        perp_contracts=_require_finite_float(payload.get("perp_contracts", 0.0), "strategy.perp_contracts"),
+        basis_strike=_require_finite_float(payload.get("basis_strike", 0.0), "strategy.basis_strike", min_value=0.0),
         premium=premium_from_dict(payload.get("premium")),
         lots=[lot for lot in lots if lot is not None],
     )

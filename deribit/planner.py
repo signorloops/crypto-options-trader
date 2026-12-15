@@ -14,11 +14,42 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
+from typing import Any
 
 from deribit.orders_common import OrderPlan, RebalanceResult, make_order_label, slices
 from deribit.pricing import build_limit_price, round_to_tick, select_tick
+from models.instruments import PERP_COL, QTY_EPS, quantize_down_to_step, reaches_threshold
 
 logger = logging.getLogger(__name__)
+
+
+def achievable_positions(
+    current: Mapping[str, float],
+    option_plan: RebalanceResult,
+    perp_plan: Mapping[str, Any] | None = None,
+) -> dict[str, float]:
+    """由当前持仓 + 量化与依赖门过滤后的实际可执行订单，重建成交后实际可达组合（审计 B-04）。"""
+    positions: dict[str, float] = {
+        sym: float(qty) for sym, qty in current.items() if abs(float(qty)) > QTY_EPS
+    }
+    for order in option_plan.orders:
+        delta = float(order.amount) if order.action == "buy" else -float(order.amount)
+        positions[order.instrument] = positions.get(order.instrument, 0.0) + delta
+    if perp_plan:
+        steps = perp_plan.get("steps")
+        if steps:
+            for step in steps:
+                amt = float(step.get("amount", 0.0))
+                delta = amt if step.get("action") == "buy" else -amt
+                positions[PERP_COL] = positions.get(PERP_COL, 0.0) + delta
+        elif "target_contracts" in perp_plan:
+            positions[PERP_COL] = float(perp_plan["target_contracts"])
+        elif perp_plan.get("amount"):
+            amt = float(perp_plan["amount"])
+            delta = amt if perp_plan.get("action") == "buy" else -amt
+            positions[PERP_COL] = positions.get(PERP_COL, 0.0) + delta
+    return {sym: qty for sym, qty in positions.items() if abs(qty) > QTY_EPS}
 
 
 def _dedupe(items: list[str]) -> list[str]:
@@ -76,9 +107,7 @@ class RebalancePlanner:
         1e-9 容差吸收 target−current 浮点残渣（如 1.0−0.6=0.39999999999999997
         不应被 floor 成 0.3）。
         """
-        if step <= 0:
-            return amount
-        return max(math.floor(amount / step + 1e-9) * step, 0.0)
+        return quantize_down_to_step(amount, step)
 
     def _quantize_amount(
         self, amount: float, amount_step: float, *, symbol: str, label: str,
@@ -165,7 +194,7 @@ class RebalancePlanner:
         info: dict,
         threshold: float,
     ) -> tuple[OrderPlan | None, str | None]:
-        if abs(order_delta) < threshold:
+        if not reaches_threshold(order_delta, threshold):
             return None, None
         amount, plan_message = self._quantize_amount(
             abs(order_delta), amount_step, symbol=symbol, label=label,
@@ -252,7 +281,7 @@ class RebalancePlanner:
         target: float,
         threshold: float,
     ) -> tuple[list[OrderPlan], list[str]]:
-        if abs(target - current) < threshold:
+        if not reaches_threshold(target - current, threshold):
             return [], []
 
         bid, ask, mark = self._book(symbol)
@@ -329,10 +358,10 @@ class RebalancePlanner:
         for sym in sorted(set(current_dict) | set(target_positions)):
             current = float(current_dict.get(sym, 0.0))
             target = float(target_positions.get(sym, 0.0))
-            if abs(target - current) < threshold:
+            if not reaches_threshold(target - current, threshold):
                 continue
             for order_delta, _label, is_close in self._order_slices(current, target):
-                if order_delta > 0:
+                if order_delta > 0 and reaches_threshold(order_delta, threshold):
                     required.append((sym, "A" if is_close else "B"))
         return required
 
@@ -397,7 +426,7 @@ class RebalancePlanner:
         )
         all_instruments = sorted(set(current_dict.keys()) | set(target_positions.keys()))
         orders: list[OrderPlan] = []
-        threshold = max(float(self.rebalance_threshold), 1e-9)
+        threshold = max(float(self.rebalance_threshold), 0.0)
         for sym in all_instruments:
             instrument_orders, instrument_messages = self._plan_instrument_orders(
                 sym,

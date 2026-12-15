@@ -824,6 +824,8 @@ execution:
 
 > `execution.dry_run` 已在 default.yaml 移除：干跑/实盘由 CLI 钉死
 > （`--plan` → True、`--execute` → False），配置值不生效。
+> `execution.rebalance_threshold` 为触发调仓与持仓对账失配的张数门槛（整数档比较，保留 `1e-9` 绝对浮点容差）；
+> 设为 `0` 时任意 `> 1e-9` 的差额都会判失配并进入调仓规划，但实际产出订单仍需按合约步长向下量化后达到交易所 `min_trade_amount` 及 `min_order_value`。
 
 ### 15.6 回测成本
 
@@ -874,7 +876,8 @@ walk_forward:
 | `output/substrat/positions.csv` | 每日目标持仓矩阵 |
 | `output/substrat/wheel_journal.json` | 结构化交易日志 |
 | `output/substrat/strategy_ledger.csv` | 策略事件账本：strategy action、premium cashflow、intent、risk decision、paper fill |
-| `output/live/execution_state.json` | 实盘目标、确认实际仓位、成交明细、累计期权成交现金流与 confirmed/partial 状态 |
+| `output/live/execution_state.json` | 实盘目标、确认实际仓位、成交明细、累计期权成交现金流、待人工核对标志与 confirmed/partial 状态 |
+| `output/live/execution_state.emergency.jsonl` | 主文件损坏或估值异常时独立追加的降风险事件与核对确认日志（保护 `.bak` 不被坏主文件覆盖） |
 | `output/live/execution.lock` | `--execute` / `--adopt-state` 进程互斥锁文件；锁随进程退出自动释放 |
 | `output/backtest/pnl.csv` | 回测 PnL 序列 |
 | `output/backtest/ledger.csv` | 事件账本：交易、MTM、funding、NAV snapshot |

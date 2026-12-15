@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import replace
 
 import pandas as pd
@@ -15,11 +16,17 @@ from config.paths import cache_path_for
 from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
+from execution.fills import validate_fill_record
 from execution.live_state import (
     LiveExecutionState,
     StateContentError,
+    emergency_journal_path,
+    event_requires_manual_review,
+    json_safe_evidence,
     position_residuals,
     positions_match,
+    resolve_state_path,
+    unacknowledged_emergency_events,
 )
 from execution.strategy_state import (
     UnrepresentablePositionsError,
@@ -29,16 +36,22 @@ from execution.strategy_state import (
     strategy_to_dict,
 )
 from models.instruments import PERP_COL
+from models.margin import estimate_portfolio_mm, margin_config_from_dict, stress_legs_from_positions
 from models.option_math import (
     DEFAULT_DECISION_HOUR_UTC,
     expiry_date,
     is_settled,
     parse_option_symbol,
 )
-from models.perp import PERP_INSTRUMENT
+from models.perp import PERP_INSTRUMENT, get_perp_spec, get_perp_symbol
 from run_trade.convergence import LazyMarket, converge_live_state, decision_ts_for, describe
 from run_trade.emergency import emergency_reduce_on_refusal
-from run_trade.margin_gate import _projected_margin_allowed
+from run_trade.margin_gate import (
+    _position_drift_details,
+    _positions_differ,
+    _post_plan_risk_allowed,
+    _projected_margin_allowed,
+)
 from run_trade.session import (
     _actual_positions,
     _persist_live_state,
@@ -492,6 +505,28 @@ def _resolve_strategy_target(
         live_state = exc.state
     if live_state is not None:
         _check_local_state_content(live_state)
+        if live_state.manual_review_required:
+            raise StateConsistencyError(
+                "上次降风险通道已触发紧急买回，当前处于待人工核对状态；"
+                "请核对账户持仓与成交记录后运行 --adopt-state 明确采纳，方可恢复自动决策"
+            )
+    # 复审 R1 / R6：无论主状态检查点是否存在，均按生效状态路径核查独立降风险事件日志与检查点缺口。
+    source_path = resolve_state_path(live_state=live_state)
+    if source_path is not None:
+        pending_emergency = [
+            ev for ev in unacknowledged_emergency_events(source_path)
+            if event_requires_manual_review(ev)
+        ]
+        if pending_emergency:
+            raise StateConsistencyError(
+                f"存在 {len(pending_emergency)} 条未核对的独立降风险事件记录；"
+                "请核对账户持仓与独立事件日志后运行 --adopt-state 明确采纳，方可恢复自动决策"
+            )
+        if live_state is None and emergency_journal_path(source_path).exists():
+            raise StateConsistencyError(
+                "未找到主状态文件与 .bak 检查点，但存在独立降风险事件日志（存在历史检查点缺口）；"
+                "拒绝直接冷启动，请先恢复检查点或核对后运行 --adopt-state"
+            )
     if execute and live_state and live_state.config_hash and live_state.config_hash != live_config_hash(cfg):
         logger.warning("生效配置与上次执行不同，上次 SHA256=%s", live_state.config_hash)
     if execute and actual is not None:
@@ -542,18 +577,63 @@ def _resolve_strategy_target(
     )
 
 
-def _perp_fill_records(result: dict | None, symbol: str) -> list[dict]:
-    return [
-        {
-            "instrument": symbol,
-            "action": str(order.get("direction", "")),
-            "order_id": str(order.get("order_id", "")),
-            "order_state": str(order.get("order_state", "filled")),
-            "filled_amount": float(order.get("filled_amount", 0.0)),
-            "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
-        }
-        for order in (result or {}).get("orders", [])
-    ]
+def _expected_step_actions(sub_plan: dict | None, count: int) -> list[str]:
+    if not sub_plan or count <= 0:
+        return [""] * max(count, 0)
+    steps = list(sub_plan.get("steps") or [])
+    if len(steps) == count:
+        return [str(step.get("action", "")).strip().lower() for step in steps]
+    unique_actions = {
+        str(step.get("action", "")).strip().lower()
+        for step in steps
+        if str(step.get("action", "")).strip().lower() in {"buy", "sell"}
+    }
+    if len(unique_actions) == 1:
+        only = next(iter(unique_actions))
+        return [only] * count
+    plan_action = str(sub_plan.get("action", "")).strip().lower()
+    if plan_action in {"buy", "sell"}:
+        return [plan_action] * count
+    return [""] * count
+
+
+def _perp_fill_records(
+    result: dict | None,
+    symbol: str,
+    *,
+    sub_plan: dict | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """将永续回包转为持久化成交记录，并与已知下单步骤关联核验方向（复审 R10）。
+
+    返回 (records, contradicted_raw_orders)。若回包省略 direction 且步骤方向唯一明确，
+    自动补齐该步骤方向；若回包携带的 direction 与步骤方向矛盾，记入 contradicted_raw_orders
+    触发待人工核对 partial，绝不伪造方向落 confirmed。
+    """
+    orders = list((result or {}).get("orders", []))
+    expected_actions = _expected_step_actions(sub_plan, len(orders))
+    records: list[dict] = []
+    contradicted: list[dict] = []
+    for order, expected in zip(orders, expected_actions, strict=False):
+        raw_dir = order.get("direction")
+        dir_str = str(raw_dir).strip().lower() if isinstance(raw_dir, str) else ""
+        if raw_dir is None or (isinstance(raw_dir, str) and not dir_str):
+            action = expected
+        elif isinstance(raw_dir, str) and (not expected or dir_str == expected):
+            action = dir_str
+        else:
+            contradicted.append({"instrument": symbol, **dict(order)})
+            continue
+        records.append(
+            {
+                "instrument": symbol,
+                "action": action,
+                "order_id": str(order.get("order_id", "")),
+                "order_state": str(order.get("order_state", "filled")),
+                "filled_amount": float(order.get("filled_amount", 0.0) or 0.0),
+                "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
+            }
+        )
+    return records, contradicted
 
 
 def _split_perp_plan(plan: dict | None) -> tuple[dict | None, dict | None]:
@@ -597,6 +677,17 @@ def _split_perp_plan(plan: dict | None) -> tuple[dict | None, dict | None]:
     return reduce_plan, increase_plan
 
 
+def _partition_valid_fills(candidates: list[dict]) -> tuple[list[dict], list[dict]]:
+    valid: list[dict] = []
+    invalid: list[dict] = []
+    for idx, fill in enumerate(candidates):
+        if validate_fill_record(fill, idx):
+            invalid.append(fill)
+        else:
+            valid.append(fill)
+    return valid, invalid
+
+
 def _execute_live_target(
     cfg: dict,
     *,
@@ -615,6 +706,7 @@ def _execute_live_target(
     config_hash = live_config_hash(cfg)
     order_ids: list[str] = []
     fills: list[dict] = []
+    unverified_fills: list[dict] = []
     option_fills_collected = False
     exec_cfg = cfg["execution"]
     perp_order_type = exec_cfg.get("perp_order_type", exec_cfg.get("order_type", "market"))
@@ -635,15 +727,34 @@ def _execute_live_target(
             prior_orders = getattr(exc, "confirmed_orders", None)
             if prior_orders:
                 # PerpExecutionError：已成交步骤并入 fills，否则权利金/仓位账目丢失。
-                fills.extend(_perp_fill_records({"orders": prior_orders}, perp_symbol))
+                mapped, bad = _perp_fill_records({"orders": prior_orders}, perp_symbol, sub_plan=sub_plan)
+                fills.extend(mapped)
+                unverified_fills.extend(bad)
                 order_ids.extend(str(order.get("order_id", "")) for order in prior_orders)
+            prior_unverified = getattr(exc, "unverified_orders", None)
+            if prior_unverified:
+                unverified_fills.extend(
+                    {"instrument": perp_symbol, **dict(order)}
+                    for order in prior_unverified
+                    if isinstance(order, dict)
+                )
+                order_ids.extend(
+                    str(order.get("order_id", ""))
+                    for order in prior_unverified
+                    if isinstance(order, dict)
+                )
             perp_errors.append(exc)
             return False
         order_ids.extend(
             str(order.get("order_id", ""))
             for order in (perp_result or {}).get("orders", [])
         )
-        fills.extend(_perp_fill_records(perp_result, perp_symbol))
+        mapped, bad = _perp_fill_records(perp_result, perp_symbol, sub_plan=sub_plan)
+        fills.extend(mapped)
+        if bad:
+            unverified_fills.extend(bad)
+            perp_errors.append(RuntimeError(f"{perp_symbol} 成交回包方向与下单步骤矛盾"))
+            return False
         return True
 
     # 降风险屏障顺序（specs/tla RebalanceOrdering FIX，F3）：
@@ -681,6 +792,9 @@ def _execute_live_target(
         )
         if not matched:
             raise RuntimeError("; ".join(mismatches))
+        _valid_check, invalid_check = _partition_valid_fills(fills)
+        if invalid_check or unverified_fills:
+            raise RuntimeError("成交记录存在方向或数值异常，需人工核对，禁止保存 confirmed")
     except Exception as exc:
         # 只捕获 Exception：KeyboardInterrupt / SystemExit 是 BaseException，不吞。
         # 下单途中任何异常（不只 RuntimeError）都必须落 partial——否则连已收集
@@ -696,6 +810,17 @@ def _execute_live_target(
             confirmed = _actual_positions(rebalancer, perp)
         except Exception:
             confirmed = actual
+        valid_fills, invalid_fills = _partition_valid_fills(fills)
+        raw_unverified = invalid_fills + unverified_fills
+        unverified_audit = (
+            {
+                "kind": "unverified_fill_evidence",
+                "error": f"{type(exc).__name__}: {exc}",
+                "raw_fills": json_safe_evidence(raw_unverified),
+            }
+            if raw_unverified
+            else None
+        )
         _persist_live_state(
             config_hash=config_hash,
             decision_date=decision_date,
@@ -703,11 +828,13 @@ def _execute_live_target(
             desired=target,
             actual=confirmed,
             order_ids=order_ids,
-            fills=fills,
+            fills=valid_fills,
             phase=phase,
             regime=regime,
             commit_strategy=False,
             pending_strategy=proposed_strategy,
+            audit=unverified_audit,
+            manual_review_required=True if raw_unverified else None,
         )
         logger.error(f"调仓未完成，已保存 partial 状态: {type(exc).__name__}: {exc}")
         return 1
@@ -752,6 +879,8 @@ def _execute_live_target(
             commit_strategy=committed_blob is not None,
         )
     except Exception as exc:
+        valid_fills, invalid_fills = _partition_valid_fills(fills)
+        raw_unverified = invalid_fills + unverified_fills
         _persist_live_state(
             config_hash=config_hash,
             decision_date=decision_date,
@@ -759,17 +888,62 @@ def _execute_live_target(
             desired=target,
             actual=confirmed,
             order_ids=order_ids,
-            fills=fills,
+            fills=valid_fills,
             phase=phase,
             regime=regime,
             commit_strategy=False,
             pending_strategy=proposed_strategy,
+            audit=(
+                {
+                    "kind": "unverified_fill_evidence",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "raw_fills": json_safe_evidence(raw_unverified),
+                }
+                if raw_unverified
+                else None
+            ),
+            manual_review_required=True if raw_unverified else None,
         )
         logger.error(f"成交后状态推进失败，已保存 partial 状态: {type(exc).__name__}: {exc}")
         return 1
 
     logger.info("所有订单已成交并完成最终仓位核对")
     return 0
+
+
+def _warn_if_unreduced_above_emergency(
+    cfg: dict,
+    *,
+    actual: dict[str, float] | None,
+    summary: dict | None,
+    spot: float,
+    decision_date: str,
+    reason: str,
+) -> None:
+    """当账户当前压力损失已超紧急减仓线、但本轮无满足网格/覆盖/保证金约束的可执行减仓方案时单独告警（复审 R8）。"""
+    if not actual or not summary or not math.isfinite(spot) or spot <= 0:
+        return
+    equity = float(summary.get("equity", 0.0) or 0.0)
+    if equity <= 0:
+        return
+    mc = margin_config_from_dict(cfg)
+    spec = get_perp_spec(get_perp_symbol(cfg), cfg)
+    now_ts = decision_ts_for(cfg, decision_date)
+    shorts, perp_qty, tail, tail_qty, extra = stress_legs_from_positions(
+        actual, spot=spot, now=now_ts, mc=mc,
+    )
+    stress_btc = estimate_portfolio_mm(
+        shorts, spot=spot, perp_contracts=perp_qty, tail=tail, tail_contracts=tail_qty,
+        extra_longs=extra, spec=spec, mc=mc,
+    )
+    stress_pct = stress_btc / equity
+    if stress_pct > mc.emergency_reduce_limit + 1e-12:
+        logger.error(
+            "告警：账户当前压力损失 %.1f%% 已超紧急减仓线 %.0f%%，但本轮未能执行安全减仓（%s），请人工介入处置",
+            stress_pct * 100.0,
+            mc.emergency_reduce_limit * 100.0,
+            reason,
+        )
 
 
 def run_strategy(cfg: dict, execute: bool) -> int:
@@ -875,9 +1049,16 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         strategy=proposed_strategy,
         spot=spot,
     ):
+        _warn_if_unreduced_above_emergency(
+            cfg, actual=actual, summary=summary, spot=spot, decision_date=decision_date, reason="下单前保证金/压力闸门拒绝",
+        )
         return 1
 
-    result = rebalancer.plan_rebalance(opt_target)
+    try:
+        result = rebalancer.plan_rebalance(opt_target)
+    except RuntimeError as exc:
+        logger.error(f"调仓规划阶段查询失败，拒绝执行: {exc}")
+        return 1
 
     for msg in result.messages:
         logger.info(f"  [{msg}]")
@@ -885,7 +1066,36 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         px = f" @ {o.limit_price:.6f}" if o.limit_price else ""
         logger.info(f"  {o.action} {o.amount:.1f} {o.instrument}{px}")
 
-    current_perp = float(actual.get(PERP_COL, 0.0)) if actual is not None else None
+    # 复审 R4：比对用于决策对账的持仓快照与规划时刻持仓快照；发生迟到成交或外部漂移时停止本轮，
+    # 并在复验时统一使用同一轮已核对的期权、永续与权益快照。
+    planning_actual: dict[str, float] | None = None
+    planning_summary = summary
+    if actual is not None:
+        if hasattr(perp, "get_position"):
+            try:
+                planned_perp = float(perp.get_position(allow_fallback=not execute))
+            except RuntimeError as exc:
+                logger.error(f"规划阶段读取永续持仓失败，拒绝执行: {exc}")
+                return 1
+        else:
+            planned_perp = float(actual.get(PERP_COL, 0.0))
+        planning_actual = dict(result.current_positions)
+        if abs(planned_perp) >= 1.0:
+            planning_actual[PERP_COL] = planned_perp
+        else:
+            planning_actual.pop(PERP_COL, None)
+        if summary is not None and math.isfinite(result.equity_btc) and result.equity_btc > 0:
+            planning_summary = {**summary, "equity": float(result.equity_btc)}
+        if _positions_differ(actual, planning_actual):
+            drifts = "；".join(_position_drift_details(actual, planning_actual))
+            if execute:
+                logger.error("决策持仓快照与规划持仓快照不一致（%s），检测到迟到成交或外部调仓，停止本轮执行", drifts)
+                return 1
+            logger.warning("警告：决策持仓快照与规划持仓快照不一致（%s），按规划快照预览", drifts)
+        current_perp: float | None = planned_perp
+    else:
+        current_perp = None
+
     plan = perp.plan_contracts(
         spot,
         perp_contracts,
@@ -895,6 +1105,31 @@ def run_strategy(cfg: dict, execute: bool) -> int:
     if plan:
         logger.info(f"\nPerp 调仓: {plan['action']} {plan['amount']:.0f} 张")
         logger.info(f"         {plan['reason']}")
+    if not _post_plan_risk_allowed(
+        cfg,
+        execute=execute,
+        rebalancer=rebalancer,
+        perp=perp,
+        summary=planning_summary,
+        target=target_dict,
+        current=planning_actual,
+        option_plan=result,
+        perp_plan=plan,
+        regime=regime,
+        strategy=proposed_strategy,
+        spot=spot,
+        now=decision_ts_for(cfg, decision_date),
+    ):
+        _warn_if_unreduced_above_emergency(
+            cfg, actual=planning_actual or actual, summary=planning_summary, spot=spot,
+            decision_date=decision_date, reason="规划量化后覆盖或风险复验拒绝",
+        )
+        return 1
+    if not result.orders and not plan:
+        _warn_if_unreduced_above_emergency(
+            cfg, actual=planning_actual or actual, summary=planning_summary, spot=spot,
+            decision_date=decision_date, reason="无可执行的网格调仓订单",
+        )
     if not execute:
         # --plan：不 commit 新 strategy
         return 0
@@ -905,7 +1140,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         option_target=opt_target,
         perp_plan=plan,
         target=target_dict,
-        actual=actual or {},
+        actual=planning_actual if planning_actual is not None else (actual or {}),
         decision_date=decision_date,
         phase=phase,
         regime=regime,
