@@ -28,7 +28,13 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from execution.live_state import LiveExecutionState, StateContentError, StateReadError, positions_match
+from execution.live_state import (
+    LiveExecutionState,
+    StateContentError,
+    StateReadError,
+    positions_match,
+    unacknowledged_emergency_events,
+)
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
 from models.margin import (
@@ -184,6 +190,19 @@ def evaluate_monitor(
             transient("账户有仓位但无本地实盘状态（需 --adopt-state）")
         return report
 
+    if live_state.manual_review_required:
+        report.alerts.append("降风险通道已触发紧急买回，待人工核对（核对后需运行 --adopt-state 解除）")
+    source_path = getattr(live_state, "_source_path", None)
+    if source_path is not None:
+        try:
+            pending_emergency = unacknowledged_emergency_events(source_path)
+        except StateReadError as exc:
+            report.alerts.append(f"独立降风险事件日志不可用: {exc}")
+        else:
+            if pending_emergency:
+                report.alerts.append(
+                    f"存在 {len(pending_emergency)} 条未核对的独立降风险事件记录（核对后需运行 --adopt-state）"
+                )
     if live_state.status != "confirmed":
         report.alerts.append(f"上次执行状态为 {live_state.status}（{live_state.decision_date}），需人工核对后重跑")
     matched, mismatches = positions_match(
@@ -197,7 +216,13 @@ def evaluate_monitor(
     hour = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
     today = now.normalize()
     due = today + pd.Timedelta(hours=hour)
-    last = pd.Timestamp(live_state.decision_date).tz_localize("UTC") if live_state.decision_date else None
+    last = None
+    if live_state.decision_date:
+        try:
+            last = pd.Timestamp(live_state.decision_date).tz_localize("UTC")
+        except Exception:
+            report.alerts.append(f"本地状态 decision_date 日期格式非法: {live_state.decision_date!r}")
+            last = None
     if now >= due + pd.Timedelta(hours=1) and (last is None or last < today):
         report.alerts.append(
             f"今日（{today.date()}）尚无成功决策：最近一次 {live_state.decision_date or '无'}（cron 漏跑？）"

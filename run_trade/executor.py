@@ -20,6 +20,7 @@ from execution.live_state import (
     StateContentError,
     position_residuals,
     positions_match,
+    unacknowledged_emergency_events,
 )
 from execution.strategy_state import (
     UnrepresentablePositionsError,
@@ -38,7 +39,7 @@ from models.option_math import (
 from models.perp import PERP_INSTRUMENT
 from run_trade.convergence import LazyMarket, converge_live_state, decision_ts_for, describe
 from run_trade.emergency import emergency_reduce_on_refusal
-from run_trade.margin_gate import _projected_margin_allowed
+from run_trade.margin_gate import _post_plan_risk_allowed, _projected_margin_allowed
 from run_trade.session import (
     _actual_positions,
     _persist_live_state,
@@ -492,6 +493,22 @@ def _resolve_strategy_target(
         live_state = exc.state
     if live_state is not None:
         _check_local_state_content(live_state)
+        if live_state.manual_review_required:
+            raise StateConsistencyError(
+                "上次降风险通道已触发紧急买回，当前处于待人工核对状态；"
+                "请核对账户持仓与成交记录后运行 --adopt-state 明确采纳，方可恢复自动决策"
+            )
+        source_path = getattr(live_state, "_source_path", None)
+        if source_path is not None:
+            pending_emergency = [
+                ev for ev in unacknowledged_emergency_events(source_path)
+                if ev.get("manual_review_required")
+            ]
+            if pending_emergency:
+                raise StateConsistencyError(
+                    f"存在 {len(pending_emergency)} 条未核对的独立降风险事件记录；"
+                    "请核对账户持仓与独立事件日志后运行 --adopt-state 明确采纳，方可恢复自动决策"
+                )
     if execute and live_state and live_state.config_hash and live_state.config_hash != live_config_hash(cfg):
         logger.warning("生效配置与上次执行不同，上次 SHA256=%s", live_state.config_hash)
     if execute and actual is not None:
@@ -895,6 +912,22 @@ def run_strategy(cfg: dict, execute: bool) -> int:
     if plan:
         logger.info(f"\nPerp 调仓: {plan['action']} {plan['amount']:.0f} 张")
         logger.info(f"         {plan['reason']}")
+    if not _post_plan_risk_allowed(
+        cfg,
+        execute=execute,
+        rebalancer=rebalancer,
+        perp=perp,
+        summary=summary,
+        target=target_dict,
+        current=actual,
+        option_plan=result,
+        perp_plan=plan,
+        regime=regime,
+        strategy=proposed_strategy,
+        spot=spot,
+        now=decision_ts_for(cfg, decision_date),
+    ):
+        return 1
     if not execute:
         # --plan：不 commit 新 strategy
         return 0

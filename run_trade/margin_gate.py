@@ -32,10 +32,12 @@ from dataclasses import dataclass
 import pandas as pd
 
 from deribit.executor import OptionsRebalancer
+from deribit.orders_common import RebalanceResult
 from deribit.perp import PerpExecutor
+from deribit.planner import achievable_positions
 from deribit.portfolio_margin import PortfolioRisk, portfolio_risk_btc, simulate_portfolio_mm
 from execution.strategy_state import strategy_from_dict
-from models.instruments import PERP_COL
+from models.instruments import PERP_COL, QTY_EPS, reaches_threshold
 from models.margin import (
     MarginConfig,
     ShortLegRef,
@@ -43,9 +45,10 @@ from models.margin import (
     margin_config_from_dict,
     stress_legs_from_positions,
 )
-from models.option_math import parse_option_symbol
+from models.option_math import is_settled, parse_option_symbol
 from models.perp import PERP_INSTRUMENT, InversePerpSpec, get_perp_spec
 from models.symbols import OptionQuote
+from strategy.lots import OPTION_CONTRACT_SIZE_BTC, short_perp_usd
 from strategy.tail_engine.state import _merge_wings, _primary_wing
 from strategy.wheel import wheel_positions
 
@@ -64,6 +67,7 @@ def _target_risk(
     strategy: dict | None,
     spot: float | None,
     now: pd.Timestamp | None = None,
+    quotes: Mapping[str, OptionQuote] | None = None,
 ) -> PortfolioRisk:
     """目标组合的压力损失 + 交易所 MM（与预算上限比较的绝对值）。
 
@@ -76,14 +80,14 @@ def _target_risk(
     now_ts = pd.Timestamp.now(tz="UTC") if now is None else now
     spec = perp.spec or get_perp_spec(PERP_INSTRUMENT)
     mc = margin_config_from_dict(cfg)
-    quotes = _strategy_quotes(strategy)
+    effective_quotes = quotes if quotes is not None else _strategy_quotes(strategy)
     pos_stress = _positions_stress_btc(
         target,
         spot=float(spot),
         now=now_ts,
         mc=mc,
         spec=spec,
-        quotes=quotes,
+        quotes=effective_quotes,
     )
     if strategy:
         st, wings = strategy_from_dict(strategy)
@@ -110,7 +114,7 @@ def _target_risk(
         spot=float(spot),
         now=now_ts,
         mc=mc,
-        quotes=quotes,
+        quotes=effective_quotes,
     )
     risk = portfolio_risk_btc(
         shorts,
@@ -167,8 +171,8 @@ def _strategy_target_drift(
         b_qty = book_canon.get(key, 0.0)
         t_qty = target_canon.get(key, 0.0)
         tol = perp_tolerance if key == PERP_COL else option_tolerance
-        sign_flip = abs(b_qty) > 1e-9 and abs(t_qty) > 1e-9 and (b_qty > 0) != (t_qty > 0)
-        if abs(b_qty - t_qty) >= tol or sign_flip:
+        sign_flip = abs(b_qty) > QTY_EPS and abs(t_qty) > QTY_EPS and (b_qty > 0) != (t_qty > 0)
+        if reaches_threshold(b_qty - t_qty, tol) or sign_flip:
             drifts.append(f"{labels[key]}: strategy={b_qty:+g}, target={t_qty:+g}")
     return drifts
 
@@ -237,13 +241,14 @@ def _compare_stress(
     spot: float | None,
     now: pd.Timestamp,
     spec: InversePerpSpec,
+    quotes: Mapping[str, OptionQuote] | None = None,
 ) -> _StressComparison | None:
     """当前 vs 目标压力损失；缺 spot 或不知道当前仓位（None）时无法比较，返回 None。"""
     if current is None or spot is None or float(spot) <= 0:
         return None
     mc = margin_config_from_dict(cfg)
-    quotes = _strategy_quotes(strategy)
-    kwargs = {"spot": float(spot), "now": now, "mc": mc, "spec": spec, "quotes": quotes}
+    effective_quotes = quotes if quotes is not None else _strategy_quotes(strategy)
+    kwargs = {"spot": float(spot), "now": now, "mc": mc, "spec": spec, "quotes": effective_quotes}
     return _StressComparison(
         current_btc=_positions_stress_btc(current, **kwargs),
         target_btc=_positions_stress_btc(target, **kwargs),
@@ -337,6 +342,7 @@ def _projected_margin_allowed(
     strategy: dict | None = None,
     spot: float | None = None,
     now: pd.Timestamp | None = None,
+    quotes: Mapping[str, OptionQuote] | None = None,
 ) -> bool:
     """下单前闸门：压力损失预算 + 交易所保证金可行性，见模块 docstring。
 
@@ -356,10 +362,24 @@ def _projected_margin_allowed(
     now_ts = pd.Timestamp.now(tz="UTC") if now is None else now
     spec = perp.spec or get_perp_spec(PERP_INSTRUMENT)
     risk = _target_risk(
-        cfg, rebalancer=rebalancer, perp=perp, target=target, strategy=strategy, spot=spot, now=now_ts,
+        cfg,
+        rebalancer=rebalancer,
+        perp=perp,
+        target=target,
+        strategy=strategy,
+        spot=spot,
+        now=now_ts,
+        quotes=quotes,
     )
     stress_cmp = _compare_stress(
-        cfg, current=current, target=target, strategy=strategy, spot=spot, now=now_ts, spec=spec,
+        cfg,
+        current=current,
+        target=target,
+        strategy=strategy,
+        spot=spot,
+        now=now_ts,
+        spec=spec,
+        quotes=quotes,
     )
     structural = bool(current) and _structurally_reduces(current or {}, target)
     opt_tol = float(cfg.get("execution", {}).get("rebalance_threshold", 0.1))
@@ -444,3 +464,173 @@ def _projected_margin_allowed(
 
     logger.warning(f"目标组合{'；'.join(breaches)}，拒绝执行")
     return False
+
+
+def _option_coverage_snapshot(
+    positions: Mapping[str, float],
+    *,
+    spec: InversePerpSpec,
+    now: pd.Timestamp,
+) -> tuple[float, float, float, float]:
+    """从仓位表提取未交割期权覆盖指标：(裸短 Put, 多头 Put, 短 Call, 多头 Call)。"""
+    short_puts: list[tuple[float, float]] = []  # (strike, contracts)
+    long_puts = 0.0
+    short_calls = 0.0
+    long_calls = 0.0
+    for sym, raw_qty in positions.items():
+        if sym == PERP_COL:
+            continue
+        qty = float(raw_qty)
+        if abs(qty) <= QTY_EPS:
+            continue
+        parsed = parse_option_symbol(sym)
+        if parsed is None or is_settled(parsed.expiry_str, now):
+            continue
+        if parsed.option_type == "P":
+            if qty < 0:
+                short_puts.append((float(parsed.strike), -qty))
+            else:
+                long_puts += qty
+        elif parsed.option_type == "C":
+            if qty < 0:
+                short_calls += -qty
+            else:
+                long_calls += qty
+
+    usd = short_perp_usd(float(positions.get(PERP_COL, 0.0)), spec)
+    uncovered_puts = 0.0
+    for strike, contracts in sorted(short_puts, key=lambda item: -item[0]):
+        need = contracts * OPTION_CONTRACT_SIZE_BTC * strike
+        used = min(usd, need)
+        usd -= used
+        if need > used + QTY_EPS and strike > 0:
+            uncovered_puts += (need - used) / strike
+    return uncovered_puts, long_puts, short_calls, long_calls
+
+
+def _plan_is_pure_risk_reduction(
+    *,
+    current: Mapping[str, float],
+    achievable: Mapping[str, float],
+    option_plan: RebalanceResult,
+) -> bool:
+    """计划是否只包含买回短腿 / 加买保护（无 C/D 腿、无短腿加仓、无缩减空 perp 覆盖）。"""
+    if any(order.phase in {"C", "D"} for order in option_plan.orders):
+        return False
+    cur_perp = float(current.get(PERP_COL, 0.0))
+    ach_perp = float(achievable.get(PERP_COL, 0.0))
+    if cur_perp < -QTY_EPS and ach_perp > cur_perp + QTY_EPS:
+        return False  # 缩减空 perp 会降低短 Put 的 USD 覆盖
+    for sym in set(current) | set(achievable):
+        if sym == PERP_COL:
+            continue
+        cur = float(current.get(sym, 0.0))
+        ach = float(achievable.get(sym, 0.0))
+        if ach < cur - QTY_EPS and ach < -QTY_EPS:
+            return False  # 增加了空头期权
+    return True
+
+
+def post_plan_coverage_problems(
+    *,
+    target: Mapping[str, float],
+    achievable: Mapping[str, float],
+    current: Mapping[str, float],
+    option_plan: RebalanceResult,
+    spec: InversePerpSpec,
+    now: pd.Timestamp,
+) -> list[str]:
+    """规划量化后重建实际可达组合的覆盖校验（审计 B-04）。
+
+    防止保护腿（Phase B）按步长向下取整（如 0.19 → 0.1）或买回/永续被截断后，
+    依赖它们的 C/D 腿仍被放行并留下超出原目标预算的未覆盖风险。
+    纯降风险计划（仅 A/B 腿、无 C/D、不减覆盖）放行。
+    """
+    if _plan_is_pure_risk_reduction(current=current, achievable=achievable, option_plan=option_plan):
+        return []
+    tgt_uncov_p, tgt_long_p, _tgt_short_c, tgt_long_c = _option_coverage_snapshot(
+        target, spec=spec, now=now,
+    )
+    ach_uncov_p, ach_long_p, ach_short_c, ach_long_c = _option_coverage_snapshot(
+        achievable, spec=spec, now=now,
+    )
+    problems: list[str] = []
+    if ach_uncov_p > tgt_uncov_p + QTY_EPS:
+        problems.append(
+            f"量化后 USD 未覆盖短 Put 增加（目标 {tgt_uncov_p:g} → 实际可达 {ach_uncov_p:g}）"
+        )
+    if ach_long_p + QTY_EPS < tgt_long_p and ach_uncov_p > ach_long_p + QTY_EPS:
+        problems.append(
+            f"Put 保护腿量化后不足以覆盖裸短 Put（目标多头 {tgt_long_p:g} → 实际可达 {ach_long_p:g}，"
+            f"裸短 Put {ach_uncov_p:g}）"
+        )
+    if ach_long_c + QTY_EPS < tgt_long_c and ach_short_c > ach_long_c + QTY_EPS:
+        problems.append(
+            f"Call 保护腿量化后不足以覆盖短 Call（目标多头 {tgt_long_c:g} → 实际可达 {ach_long_c:g}，"
+            f"短 Call {ach_short_c:g}）"
+        )
+    return problems
+
+
+def _positions_differ(a: Mapping[str, float], b: Mapping[str, float]) -> bool:
+    return any(
+        abs(float(a.get(sym, 0.0)) - float(b.get(sym, 0.0))) > QTY_EPS
+        for sym in set(a) | set(b)
+    )
+
+
+def _post_plan_risk_allowed(
+    cfg: dict,
+    *,
+    execute: bool,
+    rebalancer: OptionsRebalancer,
+    perp: PerpExecutor,
+    summary: dict | None,
+    target: Mapping[str, float],
+    current: Mapping[str, float] | None,
+    option_plan: RebalanceResult,
+    perp_plan: Mapping[str, object] | None,
+    regime: str,
+    strategy: dict | None = None,
+    spot: float | None = None,
+    now: pd.Timestamp | None = None,
+) -> bool:
+    """规划后按实际可达组合复验覆盖、压力损失与交易所 MM（审计 B-04）。"""
+    if not option_plan.orders and not perp_plan:
+        return True
+    base_current = dict(current) if current is not None else dict(option_plan.current_positions)
+    achievable = achievable_positions(base_current, option_plan, perp_plan)
+    if not _positions_differ(target, achievable):
+        return True
+
+    now_ts = pd.Timestamp.now(tz="UTC") if now is None else now
+    spec = getattr(perp, "spec", None) or get_perp_spec(PERP_INSTRUMENT)
+    coverage_problems = post_plan_coverage_problems(
+        target=target,
+        achievable=achievable,
+        current=base_current,
+        option_plan=option_plan,
+        spec=spec,
+        now=now_ts,
+    )
+    if coverage_problems:
+        logger.warning(
+            "规划量化后实际可达组合覆盖校验未通过，拒绝执行: %s",
+            "；".join(coverage_problems),
+        )
+        return False
+
+    return _projected_margin_allowed(
+        cfg,
+        execute=execute,
+        rebalancer=rebalancer,
+        perp=perp,
+        summary=summary,
+        target=achievable,
+        current=base_current,
+        regime=regime,
+        strategy=None,
+        spot=spot,
+        now=now_ts,
+        quotes=_strategy_quotes(strategy),
+    )

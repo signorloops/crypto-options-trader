@@ -20,7 +20,7 @@ from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import portfolio_risk_btc
 from deribit.rest import DeribitRest
-from execution.live_state import LiveExecutionState
+from execution.live_state import LiveExecutionState, unacknowledged_emergency_events
 from execution.lock import live_execution_lock
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
@@ -44,6 +44,13 @@ def show_status(cfg: dict | None = None) -> None:
         logger.info(f"实盘状态: {live_state.status} ({live_state.updated_at})")
         logger.info(f"阶段: {live_state.phase}")
         logger.info(f"regime: {live_state.regime}")
+        if live_state.manual_review_required:
+            logger.warning("待人工核对: 是（降风险通道已触发紧急买回，核对后需运行 --adopt-state 解除）")
+        source_path = getattr(live_state, "_source_path", None)
+        if source_path is not None:
+            pending_emergency = unacknowledged_emergency_events(source_path)
+            if pending_emergency:
+                logger.warning(f"独立降风险事件待核对: {len(pending_emergency)} 条（核对后需运行 --adopt-state）")
         if live_state.status == "partial":
             logger.info(
                 f"partial 决策日 {live_state.decision_date}："

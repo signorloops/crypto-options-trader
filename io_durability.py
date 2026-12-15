@@ -47,12 +47,18 @@ def durable_fsync(fd: int) -> None:
     os.fsync(fd)
 
 
-def atomic_replace(path: Path, writer: Callable[[IO[bytes]], None]) -> Path:
+def atomic_replace(
+    path: Path,
+    writer: Callable[[IO[bytes]], None],
+    *,
+    rotate_backup: bool = True,
+) -> Path:
     """原子替换 ``path``：tmp 写入 + 数据块 fsync + 旧文件轮转 .bak + rename + 目录 fsync。
 
     1) tmp + 数据块 fsync 先于 rename：否则掉电时 rename 元数据可先于数据落盘，
        留下空/截断主文件且 .tmp 已被消耗（审计 P0-4）；
-    2) rename 前保留上一版完好文件为 ``.bak``：主文件损坏时读方
+    2) rename 前保留上一版完好文件为 ``.bak``（``rotate_backup=False`` 时跳过，
+       防止损坏主文件覆盖唯一可用备份，审计 B-02）：主文件损坏时读方
        （load_with_bak）可无损回退到上一检查点；
     3) 目录项 fsync：保证 rename 本身落盘（掉电后目录不回到旧状态）；
        某些文件系统不支持目录 fsync，静默忽略——文件级 fsync 已兜底。
@@ -64,23 +70,38 @@ def atomic_replace(path: Path, writer: Callable[[IO[bytes]], None]) -> Path:
         writer(fh)
         fh.flush()
         durable_fsync(fh.fileno())
-    if path.exists():
+    if rotate_backup and path.exists():
         bak = path.with_suffix(path.suffix + ".bak")
         shutil.copy2(path, bak)
         with open(bak, "rb") as bak_fh:
             durable_fsync(bak_fh.fileno())
     tmp.replace(path)
+    _fsync_parent_dir(path)
+    return path
+
+
+def _fsync_parent_dir(path: Path) -> None:
     try:
         dir_fd = os.open(path.parent, os.O_RDONLY)
     except OSError:
-        dir_fd = None
-    if dir_fd is not None:
-        try:
-            durable_fsync(dir_fd)
-        except OSError:
-            pass  # 某些文件系统不支持目录 fsync；文件级 fsync 已兜底
-        finally:
-            os.close(dir_fd)
+        return
+    try:
+        durable_fsync(dir_fd)
+    except OSError:
+        pass  # 某些文件系统不支持目录 fsync；文件级 fsync 已兜底
+    finally:
+        os.close(dir_fd)
+
+
+def durable_append_line(path: Path, line: str) -> Path:
+    """持久化追加单行文本（JSONL 等独立事件日志，审计 B-02）：write + flush + fsync + 目录 fsync。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (line.rstrip("\r\n") + "\n").encode("utf-8")
+    with open(path, "ab") as fh:
+        fh.write(payload)
+        fh.flush()
+        durable_fsync(fh.fileno())
+    _fsync_parent_dir(path)
     return path
 
 

@@ -14,7 +14,14 @@ import pandas as pd
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from execution.fills import option_fill_cashflow
-from execution.live_state import LiveExecutionState, StateContentError, positions_match
+from execution.live_state import (
+    LiveExecutionState,
+    StateContentError,
+    acknowledge_emergency_events,
+    append_emergency_event,
+    positions_match,
+    unacknowledged_emergency_events,
+)
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
 from models.perp import get_perp_symbol
@@ -141,9 +148,11 @@ def _persist_live_state(
     pending_strategy: dict | None = None,
     audit: dict | None = None,
     config_hash: str = "",
+    manual_review_required: bool | None = None,
 ) -> None:
     """落盘一轮结果。pending_strategy 只随 partial 保存（次日自动收敛用，审查 P1-1）；
-    confirmed / adopt 一律清空。audit_log 只追加、跨轮保留（audit 非空时追加一条）。"""
+    confirmed / adopt 一律清空。audit_log 只追加、跨轮保留（audit 非空时追加一条）。
+    manual_review_required 默认沿用旧值，仅在明确采纳（--adopt-state）时显式解除（审计 B-01）。"""
     previous, _new_fills, all_fills, option_cashflow = _prepare_fill_state(fills)
     audit_log = list(previous.audit_log) if previous else []
     if audit:
@@ -156,6 +165,12 @@ def _persist_live_state(
         # plan / partial / adopt：不推进策略账本
         committed_strategy = previous.strategy if previous else None
         committed_at = previous.strategy_committed_at if previous else ""
+
+    review_flag = (
+        bool(manual_review_required)
+        if manual_review_required is not None
+        else (bool(previous.manual_review_required) if previous else False)
+    )
 
     LiveExecutionState(
         decision_date=decision_date,
@@ -172,6 +187,7 @@ def _persist_live_state(
         pending_strategy=pending_strategy if status == "partial" else None,
         audit_log=audit_log,
         config_hash=config_hash or (previous.config_hash if previous else ""),
+        manual_review_required=review_flag,
     ).save()
 
 
@@ -200,20 +216,53 @@ def persist_emergency_fills(
     decision_date: str,
     audit: dict,
 ) -> None:
-    """降风险通道的成交落盘（审查 P1-1 ③）：只追加 fills 与审计记录，不动其余字段。
+    """降风险通道的成交落盘（审查 P1-1 ③ + 审计 B-01 / B-02）。
 
-    通道只在「状态核对拒绝按策略决策」时运行，本地记录的仓位 / strategy 本来就不
-    可信；保持 actual_positions 不变，下一次运行仍因仓位不一致拒绝，直到人工
-    --adopt-state（adopt 沿用这里追加的 fills，权利金现金流不丢）。无本地状态时
-    新建一份 actual_positions 为空的 partial 记录，效果相同。本地状态内容非法（复审
-    B-2）时照原样追加，字段不修不改；记账字段（fills / audit_log / 现金流）本身损坏时
-    仍会失败（复审 C-R1 遗留）。
+    - 审计 B-01：紧急买回后持久化独立的 ``manual_review_required=True`` 标志，
+      即使账户全平或恰好回到旧记录，后续自动执行与调度重试也不得重新开仓，
+      须人工明确 ``--adopt-state`` 后才解除。
+    - 审计 B-02：若本地主状态文件内容非法（``StateContentError``），绝不对坏主文件调用
+      常规 ``save()``（否则会无条件轮转覆盖唯一可用的 ``.bak``，且记账字段损坏时会直接
+      崩溃）。改为把本轮审计与成交持久化追加到独立 JSONL 日志（``*.emergency.jsonl``），
+      原主文件与 ``.bak`` 原样不动，事件可通过 ``load_emergency_events`` / ``--adopt-state`` 恢复。
     """
-    previous, new_fills, all_fills, option_cashflow = _prepare_fill_state(fills, tolerate_bad_content=True)
-    record = {**audit, "at": datetime.now(UTC).isoformat()}
+    incoming = list(fills or [])
+    outcome = str(audit.get("outcome", ""))
+    require_review = bool(incoming) or not outcome.startswith("aborted")
+    now_iso = datetime.now(UTC).isoformat()
+    record = {**audit, "at": now_iso}
+    try:
+        previous = LiveExecutionState.load()
+    except StateContentError as exc:
+        event = {
+            "version": 1,
+            "kind": str(audit.get("kind") or "emergency_reduce"),
+            "at": now_iso,
+            "decision_date": decision_date,
+            "state_path": str(exc.path),
+            "state_problems": list(exc.problems),
+            "fills": incoming,
+            "option_cashflow_btc": _option_cashflow(incoming),
+            "audit": dict(audit),
+            "manual_review_required": require_review,
+        }
+        journal = append_emergency_event(event, state_path=exc.path)
+        logger.warning(
+            "本地状态内容非法，降风险事件已另存至独立追加日志 %s（成交 %d 笔）；原状态文件与 .bak 保持不变",
+            journal,
+            len(incoming),
+        )
+        return
+
+    existing_fills = list(previous.fills) if previous else []
+    new_fills = _new_unique_fills(existing_fills, incoming)
+    all_fills = existing_fills + new_fills
+    previous_cashflow = previous.gross_option_cashflow_btc if previous else 0.0
+    option_cashflow = previous_cashflow + _option_cashflow(new_fills)
+
     if previous is None:
-        if not new_fills:
-            return  # 无本地状态、也没有成交：不新建状态文件（保持「无状态」的拒绝语义）
+        if not new_fills and not require_review:
+            return  # 无本地状态、计划放弃且零成交：不新建状态文件（保持「无状态」的拒绝语义）
         state = LiveExecutionState(
             decision_date=decision_date,
             status="partial",
@@ -222,6 +271,7 @@ def persist_emergency_fills(
             phase="emergency_reduce",
             config_hash=audit.get("config_hash", ""),
             audit_log=[record],
+            manual_review_required=True,
         )
     else:
         state = replace(
@@ -230,6 +280,7 @@ def persist_emergency_fills(
             gross_option_cashflow_btc=option_cashflow,
             audit_log=[*previous.audit_log, record],
             config_hash=audit.get("config_hash", previous.config_hash),
+            manual_review_required=bool(previous.manual_review_required) or require_review,
         )
     if new_fills:
         logger.warning(f"降风险通道成交已记账：新增 {len(new_fills)} 笔 fills")
@@ -284,6 +335,13 @@ def adopt_live_state(cfg: dict) -> int:
     # adopt 不会把未落盘运行做过的币/USD 转换再做一遍）；收敛不了才清空，下一次运行
     # 由 strategy_from_positions 冷启动重建。premium 池在 commit 时从全量 fills 重建。
     previous = LiveExecutionState.load()
+    state_path = getattr(previous, "_source_path", None) if previous is not None else None
+    pending_emergency = unacknowledged_emergency_events(state_path) if state_path is not None else []
+    recovered_fills: list[dict] = []
+    for event in pending_emergency:
+        event_fills = event.get("fills")
+        if isinstance(event_fills, list):
+            recovered_fills.extend(item for item in event_fills if isinstance(item, dict))
     commit = False
     strategy: dict | None = None
     audit: dict | None = None
@@ -310,18 +368,36 @@ def adopt_live_state(cfg: dict) -> int:
                     "committed strategy 与交易所仓位不一致，已按交易所仓位收敛并保留策略字段"
                     f"（{describe(audit)}）: " + "; ".join(mismatches)
                 )
+    had_review_flag = bool(previous and previous.manual_review_required) or bool(pending_emergency)
+    adopt_audit = (
+        {**audit, "kind": "adopt_converge"}
+        if audit
+        else (
+            {
+                "kind": "adopt_manual_review_cleared",
+                "recovered_emergency_events": len(pending_emergency),
+                "recovered_fills": len(recovered_fills),
+            }
+            if had_review_flag
+            else None
+        )
+    )
     _persist_live_state(
         decision_date=date,
         status="confirmed",
         desired=actual,
         actual=actual,
         order_ids=[],
+        fills=recovered_fills,
         phase="adopted",
         regime="normal",
         strategy=strategy,
         commit_strategy=commit,
-        audit={**audit, "kind": "adopt_converge"} if audit else None,
+        audit=adopt_audit,
+        manual_review_required=False,
     )
+    if state_path is not None and pending_emergency:
+        acknowledge_emergency_events(state_path=state_path, decision_date=date, note="adopt_live_state")
     logger.info(f"已采纳交易所实际持仓，共 {len(actual)} 个非零仓位")
     return 0
 

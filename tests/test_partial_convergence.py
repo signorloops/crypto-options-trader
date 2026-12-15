@@ -30,7 +30,13 @@ import pandas as pd
 from deribit.executor import OptionsRebalancer
 from deribit.orders_common import OrderPlan, RebalanceResult
 from deribit.perp import PerpExecutor
-from execution.live_state import _FIELD_SHAPES, LiveExecutionState, StateContentError, StateReadError
+from execution.live_state import (
+    _FIELD_SHAPES,
+    LiveExecutionState,
+    StateContentError,
+    StateReadError,
+    load_emergency_events,
+)
 from execution.strategy_state import (
     UnrepresentablePositionsError,
     converge_partial_strategy,
@@ -960,15 +966,24 @@ class LocalStateContentScopeTest(_StateFileMixin, unittest.TestCase):
                 self.assertEqual(ctx.exception.state.decision_date, overrides.get("decision_date", D))
 
     def test_emergency_fills_are_booked_on_corrupt_state_without_repairing_it(self) -> None:
-        """降风险通道正是因内容非法而运行：成交照样追加记账，非法字段原样保留，下次仍拒绝。"""
+        """降风险通道因内容非法而运行（审计 B-02）：原主文件与 .bak 原样不动，成交另存独立追加日志且下次仍拒绝。"""
+        bak = Path(str(self.path) + ".bak")
+        bak.write_text(json.dumps(_valid_state_payload()), encoding="utf-8")
+        bak_before = bak.read_text(encoding="utf-8")
         self._write(_valid_state_payload(actual_positions=[[SHORT_PUT, -1.0]]))
+        main_before = self.path.read_text(encoding="utf-8")
+
         persist_emergency_fills([_fill(SHORT_PUT, "buy", 1.0, 0.03, "em-1")], decision_date=D2,
                                 audit={"kind": "emergency_reduce"})
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual([f["order_id"] for f in raw["fills"]], ["o1", "em-1"])
-        self.assertAlmostEqual(raw["gross_option_cashflow_btc"], 0.02 - 0.03)
-        self.assertEqual(raw["actual_positions"], [[SHORT_PUT, -1.0]], "非法字段不修不改")
-        self.assertEqual(raw["audit_log"][-1]["kind"], "emergency_reduce")
+
+        self.assertEqual(self.path.read_text(encoding="utf-8"), main_before, "坏主文件不改不修")
+        self.assertEqual(bak.read_text(encoding="utf-8"), bak_before, ".bak 备份不得被坏主文件覆盖")
+        events = load_emergency_events(self.path)
+        self.assertEqual(len(events), 1)
+        self.assertEqual([f["order_id"] for f in events[0]["fills"]], ["em-1"])
+        self.assertAlmostEqual(events[0]["option_cashflow_btc"], -0.03)
+        self.assertEqual(events[0]["audit"]["kind"], "emergency_reduce")
+        self.assertTrue(events[0]["manual_review_required"])
         with self.assertRaises(StateConsistencyError):
             self._resolve()
 
