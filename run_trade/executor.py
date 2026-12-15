@@ -15,7 +15,12 @@ from config.paths import cache_path_for
 from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
-from execution.live_state import LiveExecutionState, StateContentError, positions_match
+from execution.live_state import (
+    LiveExecutionState,
+    StateContentError,
+    position_residuals,
+    positions_match,
+)
 from execution.strategy_state import (
     UnrepresentablePositionsError,
     reconcile_strategy_to_actual,
@@ -357,6 +362,117 @@ def _check_local_state_content(live_state: LiveExecutionState) -> None:
         )
 
 
+def _position_sign_flips(expected: dict[str, float], actual: dict[str, float]) -> list[str]:
+    """方向相反的仓位差（即使绝对差在容差内也不是合法量化残差）。"""
+    flips: list[str] = []
+    for symbol in sorted(set(expected) | set(actual)):
+        exp_qty = float(expected.get(symbol, 0.0))
+        act_qty = float(actual.get(symbol, 0.0))
+        if abs(exp_qty) > 1e-9 and abs(act_qty) > 1e-9 and (exp_qty > 0) != (act_qty > 0):
+            flips.append(f"{symbol}: desired={exp_qty:+g}, confirmed={act_qty:+g}")
+    return flips
+
+
+def _resolve_same_day_confirmed_reuse(
+    cfg: dict,
+    *,
+    live_state: LiveExecutionState,
+    actual: dict[str, float] | None,
+    decision_date: str,
+) -> tuple[dict[str, float], str, str, dict | None]:
+    """同日 confirmed 复用校验（审计 A-02）：不得盲信 desired_positions。
+
+    复用前强制核对：
+    1. 当前版本（v2）与必填字段完整存在（禁止缺键被默认补空）；
+    2. desired_positions 与 confirmed actual_positions（及交易所实际仓位）一致、无方向反转；
+    3. strategy 存在时，策略账本同时与 confirmed actual_positions、desired_positions（及交易所仓位）一致；
+    4. 合法量化差额（期权 < rebalance_threshold、永续 < 1 张且同向）显式记录并按已确认仓位复用，
+       避免残差在同日重跑中触发新增风险或意外下单。
+    """
+    schema_problems = live_state.reuse_schema_problems()
+    if schema_problems:
+        raise StateConsistencyError(
+            "同日 confirmed 复用校验失败: " + "; ".join(schema_problems)
+        )
+
+    opt_tol = float(cfg.get("execution", {}).get("rebalance_threshold", 0.1))
+
+    matched_confirmed, mismatches_confirmed = positions_match(
+        live_state.desired_positions,
+        live_state.actual_positions,
+        valuation_date=decision_date,
+        option_tolerance=opt_tol,
+    )
+    flips_confirmed = _position_sign_flips(live_state.desired_positions, live_state.actual_positions)
+    if not matched_confirmed or flips_confirmed:
+        details = mismatches_confirmed + [f"方向反转({item})" for item in flips_confirmed]
+        raise StateConsistencyError(
+            "同日 confirmed 状态 desired_positions 与 actual_positions 不一致: " + "; ".join(details)
+        )
+
+    if actual is not None:
+        matched_actual, mismatches_actual = positions_match(
+            live_state.actual_positions,
+            actual,
+            valuation_date=decision_date,
+            option_tolerance=opt_tol,
+        )
+        if not matched_actual:
+            raise StateConsistencyError(
+                "同日 confirmed 状态 actual_positions 与交易所仓位不一致: " + "; ".join(mismatches_actual)
+            )
+        matched_des_act, mismatches_des_act = positions_match(
+            live_state.desired_positions,
+            actual,
+            valuation_date=decision_date,
+            option_tolerance=opt_tol,
+        )
+        flips_des_act = _position_sign_flips(live_state.desired_positions, actual)
+        if not matched_des_act or flips_des_act:
+            details = mismatches_des_act + [f"方向反转({item})" for item in flips_des_act]
+            raise StateConsistencyError(
+                "同日 confirmed 状态 desired_positions 与交易所仓位不一致: " + "; ".join(details)
+            )
+
+    if live_state.strategy is not None:
+        for label, positions in (
+            ("actual_positions", live_state.actual_positions),
+            ("desired_positions", live_state.desired_positions),
+            *((("交易所仓位", actual),) if actual is not None else ()),
+        ):
+            consistent, mismatches = strategy_book_matches(
+                live_state.strategy,
+                positions,
+                valuation_date=decision_date,
+                option_tolerance=opt_tol,
+            )
+            if not consistent:
+                raise StateConsistencyError(
+                    f"同日 confirmed 状态 committed strategy 与 {label} 不一致: "
+                    + "; ".join(mismatches)
+                )
+
+    residuals = position_residuals(
+        live_state.desired_positions,
+        live_state.actual_positions,
+        option_tolerance=opt_tol,
+    )
+    if residuals:
+        logger.info(
+            "复用 %s confirmed 目标：检测到合法量化残差，按已确认仓位复用（不新增风险）: %s",
+            decision_date,
+            "; ".join(residuals),
+        )
+    else:
+        logger.info(f"复用 {decision_date} 已持久化目标，避免同日重复决策")
+    return (
+        dict(live_state.actual_positions),
+        live_state.phase,
+        live_state.regime,
+        live_state.strategy,
+    )
+
+
 def _resolve_strategy_target(
     cfg: dict,
     *,
@@ -398,12 +514,11 @@ def _resolve_strategy_target(
         and cfg["execution"].get("one_decision_per_day", True)
     )
     if reuse_daily_target:
-        logger.info(f"复用 {decision_date} 已持久化目标，避免同日重复决策")
-        return (
-            dict(live_state.desired_positions),
-            live_state.phase,
-            live_state.regime,
-            live_state.strategy,
+        return _resolve_same_day_confirmed_reuse(
+            cfg,
+            live_state=live_state,
+            actual=actual,
+            decision_date=decision_date,
         )
 
     if live_state is not None and _needs_partial_convergence(live_state, decision_date):

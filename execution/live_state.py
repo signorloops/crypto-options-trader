@@ -45,6 +45,25 @@ _FIELD_SHAPES: dict[str, str] = {
 # _valid_payload 的约束，合并 B-2 后改由 content_problems 报出）。
 _STATUSES = ("confirmed", "partial")
 
+CURRENT_STATE_VERSION = 2
+
+# 当前版本（v2）同日 confirmed 复用前必须显式存在于磁盘 JSON 中的必填字段（审计 A-02）。
+# 防止缺键被 dataclass 默认值静默补空（例如缺 desired_positions 变成空仓平仓目标、
+# 缺 actual_positions 掩盖持仓核对、缺 strategy 跳过账本一致性核对）。
+_REQUIRED_REUSE_FIELDS: frozenset[str] = frozenset({
+    "version",
+    "decision_date",
+    "status",
+    "desired_positions",
+    "actual_positions",
+    "order_ids",
+    "fills",
+    "gross_option_cashflow_btc",
+    "phase",
+    "regime",
+    "strategy",
+})
+
 # strategy_from_dict 是纯反序列化器：这些异常只可能来自输入 blob 的形状（复审 B-2）。
 _STRATEGY_BLOB_ERRORS = (LookupError, TypeError, ValueError, AttributeError, ArithmeticError)
 
@@ -164,9 +183,13 @@ class LiveExecutionState:
                 unreadable = True
                 continue
 
+            raw_keys = frozenset(payload.keys())
+            raw_version = payload.get("version")
             cls._migrate_payload(payload)
             supported = {item.name for item in fields(cls) if item.init}
             state = cls(**{key: value for key, value in payload.items() if key in supported})
+            state._loaded_keys = raw_keys
+            state._raw_version = raw_version
             if candidate != path:
                 if not allow_backup:
                     raise StateReadError(f"{path} 不可读或缺失，须人工核对 .bak、补齐成交并恢复主文件")
@@ -220,11 +243,46 @@ class LiveExecutionState:
         只核对形状：``strategy`` / ``pending_strategy`` 的内部结构见 ``strategy_problems``；
         单条 fill 记录内部的字段不在此列。
         """
-        return [
+        problems = [
             problem
             for item in fields(self)
             if (problem := _shape_problem(item.name, getattr(self, item.name), _FIELD_SHAPES[item.name]))
         ]
+        loaded_keys: frozenset[str] | None = getattr(self, "_loaded_keys", None)
+        raw_version = getattr(self, "_raw_version", self.version)
+        if (
+            loaded_keys is not None
+            and raw_version == CURRENT_STATE_VERSION
+            and "status" in loaded_keys
+            and self.status == "confirmed"
+        ):
+            missing = sorted(_REQUIRED_REUSE_FIELDS - loaded_keys)
+            if missing:
+                problems.append(f"confirmed v{CURRENT_STATE_VERSION} 缺少必填字段: {', '.join(missing)}")
+        return problems
+
+    def reuse_schema_problems(self) -> list[str]:
+        """同日 confirmed 复用前的当前版本与必填字段校验（审计 A-02）。
+
+        检查版本必须为当前版本（不允许旧版隐式迁移或未来版本直接复用），且磁盘载荷中
+        所有 ``_REQUIRED_REUSE_FIELDS`` 均显式存在，不得依赖 dataclass 默认值。
+        """
+        problems: list[str] = []
+        loaded_keys: frozenset[str] | None = getattr(self, "_loaded_keys", None)
+        raw_version = getattr(self, "_raw_version", self.version)
+        if self.version != CURRENT_STATE_VERSION:
+            problems.append(
+                f"状态版本 {self.version!r} 不是当前版本 {CURRENT_STATE_VERSION}，禁止同日复用"
+            )
+        elif loaded_keys is not None and raw_version != CURRENT_STATE_VERSION:
+            problems.append(
+                f"原始状态版本 {raw_version!r} 不是当前版本 {CURRENT_STATE_VERSION}，禁止同日复用"
+            )
+        if loaded_keys is not None:
+            missing = sorted(_REQUIRED_REUSE_FIELDS - loaded_keys)
+            if missing:
+                problems.append(f"缺少当前版本必填字段: {', '.join(missing)}")
+        return problems
 
     def strategy_problems(self) -> list[str]:
         """strategy / pending_strategy 用真实反序列化器试解析（复审 B-2）。

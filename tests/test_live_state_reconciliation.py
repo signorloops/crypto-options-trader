@@ -530,13 +530,20 @@ if __name__ == "__main__":
 
 class ReuseDailyTargetTest(unittest.TestCase):
     def _live(self, status: str) -> LiveExecutionState:
-        stale = strategy_to_dict(WheelState(lots=[_open_lot()]), {})
+        # confirmed 状态在实盘中已 reconcile 到成交仓位（含当日短腿）；
+        # partial 状态仍保留 S_{N-1} 陈旧账本（不含当日新开腿），供 C3 回归验证。
+        shorts = (
+            [ShortLeg(quote=_put_quote(), entry_mark=0.02, tenor="weekly", option_type="P", contracts=1.0)]
+            if status == "confirmed"
+            else []
+        )
+        strategy = strategy_to_dict(WheelState(shorts=shorts, lots=[_open_lot()]), {})
         return LiveExecutionState(
             decision_date="2026-07-10",
             status=status,
             desired_positions={"BTC-260731-90000-P": -1.0},
             actual_positions={"BTC-260731-90000-P": -1.0},
-            strategy=stale,
+            strategy=strategy,
             phase="short_put",
             regime="normal",
         )
