@@ -15,8 +15,9 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
-# 429 = 被限流，请求未到达撮合引擎，对所有方法（含下单）重试都安全；
-# 5xx/超时具有歧义（订单可能已生效），不在此自动重试，交由调用方按 TransientError 处理。
+# 429 = 网关/限流层在撮合前拒收，对所有方法（含下单）按封顶 Retry-After 重试安全；
+# 5xx/超时具有歧义（订单可能已生效），对有副作用请求绝不在传输层自动重试，交由调用方
+# 按 TransientError + label 核对流程处理（审计 A-01）。
 class _CappedRetry(Retry):
     """Retry that caps the honored Retry-After header (5s), so a 429 with a large
     Retry-After can't stall the process — and the execute/adopt-state lock — for
@@ -31,18 +32,76 @@ class _CappedRetry(Retry):
         return min(float(value), self.MAX_RETRY_AFTER_SECONDS)
 
 
-_RETRY = _CappedRetry(
+class _SideEffectRetry(_CappedRetry):
+    """有副作用请求（下单/撤单/未知 private 接口）的传输层重试策略（审计 A-01）。
+
+    urllib3 默认把 {413, 429, 503} 都放进 RETRY_AFTER_STATUS_CODES：即便 status_forcelist
+    只含 429，respect_retry_after_header=True 仍会在 503 带 Retry-After 时隐式重发
+    private/buy|sell。本类同时收窄 RETRY_AFTER_STATUS_CODES 与覆写 is_retry，仅允许
+    HTTP 429（网关限流拒收、未到达撮合引擎，且遵循 5s 封顶的 Retry-After）重试；
+    503（无论是否带 Retry-After）、413、其他 5xx 及 read/other/redirect 一律不重试，
+    确保底层仅发送一次并抛给上层按 label 对账。
+    """
+
+    RETRY_AFTER_STATUS_CODES = frozenset({429})
+
+    def is_retry(  # type: ignore[override]
+        self,
+        method: str,
+        status_code: int,
+        has_retry_after: bool = False,
+    ) -> bool:
+        if status_code != 429:
+            return False
+        return super().is_retry(method, status_code, has_retry_after=has_retry_after)
+
+
+_READ_ONLY_RETRY = _CappedRetry(
     total=3,
+    connect=3,
+    read=2,
+    other=0,
     backoff_factor=0.3,
-    status_forcelist=[429],
+    status_forcelist=frozenset({429, 502, 503, 504}),
+    allowed_methods=frozenset({"GET", "HEAD"}),
+    respect_retry_after_header=True,
+)
+
+_SIDE_EFFECT_RETRY = _SideEffectRetry(
+    total=3,
+    connect=3,
+    # 读超时/other/redirect 具歧义（订单可能已被撮合），绝不在传输层自动重试——
+    # 仅 429（网关限流未入撮合引擎）与 TCP 连接超时（尚未发出请求字节）安全可重试。
+    read=0,
+    redirect=0,
+    other=0,
+    backoff_factor=0.3,
+    status_forcelist=frozenset({429}),
     allowed_methods=None,
     respect_retry_after_header=True,
-    # 读超时/other 错误具歧义（订单可能已被撮合），绝不在传输层自动重试——
-    # 否则会对非幂等的下单 GET（private/buy|sell）重发导致重复成交/孤儿挂单。
-    # 仅 429（未到撮合引擎）与连接错误（未到达服务端）在此重试是安全的。
-    read=0,
-    other=0,
 )
+
+# 兼容别名：指向最严格的有副作用重试策略（现有测试断言 _RETRY.read == 0, _RETRY.other == 0）。
+_RETRY = _SIDE_EFFECT_RETRY
+
+# 只读私有接口白名单（fail-closed：未列入白名单的 private/* 一律按有副作用处理，
+# 覆盖 private/buy、private/sell、private/cancel、private/edit 及未来新增写接口）。
+_READ_ONLY_PRIVATE_METHODS = frozenset({
+    "private/get_account_summary",
+    "private/get_open_orders_by_currency",
+    "private/get_open_orders_by_instrument",
+    "private/get_order_history_by_instrument",
+    "private/get_order_state",
+    "private/get_position",
+    "private/get_positions",
+    "private/get_user_trades_by_order",
+    "private/simulate_portfolio",
+})
+
+
+def _is_read_only_method(method: str) -> bool:
+    """判断 Deribit RPC 方法是否严格只读（公开查询或只读私有白名单）。"""
+    return method.startswith("public/") or method in _READ_ONLY_PRIVATE_METHODS
 
 
 class DeribitError(RuntimeError):
@@ -142,15 +201,24 @@ class DeribitRest:
         self.api_secret = api_secret
         self.timeout = timeout
         self._session = requests.Session()
-        adapter = HTTPAdapter(max_retries=_RETRY)
-        self._session.mount("https://", adapter)
-        self._session.mount("http://", adapter)
+        readonly_adapter = HTTPAdapter(max_retries=_READ_ONLY_RETRY)
+        self._session.mount("https://", readonly_adapter)
+        self._session.mount("http://", readonly_adapter)
+
+        self._side_effect_session = requests.Session()
+        side_effect_adapter = HTTPAdapter(max_retries=_SIDE_EFFECT_RETRY)
+        self._side_effect_session.mount("https://", side_effect_adapter)
+        self._side_effect_session.mount("http://", side_effect_adapter)
 
     def public_get(self, method: str, params: dict | None = None) -> Any:
-        return self._call(method, params or {}, auth=False)
+        return self._call(method, params or {}, auth=False, read_only=_is_read_only_method(method))
 
     def private_get(self, method: str, params: dict | None = None) -> Any:
-        return self._call(method, params or {}, auth=True)
+        return self._call(method, params or {}, auth=True, read_only=_is_read_only_method(method))
+
+    def private_mutate(self, method: str, params: dict | None = None) -> Any:
+        """显式有副作用私有请求入口，始终走禁止歧义状态重试的传输通道。"""
+        return self._call(method, params or {}, auth=True, read_only=False)
 
     def server_time_ms(self) -> float:
         """Deribit public/get_time 返回的服务器毫秒时间戳。"""
@@ -202,6 +270,8 @@ class DeribitRest:
         params: dict,
         auth: bool,
         http_method: str = "GET",
+        *,
+        read_only: bool | None = None,
     ) -> Any:
         path = f"/api/v2/{method}"
         url = f"{self.base_url}/{method}"
@@ -223,11 +293,21 @@ class DeribitRest:
                 raise AuthError("Deribit 私有接口需要 api_key / api_secret")
             headers.update(self._auth_headers(http_method, request_uri, body))
 
+        effective_read_only = (
+            http_method.upper() == "GET"
+            and (_is_read_only_method(method) if read_only is None else read_only)
+        )
+        session = (
+            self._session
+            if effective_read_only
+            else (getattr(self, "_side_effect_session", None) or self._session)
+        )
+
         try:
             if http_method == "GET":
-                resp = self._session.get(request_url, headers=headers, timeout=self.timeout)
+                resp = session.get(request_url, headers=headers, timeout=self.timeout)
             else:
-                resp = self._session.post(request_url, data=body, headers=headers, timeout=self.timeout)
+                resp = session.post(request_url, data=body, headers=headers, timeout=self.timeout)
             resp.raise_for_status()
             payload = resp.json()
         except requests.exceptions.Timeout as exc:

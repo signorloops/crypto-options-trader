@@ -43,9 +43,11 @@ from models.margin import (
     margin_config_from_dict,
     stress_legs_from_positions,
 )
+from models.option_math import parse_option_symbol
 from models.perp import PERP_INSTRUMENT, InversePerpSpec, get_perp_spec
 from models.symbols import OptionQuote
-from strategy.tail_engine.state import _primary_wing
+from strategy.tail_engine.state import _merge_wings, _primary_wing
+from strategy.wheel import wheel_positions
 
 logger = logging.getLogger(__name__)
 
@@ -65,25 +67,52 @@ def _target_risk(
 ) -> PortfolioRisk:
     """目标组合的压力损失 + 交易所 MM（与预算上限比较的绝对值）。
 
-    有 strategy 时沿用已序列化腿；strategy 为空（如 --adopt-state 当天）但 spot 可用时，
-    按目标仓位合约解析并用 stress_vol_floor 估算压力损失，不再只靠交易所 MM 护航。
+    审计 A-02：所有分支至少按真实 ``target`` 仓位重建压力并与 ``strategy`` 账本取高，
+    防止 ``strategy`` 为空/陈旧而 ``target`` 含额外短腿时压力损失被低估为 0 绕过闸门。
     """
     if spot is None or float(spot) <= 0:
         exchange = simulate_portfolio_mm(rebalancer.rest, rebalancer.currency, target, spec=perp.spec)
         return PortfolioRisk(stress_btc=0.0, exchange_mm_btc=exchange)
+    now_ts = pd.Timestamp.now(tz="UTC") if now is None else now
+    spec = perp.spec or get_perp_spec(PERP_INSTRUMENT)
     mc = margin_config_from_dict(cfg)
+    quotes = _strategy_quotes(strategy)
+    pos_stress = _positions_stress_btc(
+        target,
+        spot=float(spot),
+        now=now_ts,
+        mc=mc,
+        spec=spec,
+        quotes=quotes,
+    )
     if strategy:
         st, wings = strategy_from_dict(strategy)
         shorts = [ShortLegRef(quote=leg.quote, contracts=leg.contracts) for leg in st.shorts]
         tail, tail_contracts, extra = _primary_wing(wings)
-    else:
-        shorts, _, tail, tail_contracts, extra = stress_legs_from_positions(
+        risk = portfolio_risk_btc(
+            shorts,
             target,
             spot=float(spot),
-            now=pd.Timestamp.now(tz="UTC") if now is None else now,
+            tail=tail,
+            tail_contracts=tail_contracts,
+            extra_longs=extra,
+            spec=perp.spec,
             mc=mc,
+            rest=rebalancer.rest,
+            currency=rebalancer.currency,
         )
-    return portfolio_risk_btc(
+        return PortfolioRisk(
+            stress_btc=max(risk.stress_btc, pos_stress),
+            exchange_mm_btc=risk.exchange_mm_btc,
+        )
+    shorts, _, tail, tail_contracts, extra = stress_legs_from_positions(
+        target,
+        spot=float(spot),
+        now=now_ts,
+        mc=mc,
+        quotes=quotes,
+    )
+    risk = portfolio_risk_btc(
         shorts,
         target,
         spot=float(spot),
@@ -95,6 +124,53 @@ def _target_risk(
         rest=rebalancer.rest,
         currency=rebalancer.currency,
     )
+    return PortfolioRisk(
+        stress_btc=max(risk.stress_btc, pos_stress),
+        exchange_mm_btc=risk.exchange_mm_btc,
+    )
+
+
+def _canonical_position_key(symbol: str) -> tuple[object, str]:
+    if symbol == PERP_COL:
+        return PERP_COL, PERP_COL
+    parsed = parse_option_symbol(symbol)
+    if parsed is not None:
+        return (parsed.underlying, parsed.expiry_str, float(parsed.strike), parsed.option_type), symbol
+    return symbol, symbol
+
+
+def _strategy_target_drift(
+    strategy: dict | None,
+    target: Mapping[str, float],
+    *,
+    option_tolerance: float = 0.1,
+    perp_tolerance: float = 1.0,
+) -> list[str]:
+    """核对非空 strategy 账本与真实 target 仓位是否存在超容差或反向漂移（审计 A-02）。"""
+    if strategy is None:
+        return []
+    st, wings = strategy_from_dict(strategy)
+    book = wheel_positions(st)
+    _merge_wings(book, wings)
+
+    book_canon: dict[object, float] = {}
+    target_canon: dict[object, float] = {}
+    labels: dict[object, str] = {}
+    for src, dest in ((book, book_canon), (target, target_canon)):
+        for sym, qty in src.items():
+            key, label = _canonical_position_key(sym)
+            dest[key] = dest.get(key, 0.0) + float(qty)
+            labels.setdefault(key, label)
+
+    drifts: list[str] = []
+    for key in sorted(set(book_canon) | set(target_canon), key=lambda k: labels[k]):
+        b_qty = book_canon.get(key, 0.0)
+        t_qty = target_canon.get(key, 0.0)
+        tol = perp_tolerance if key == PERP_COL else option_tolerance
+        sign_flip = abs(b_qty) > 1e-9 and abs(t_qty) > 1e-9 and (b_qty > 0) != (t_qty > 0)
+        if abs(b_qty - t_qty) >= tol or sign_flip:
+            drifts.append(f"{labels[key]}: strategy={b_qty:+g}, target={t_qty:+g}")
+    return drifts
 
 
 @dataclass(frozen=True)
@@ -286,6 +362,8 @@ def _projected_margin_allowed(
         cfg, current=current, target=target, strategy=strategy, spot=spot, now=now_ts, spec=spec,
     )
     structural = bool(current) and _structurally_reduces(current or {}, target)
+    opt_tol = float(cfg.get("execution", {}).get("rebalance_threshold", 0.1))
+    strategy_drift = _strategy_target_drift(strategy, target, option_tolerance=opt_tol)
 
     # 非空组合却返回 <=0：API 异常（rate-limit 截断 / simulated_positions 未识别 / 接口 bug），
     # 按「取不到」处理（审计 D5）——否则真实高 MM 组合越过上限被静默执行。
@@ -304,6 +382,21 @@ def _projected_margin_allowed(
             return True
         return _fail_closed(mm_problem)
     target_mm = float(risk.exchange_mm_btc)
+
+    if strategy_drift:
+        current_mm = _current_exchange_mm(rebalancer, perp, current or {}) if structural else None
+        reduces, detail = _reduction_verdict(
+            structural=structural,
+            stress_cmp=stress_cmp,
+            target_mm=target_mm,
+            current_mm=current_mm,
+        )
+        if not reduces:
+            logger.warning(
+                f"目标仓位与策略账本存在漂移（{'; '.join(strategy_drift)}），"
+                f"且非纯降风险（{detail}），禁止新增风险，拒绝执行"
+            )
+            return False
 
     mc = margin_config_from_dict(cfg)
     equity = float(summary["equity"])

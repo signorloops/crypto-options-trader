@@ -589,5 +589,126 @@ class CancelFillRaceTest(unittest.TestCase):
         self.assertAlmostEqual(plan.confirmed_orders[0]["average_price"], 0.049)
 
 
+class DeribitRestSideEffectRetryTest(unittest.TestCase):
+    """A-01 回归：分离只读与有副作用请求，后者禁止对 503（无论是否带 Retry-After）
+    及 413 等歧义/非安全状态在传输层隐式重发；保留 429 限流安全重试语义。"""
+
+    @staticmethod
+    def _make_response(
+        status: int,
+        payload: dict,
+        headers: dict[str, str] | None = None,
+    ):
+        import io
+        import json
+
+        from urllib3.response import HTTPResponse
+
+        body = json.dumps(payload).encode("utf-8")
+        hdrs = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+        if headers:
+            hdrs.update(headers)
+        return HTTPResponse(
+            body=io.BytesIO(body),
+            status=status,
+            headers=hdrs,
+            preload_content=False,
+        )
+
+    def _run_sequence(
+        self,
+        method: str,
+        responses: list,
+        *,
+        public: bool = False,
+    ) -> tuple[object | None, Exception | None, int]:
+        from urllib3.connectionpool import HTTPSConnectionPool
+
+        calls: list[tuple[str, str]] = []
+
+        def _fake_make_request(pool_self, conn, http_method, url, *args, **kwargs):
+            idx = len(calls)
+            calls.append((http_method, url))
+            return responses[idx]
+
+        rest = DeribitRest(host="https://deribit.invalid", api_key="fake-key", api_secret="fake-secret")
+        with patch.object(HTTPSConnectionPool, "_make_request", _fake_make_request):
+            try:
+                result = (
+                    rest.public_get(method, {})
+                    if public
+                    else rest.private_get(method, {"instrument_name": "BTC-PERPETUAL", "amount": 10})
+                )
+                return result, None, len(calls)
+            except Exception as exc:
+                return None, exc, len(calls)
+
+    def test_side_effect_503_with_and_without_retry_after_calls_transport_once(self) -> None:
+        from deribit.rest import TransientError
+
+        for method in ("private/buy", "private/sell", "private/cancel", "private/edit"):
+            for headers in ({"Retry-After": "0"}, None):
+                with self.subTest(method=method, headers=headers):
+                    result, exc, call_count = self._run_sequence(
+                        method,
+                        [
+                            self._make_response(503, {"error": "unavailable"}, headers=headers),
+                            self._make_response(200, {"result": {"order": {"order_id": "dup"}}}),
+                        ],
+                    )
+                    self.assertIsNone(result)
+                    self.assertIsInstance(exc, TransientError)
+                    self.assertEqual(
+                        call_count,
+                        1,
+                        f"{method} 在 503(headers={headers}) 下底层只能调用一次，不得传输层重发",
+                    )
+
+    def test_side_effect_413_with_retry_after_does_not_retry(self) -> None:
+        from deribit.rest import ApiError
+
+        result, exc, call_count = self._run_sequence(
+            "private/buy",
+            [
+                self._make_response(413, {"message": "too large"}, headers={"Retry-After": "0"}),
+                self._make_response(200, {"result": {"order": {"order_id": "dup"}}}),
+            ],
+        )
+        self.assertIsNone(result)
+        self.assertIsInstance(exc, ApiError)
+        self.assertEqual(call_count, 1)
+
+    def test_side_effect_429_retains_safe_retry(self) -> None:
+        result, exc, call_count = self._run_sequence(
+            "private/buy",
+            [
+                self._make_response(429, {"error": "rate limit"}, headers={"Retry-After": "0"}),
+                self._make_response(200, {"result": {"order": {"order_id": "ok-429"}}}),
+            ],
+        )
+        self.assertIsNone(exc)
+        self.assertEqual(result, {"order": {"order_id": "ok-429"}})
+        self.assertEqual(call_count, 2)
+
+    def test_read_only_requests_use_separate_session_and_retry_503_with_retry_after(self) -> None:
+        rest = DeribitRest(host="https://deribit.invalid", api_key="fake-key", api_secret="fake-secret")
+        self.assertTrue(hasattr(rest, "_side_effect_session"))
+        self.assertIsNot(rest._session, rest._side_effect_session)
+
+        for method, is_public in (("public/get_time", True), ("private/get_positions", False)):
+            with self.subTest(method=method):
+                result, exc, call_count = self._run_sequence(
+                    method,
+                    [
+                        self._make_response(503, {"error": "busy"}, headers={"Retry-After": "0"}),
+                        self._make_response(200, {"result": {"ok": method}}),
+                    ],
+                    public=is_public,
+                )
+                self.assertIsNone(exc)
+                self.assertEqual(result, {"ok": method})
+                self.assertEqual(call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

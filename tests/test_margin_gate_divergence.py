@@ -567,3 +567,284 @@ class ExchangeMMUnavailableGateTest(unittest.TestCase):
         with self.assertLogs("run_trade.margin_gate", level="WARNING"):
             allowed = _gate(current={_PUT: -1.0}, target={_PUT: -0.5}, equity=1.0, mm_fn=mm_fn)
         self.assertTrue(allowed)
+
+
+class SameDayConfirmedDriftAndResidualTest(unittest.TestCase):
+    """A-02 回归：同日 confirmed 复用前校验当前版本必填字段、目标/确认仓位/策略一致性，
+    合法量化残差显式处理，漂移时不得新增风险；闸门各分支至少按真实目标重建压力并与账本取高。"""
+
+    def _state_payload(
+        self,
+        *,
+        desired: dict[str, float] | None = None,
+        actual: dict[str, float] | None = None,
+        strategy: dict | None = None,
+        decision_date: str = "2026-12-15",
+        phase: str = "cash",
+        regime: str = "normal",
+        version: int = 2,
+    ) -> dict:
+        return {
+            "version": version,
+            "decision_date": decision_date,
+            "status": "confirmed",
+            "desired_positions": {} if desired is None else dict(desired),
+            "actual_positions": {} if actual is None else dict(actual),
+            "order_ids": [],
+            "fills": [],
+            "gross_option_cashflow_btc": 0.0,
+            "phase": phase,
+            "regime": regime,
+            "updated_at": "2026-12-15T09:05:00+00:00",
+            "strategy": _payload({}) if strategy is None else strategy,
+            "strategy_committed_at": "2026-12-15T09:05:00+00:00",
+            "pending_strategy": None,
+            "audit_log": [],
+            "config_hash": "",
+        }
+
+    def _resolve_from_json(
+        self,
+        payload: dict,
+        *,
+        actual: dict[str, float] | None,
+        execute: bool = True,
+        decision_date: str = "2026-12-15",
+        rebalance_threshold: float = 0.1,
+    ):
+        import json
+        import tempfile
+
+        from execution.live_state import LiveExecutionState
+        from run_trade.executor import _resolve_strategy_target
+
+        cfg = {"execution": {"one_decision_per_day": True, "rebalance_threshold": rebalance_threshold}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "execution_state.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            real_load = LiveExecutionState.load
+
+            def _load(p=path, *, allow_backup=False):
+                return real_load(path, allow_backup=allow_backup)
+
+            with (
+                patch.object(LiveExecutionState, "load", side_effect=_load),
+                patch("run_trade.executor._resolve_from_committed_strategy") as mock_propose,
+            ):
+                res = _resolve_strategy_target(
+                    cfg,
+                    execute=execute,
+                    actual=actual,
+                    decision_date=decision_date,
+                )
+            return res, mock_propose
+
+    def test_extra_short_leg_in_desired_refused_before_reuse_and_blocked_by_gate(self) -> None:
+        """A-02 精确复现：actual 与 strategy 均空仓（strategy 为完整非空字典），desired 单独含
+        BTC-25DEC26-85000-P = -1.0。复用前必须拒绝；即使直接进闸门，按仓位重建压力 0.831 BTC > 0.35
+        也必须拦截。"""
+        from run_trade.margin_gate import _target_risk
+        from run_trade.state_errors import StateConsistencyError
+
+        payload = self._state_payload(desired={_PUT: -1.0}, actual={}, strategy=_payload({}))
+        for execute in (True, False):
+            with self.subTest(execute=execute), self.assertRaises(StateConsistencyError):
+                self._resolve_from_json(payload, actual={}, execute=execute)
+
+        # 纵深防御：即使直接调用 _target_risk / _projected_margin_allowed（绕过复用校验），
+        # 也必须按真实目标重建压力并与策略账本取高，拒绝超预算新仓。
+        cfg = {"margin": dict(_LIMITS)}
+        risk = _target_risk(
+            cfg,
+            rebalancer=_MMRest(lambda _pos: 0.10),
+            perp=_Perp(),
+            target={_PUT: -1.0},
+            strategy=_payload({}),
+            spot=_SPOT,
+            now=_NOW,
+        )
+        self.assertGreater(risk.stress_btc, 0.80)
+        allowed = _projected_margin_allowed(
+            cfg,
+            execute=True,
+            rebalancer=_MMRest(lambda _pos: 0.10),
+            perp=_Perp(),
+            summary={"equity": 1.0},
+            target={_PUT: -1.0},
+            current={},
+            regime="normal",
+            strategy=_payload({}),
+            spot=_SPOT,
+            now=_NOW,
+        )
+        self.assertFalse(allowed)
+
+    def test_drifted_extra_short_leg_below_budget_still_blocked_from_adding_risk(self) -> None:
+        """漂移时不得新增风险：即使额外短腿压力低于 new_risk 上限，目标与策略账本漂移也不得放行新风险。"""
+        cfg = {"margin": dict(_LIMITS)}
+        small_extra = {_PUT: -0.2}
+        self.assertLess(_stress(cfg, small_extra), 0.35)
+        allowed = _projected_margin_allowed(
+            cfg,
+            execute=True,
+            rebalancer=_MMRest(lambda _pos: 0.02),
+            perp=_Perp(),
+            summary={"equity": 1.0},
+            target=small_extra,
+            current={},
+            regime="normal",
+            strategy=_payload({}),
+            spot=_SPOT,
+            now=_NOW,
+        )
+        self.assertFalse(allowed)
+
+    def test_strategy_drift_from_desired_and_actual_refused_on_same_day_reuse(self) -> None:
+        """desired 与 actual 均含短腿、但 strategy 为空仓：账本漂移同样不得复用。"""
+        from run_trade.state_errors import StateConsistencyError
+
+        payload = self._state_payload(
+            desired={_PUT: -1.0},
+            actual={_PUT: -1.0},
+            strategy=_payload({}),
+            phase="short_put",
+        )
+        with self.assertRaises(StateConsistencyError):
+            self._resolve_from_json(payload, actual={_PUT: -1.0}, execute=True)
+
+    def test_missing_required_keys_refused_on_same_day_reuse(self) -> None:
+        """缺键回归：缺失 desired_positions（反向情形会默认补空成平仓目标）及其他必填字段均拒绝复用。"""
+        from run_trade.state_errors import StateConsistencyError
+
+        for missing_key in ("desired_positions", "actual_positions", "strategy", "version", "phase", "regime"):
+            with self.subTest(missing_key=missing_key):
+                payload = self._state_payload(
+                    desired={_PUT: -1.0},
+                    actual={_PUT: -1.0},
+                    strategy=_payload({_PUT: -1.0}),
+                    phase="short_put",
+                )
+                del payload[missing_key]
+                with self.assertRaises(StateConsistencyError):
+                    self._resolve_from_json(payload, actual={_PUT: -1.0}, execute=True)
+
+        # 空仓时缺 actual_positions（默认值 {} 恰好与空仓相等，仍须按缺键拒绝）与未来版本
+        flat_missing_actual = self._state_payload(desired={}, actual={}, strategy=_payload({}))
+        del flat_missing_actual["actual_positions"]
+        with self.assertRaises(StateConsistencyError):
+            self._resolve_from_json(flat_missing_actual, actual={}, execute=True)
+
+        future_ver = self._state_payload(desired={}, actual={}, strategy=_payload({}), version=3)
+        with self.assertRaises(StateConsistencyError):
+            self._resolve_from_json(future_ver, actual={}, execute=True)
+
+    def test_legal_quantization_residual_reuses_confirmed_positions_without_adding_risk(self) -> None:
+        """合法残差回归：期权 / 永续 / 小于最小步长残差均显式处理，按已确认仓位复用且不新增风险。"""
+        # 1) 期权量化差额：desired -1.04 vs confirmed -1.0（残差 0.04 < 0.1）
+        opt_payload = self._state_payload(
+            desired={_PUT: -1.04},
+            actual={_PUT: -1.0},
+            strategy=_payload({_PUT: -1.0}),
+            phase="short_put",
+        )
+        with self.assertLogs("run_trade.executor", level="INFO") as logs:
+            (target, phase, regime, strategy), mock_propose = self._resolve_from_json(
+                opt_payload, actual={_PUT: -1.0}, execute=True,
+            )
+        mock_propose.assert_not_called()
+        self.assertEqual(target, {_PUT: -1.0})
+        self.assertEqual(phase, "short_put")
+        self.assertEqual(regime, "normal")
+        self.assertEqual(strategy, _payload({_PUT: -1.0}))
+        self.assertTrue(any("残差" in line for line in logs.output))
+
+        # 2) 永续取整差额：desired -8500.4 vs confirmed -8500.0（残差 0.4 < 1.0）
+        perp_payload = self._state_payload(
+            desired={PERP_COL: -8500.4},
+            actual={PERP_COL: -8500.0},
+            strategy=_payload({PERP_COL: -8500.0}),
+            phase="cash",
+        )
+        (target_p, *_), mock_propose_p = self._resolve_from_json(
+            perp_payload, actual={PERP_COL: -8500.0}, execute=True,
+        )
+        mock_propose_p.assert_not_called()
+        self.assertEqual(target_p, {PERP_COL: -8500.0})
+
+        # 3) 低于最小步长的新开目标被量化为 0：desired -0.04 vs confirmed {} → 复用空仓，不新增风险
+        sub_min_payload = self._state_payload(
+            desired={_PUT: -0.04},
+            actual={},
+            strategy=_payload({}),
+            phase="cash",
+        )
+        (target_flat, *_), mock_propose_flat = self._resolve_from_json(
+            sub_min_payload, actual={}, execute=True,
+        )
+        mock_propose_flat.assert_not_called()
+        self.assertEqual(target_flat, {})
+
+    def test_sign_flip_within_tolerance_refused_on_same_day_reuse(self) -> None:
+        """即使差额在容差内，方向相反（+0.04 vs -0.04）也不是合法量化残差，必须拒绝。"""
+        from run_trade.state_errors import StateConsistencyError
+
+        payload = self._state_payload(
+            desired={_PUT: 0.04},
+            actual={_PUT: -0.04},
+            strategy=_payload({_PUT: -0.04}),
+            phase="short_put",
+        )
+        with self.assertRaises(StateConsistencyError):
+            self._resolve_from_json(payload, actual={_PUT: -0.04}, execute=True)
+
+    def test_adopted_same_day_with_null_strategy_key_reuses_confirmed_positions(self) -> None:
+        """--adopt-state 当日（strategy 键显式存在且为 null）：desired/actual 一致时正常复用。"""
+        payload = self._state_payload(
+            desired={_PUT: -1.0},
+            actual={_PUT: -1.0},
+            phase="adopted",
+        )
+        payload["strategy"] = None
+        (target, phase, _regime, strategy), mock_propose = self._resolve_from_json(
+            payload, actual={_PUT: -1.0}, execute=True,
+        )
+        mock_propose.assert_not_called()
+        self.assertEqual(target, {_PUT: -1.0})
+        self.assertEqual(phase, "adopted")
+        self.assertIsNone(strategy)
+
+    def test_margin_gate_allows_legal_residual_and_drifted_pure_reduction(self) -> None:
+        """闸门纵深校验：容差内合法量化残差在预算内放行；漂移但纯降风险（不新增风险）允许减仓。"""
+        cfg = {"margin": dict(_LIMITS)}
+        # 1) 合法量化残差（-1.04 vs strategy -1.0），权益充足 → 放行
+        self.assertTrue(
+            _projected_margin_allowed(
+                cfg,
+                execute=True,
+                rebalancer=_MMRest(lambda _pos: 0.10),
+                perp=_Perp(),
+                summary={"equity": 10.0},
+                target={_PUT: -1.04},
+                current={_PUT: -1.0},
+                regime="normal",
+                strategy=_payload({_PUT: -1.0}),
+                spot=_SPOT,
+                now=_NOW,
+            )
+        )
+        # 2) 漂移但纯降风险（-1.0 → -0.5，strategy 仍为 -1.0）→ 不新增风险，允许降仓
+        self.assertTrue(
+            _projected_margin_allowed(
+                cfg,
+                execute=True,
+                rebalancer=_MMRest(lambda pos: 0.40 * abs(pos.get(_PUT, 0.0))),
+                perp=_Perp(),
+                summary={"equity": 1.0},
+                target={_PUT: -0.5},
+                current={_PUT: -1.0},
+                regime="normal",
+                strategy=_payload({_PUT: -1.0}),
+                spot=_SPOT,
+                now=_NOW,
+            )
+        )
