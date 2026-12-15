@@ -23,17 +23,17 @@ logger = logging.getLogger(__name__)
 FACTOR_DETAIL_PATH = OUTPUT_DIR / "factor" / "factor_detail.csv"
 
 
-def run_step2(cfg: dict | None = None) -> pd.DataFrame:
+def run_step2(cfg: dict | None = None, *, cache: dict | None = None, persist: bool = True) -> pd.DataFrame:
     cfg = cfg or load_config()
     factor_cfg = cfg["factor"]
 
-    cache = load_cache(cache_path_for(cfg))
+    cache = cache if cache is not None else load_cache(cache_path_for(cfg))
     factor_df = build_factor_frame(cache, cfg)
     iv_rank = factor_df["iv_rank"]
     gate = factor_df["sell_gate"]
     regime = factor_df["regime"]
 
-    if factor_cfg.get("write_detail_csv", False):
+    if persist and factor_cfg.get("write_detail_csv", False):
         FACTOR_DETAIL_PATH.parent.mkdir(parents=True, exist_ok=True)
         factor_df.to_csv(FACTOR_DETAIL_PATH)
         logger.info(f"因子明细已保存: {FACTOR_DETAIL_PATH}")

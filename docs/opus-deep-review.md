@@ -183,12 +183,16 @@
 
 ### P3-1 monitor 压力损失有 strategy 时不看实际仓位；取不到指数价时静默跳过
 
+> **修复状态（fix-p3-cleanup）** 巡检用当前指数价分别估算交易所持仓和未交割的策略账本，取较大值。即使已有 strategy 也会拉取实际持仓 ticker。指数价缺失、非正、非有限或查询失败时告警。
+
 - **位置**：`run_trade/monitor.py:81-96`（有 strategy 时用 committed 的短腿、翼和 `st.perp_contracts`，不看 `actual`）；`run_trade/monitor.py:79-80, 270-271`（`index_price` 为 0 时直接返回，不告警）。
 - **触发条件**：状态为 partial，或交易所仓位与 strategy 不一致（partial 中卖出的新短腿、人工改动、强平）；或指数接口返回空。
 - **影响**：压力数字基于旧账本，可能低估；取不到指数价时压力检查整体消失，没有任何告警。仓位不一致和 partial 本身会另行告警，所以列为低。
 - **建议修法**：压力损失同时按实际仓位计算（`stress_legs_from_positions` + `_fetch_position_quotes`），取两者较大值；`spot <= 0` 时追加告警「无法取得指数价，压力损失未评估」。
 
 ### P3-2 执行前只检查期权挂单，永续挂单要到 Perp 钩子才发现
+
+> **修复状态（fix-p3-cleanup）** 期权执行器在首腿和所有 Perp 钩子前统一检查期权与指定永续挂单，发现挂单或无法确认时停止。普通执行落 partial，Perp 钩子内的二次检查保留。见 TLA+ `NoSubmitWithPending`。
 
 - **位置**：`deribit/executor.py:492-500`（`get_open_orders` 只查 `kind=option`）；`deribit/perp.py:147-153`（永续挂单检查在 `execute_plan` 内部）。
 - **触发条件**：上一轮留下了永续挂单（LATE_LANDING 或撤单失败），而本轮有 Perp 调仓。
@@ -197,12 +201,16 @@
 
 ### P3-3 腿级恢复只覆盖 RuntimeError；下单响应缺 order_id 时不做 label 清扫
 
+> **修复状态（fix-p3-cleanup）** 缺少订单号及异常响应按 label 清理挂单、补记可查成交，即使全额成交也中止本轮。正常瞬时错误仍沿用原有对账逻辑。见 TLA+ `MalformedStops` 和模拟交易所故障场景。
+
 - **位置**：`deribit/executor.py:367-375`（`except (TransientError, OrderNotConfirmed, RuntimeError)`）；`execution/orders.py:227-230`（缺 `order_id` 时抛普通 `RuntimeError`）；`deribit/executor.py:336-337`（普通 RuntimeError：reduce_only 腿记 FAILED 并继续）。
 - **触发条件**：交易所或代理返回的结构异常（`result` 里缺 `order`、字段类型不对），引发 `KeyError` / `TypeError` / `AttributeError`；或者拿到一个不含 order_id 的成功响应。
 - **影响**：订单可能已经落地，但这条腿既不撤单也不按 label 清扫，成交不进 fills。非 RuntimeError 还会直接跳出整个 `_execute_orders`，后面的减仓腿都不执行。轮末仓位核对和挂单检查最终会暴露问题，所以列为低。
 - **建议修法**：`_run_single_leg` 对其它 `Exception` 一律按 `OrderStateUnknown` 处理（先 `reconcile_after_transient` 和 `fills_by_label`，再 ABORTED）；缺 order_id 也走这条路径。
 
 ### P3-4 限价没有相对 mark 的保护带
+
+> **修复状态（fix-p3-cleanup）** 期权限价按最终 tick 检查，保护带宽度取 3 个 tick 与 mark × 现有入场价差上限的较大值。B 用 tail，A / D 用 wheel。越界或无有效 mark 时跳过 B / D，B 缺失触发原屏障。A 只告警并保留买回。未调整配置值。
 
 - **位置**：`deribit/planner.py:116-131`、`deribit/pricing.py:54-82`。买价 = 最优卖价 × 1.02，卖价 = 最优买价 × 0.98，与 mark 无关。
 - **触发条件**：盘口薄或行情跳变时，最优卖价远高于 mark（B 腿保护翼、A 腿买回）。
@@ -211,12 +219,16 @@
 
 ### P3-5 状态文件「存在但不可读」被当成「无状态」
 
+> **修复状态（fix-p3-cleanup）** 仅主文件和备份都不存在时允许冷启动。不可读或仅余备份时，执行与采纳都拒绝，巡检只读备份并告警。保留两份文件，人工核对仓位、补齐成交后恢复主文件，无自动清空开关。
+
 - **位置**：`execution/live_state.py:36-51, 69-77`（`OSError` / `ValueError` → None）；`io_durability.py:68-72, 88-100`；`run_trade/executor.py:272-275, 308-314`。
 - **触发条件**：主文件和 `.bak` 都不可读（磁盘错误、权限被改、手工编辑出错），或只有主文件损坏、`.bak` 是更早的检查点。
 - **影响**：账户有仓位时会拒绝执行，这是安全的。但账户空仓时会直接冷启动，并在 commit 时覆盖原文件；`atomic_replace` 还会把损坏的主文件拷成新的 `.bak`。结果 fills 历史和权利金池静默清零。`.bak` 回退时只打一条 warning，`--monitor` 不会告警。
 - **建议修法**：区分「文件不存在」和「存在但不可读」。后者在 `--execute` 下 fail-closed，必须显式传参（例如 `--reset-state`）才能继续。从 `.bak` 回退时把状态置为需要人工确认，并让 `--monitor` 告警。
 
 ### P3-6 entry_mark 均价混入同合约已平仓的旧批次
+
+> **修复状态（fix-p3-cleanup）** 按成交账本追加顺序逐合约 FIFO 核销，只按未平批次计算均价。附录 A.5 的结果改为 0.01。
 
 - **位置**：`execution/strategy_state.py:228-266`（`_fill_vwap_by_instrument` 把该合约历史上所有 sell 成交放在一起算均价）。止盈用 entry_mark 计算：`strategy/wheel_lifecycle.py:285-290` 经 `strategy/wheel_ops.py:67-70` 的 `_short_profit_pct`。
 - **触发条件**：同一合约卖出 → 止盈买回 → 之后再次卖出（同一到期周内又选中同一个行权价）。
@@ -226,12 +238,16 @@
 
 ### P3-7 `CRYPTO_OPTIONS_CONFIG_DIR` 整体替换 default.yaml，各环境的风控参数是副本
 
+> **修复状态（fix-p3-cleanup）** 默认值来自仓库或安装包，依次合并环境目录的 `overrides.yaml`、`account.yaml` 和凭据、通知环境变量。旧环境默认文件只提示迁移。执行记录脱敏配置，常规 confirmed / partial 状态保存 SHA256，下次执行变更时告警。
+
 - **位置**：`config/paths.py:13, 30`（`DEFAULT_CONFIG_PATH = CONFIG_DIR / "default.yaml"`）；`config/loader.py:22-37`；`models/margin.py:176`（缺 `leg_notional_pct` 时回落为绝对 1 张）。
 - **触发条件**：按 README 的说法，testnet 和 mainnet 的配置目录各放一份 default.yaml 拷贝，之后仓库里的 default.yaml 更新了。
 - **影响**：各环境的风控参数与仓库默认值静默漂移；缺失的键按 `DEFAULTS` 或旧语义补齐，例如缺 `leg_notional_pct` 时每腿只卖 1 张，不再按权益缩放。testnet 演练用的参数和 mainnet 上线用的参数可能不是同一套。
 - **建议修法**：改成分层加载：仓库 default.yaml → 环境目录的 `overrides.yaml` → account.yaml。`--execute` 启动时打印生效配置，并把配置哈希写进实盘状态；与上次不同时告警。
 
 ### P3-8 `--plan` 不持锁，却写实盘 cache 与因子文件
+
+> **修复状态（fix-p3-cleanup）** 计划在内存中使用本轮行情和因子，可读取既有历史，不写共享行情、收盘价 CSV 或因子明细。
 
 - **位置**：`run_trade/cli.py:240-241`（`--plan` 不进入 `live_execution_lock`）；`run_trade/executor.py:561`（`run_step1` 写 `LIVE_CACHE_PATH`）；`io_durability.py:63`（`.tmp` 文件名固定）；`step2_factor.py:23, 38`（因子明细写到 `OUTPUT_DIR/factor`）。
 - **触发条件**：人工跑 `--plan` 时，cron 正好在跑 `--execute`。
@@ -240,12 +256,16 @@
 
 ### P3-9 sim_exchange 的 `--dir` 只拒绝仓库内几个路径
 
+> **修复状态（fix-p3-cleanup）** 模拟目录限定为仓库 `output/sim_exchange*` 或有 `.sim_marker` 的专用目录。拒绝来源无法确认的状态文件和备份。真实演练须由 `account.yaml` 显式声明测试网。模拟模式不读取账户文件。
+
 - **位置**：`scripts/sim_exchange/__main__.py:57-66`（黑名单），`:81-87`、`:111-123`（`testnet-*` 子命令从 `CRYPTO_OPTIONS_CONFIG_DIR` 读凭据，并强制改成 `testnet: true`）。
 - **触发条件**：`--dir` 或 `SIM_EXCHANGE_DIR` 指向仓库外的 mainnet 输出目录（例如 `~/cot-mainnet/output`），或 `CRYPTO_OPTIONS_CONFIG_DIR` 误指向 mainnet 配置目录。
 - **影响**：testnet 演练或模拟会把 `execution_state.json` 写进 mainnet 目录，覆盖实盘状态。配置目录指错时，mainnet 的 key id 会被发到 testnet 主机（签名会失败，但 key id 已经外泄）。
 - **建议修法**：改成白名单，只允许 `output/sim_exchange*` 或带 `.sim_marker` 的目录；目标目录里已有非 sim 产生的 `live/execution_state.json` 时拒绝；`testnet-*` 子命令要求 account.yaml 本身就写着 `testnet: true`，不靠代码强改。
 
 ### P3-10 账户内非策略合约对对账与闸门不可见
+
+> **修复状态（fix-p3-cleanup）** 执行和采纳前查询全币种持仓，只允许配置币种的期权和指定永续。按 [Deribit 接口定义](https://docs.deribit.com/api-reference/account-management/private-get_positions)，传 `currency=any` 并省略 `kind`，该过滤项不接受 `any`。同一策略合约的人工调仓仍由持仓对账检查。
 
 - **位置**：`run_trade/session.py:26-31`、`deribit/executor.py:110-128`（只读 BTC 期权和配置里的一个永续）；`deribit/portfolio_margin.py:47-56`（`add_positions: False`，只模拟目标组合）。
 - **触发条件**：子账户里还有 BTC 交割期货、其它永续或手工持仓。上线清单 §2 要求专用子账户，但代码不检查。

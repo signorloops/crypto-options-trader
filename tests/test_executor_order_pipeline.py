@@ -75,6 +75,55 @@ class _FilledRest(_BaseRest):
         return super().private_get(method, params)
 
 
+class ExecutionGuardTest(unittest.TestCase):
+    def test_perp_open_order_blocks_before_any_leg_or_hook(self) -> None:
+        rest = _FilledRest()
+        rest.open_orders_by_instrument = [{"order_id": "perp-open"}]
+        plan = _plan([_order(phase="A", reduce_only=True)])
+        _rebalancer(rest).execute_rebalance({}, plan=plan, phase_hooks={"B": lambda: self.fail("hook ran")})
+        self.assertFalse(plan.executed)
+        self.assertFalse(any(m == "private/buy" for m, _ in rest.calls))
+        self.assertTrue(any("perp-open" in m for m in plan.messages))
+
+    def test_malformed_reply_sweeps_and_aborts_even_after_full_fill(self) -> None:
+        for response in ({}, {"order": ["bad"]}, {"order": {"order_id": "x", "order_state": "filled", "filled_amount": ["bad"]}}):
+            class BadReply(_BaseRest):
+                def private_get(self, method, params, reply=response):
+                    if method == "private/buy":
+                        return reply
+                    return super().private_get(method, params)
+
+            rest = BadReply(order_history_by_instrument=[{
+                "label": "test-abc", "order_id": "x", "creation_timestamp": 10**14, "filled_amount": 1, "average_price": 0.01,
+            }])
+            plan = _plan()
+            result = _rebalancer(rest)._run_single_leg(plan, _order(phase="A", reduce_only=True))
+            self.assertIs(result, OrderOutcome.ABORTED)
+            self.assertEqual(plan.confirmed_order_ids, ["x"])
+
+    def test_mark_guard_blocks_opening_and_preserves_buyback(self) -> None:
+        class WideRest(_BaseRest):
+            def public_get(self, method, params):
+                if method == "public/ticker" and params["instrument_name"] == HEDGE:
+                    return {"best_bid_price": 0.001, "best_ask_price": 0.1, "mark_price": 0.05}
+                return super().public_get(method, params)
+
+        rest = WideRest()
+        r = _rebalancer(rest)
+        plan = r.plan_rebalance({HEDGE: 1, SHORT: -1})
+        self.assertFalse(plan.orders)
+        self.assertEqual(plan.blocked_dependents, [SHORT])
+        self.assertFalse(r.plan_rebalance({HEDGE: -1}).orders)
+        rest.positions = [{"instrument_name": HEDGE, "size": -1}]
+        with self.assertLogs("deribit.planner", level="WARNING"):
+            plan = r.plan_rebalance({})
+        self.assertEqual([o.phase for o in plan.orders], ["A"])
+
+    def test_missing_mark_does_not_bypass_guard(self) -> None:
+        r = _rebalancer(_BaseRest(book={"best_bid_price": 0.049, "best_ask_price": 0.051}))
+        self.assertFalse(r.plan_rebalance({HEDGE: 1}).orders)
+
+
 class ExecuteSingleOrderTest(unittest.TestCase):
     def test_full_fill_returns_filled(self) -> None:
         rest = _FilledRest(filled_amount=1.0)

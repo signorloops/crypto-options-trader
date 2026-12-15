@@ -129,6 +129,7 @@ def _persist_live_state(
     commit_strategy: bool = False,
     pending_strategy: dict | None = None,
     audit: dict | None = None,
+    config_hash: str = "",
 ) -> None:
     """落盘一轮结果。pending_strategy 只随 partial 保存（次日自动收敛用，审查 P1-1）；
     confirmed / adopt 一律清空。audit_log 只追加、跨轮保留（audit 非空时追加一条）。"""
@@ -159,6 +160,7 @@ def _persist_live_state(
         strategy_committed_at=committed_at,
         pending_strategy=pending_strategy if status == "partial" else None,
         audit_log=audit_log,
+        config_hash=config_hash or (previous.config_hash if previous else ""),
     ).save()
 
 
@@ -205,6 +207,7 @@ def persist_emergency_fills(
             fills=all_fills,
             gross_option_cashflow_btc=option_cashflow,
             phase="emergency_reduce",
+            config_hash=audit.get("config_hash", ""),
             audit_log=[record],
         )
     else:
@@ -213,6 +216,7 @@ def persist_emergency_fills(
             fills=all_fills,
             gross_option_cashflow_btc=option_cashflow,
             audit_log=[*previous.audit_log, record],
+            config_hash=audit.get("config_hash", previous.config_hash),
         )
     if new_fills:
         logger.warning(f"降风险通道成交已记账：新增 {len(new_fills)} 笔 fills")
@@ -320,6 +324,7 @@ def _prepare_live_context(
     if execute:
         # 时钟偏差过大会让私有接口签名被拒，提前失败（由 run_strategy 捕获为前置检查失败）。
         rebalancer.rest.assert_clock_synced()
+        rebalancer.assert_strategy_positions()
     try:
         api_spec = perp.fetch_spec_from_api()
         cfg["perp"] = dict(cfg.get("perp", {}))

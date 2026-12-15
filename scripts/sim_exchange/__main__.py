@@ -9,13 +9,14 @@
   uv run python -m scripts.sim_exchange reset                    # 清空模拟账户与输出
 
 所有输出（模拟账户、execution_state.json、行情 cache、日志）写在 --dir（默认
-output/sim_exchange/），不碰 output/live/。配置一律强制 deribit.testnet: true；
+output/sim_exchange/），不碰 output/live/。真实演练要求 account.yaml 显式声明 deribit.testnet: true；
 模拟模式忽略任何凭据，private 接口从不发往交易所。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -51,26 +52,62 @@ def _parse() -> argparse.Namespace:
     return args
 
 
+def _state_digest(out_dir: Path) -> str:
+    """主文件和备份均需来自本工具上次运行，避免目录标记掩盖后来写入的实盘状态。"""
+    digest = hashlib.sha256()
+    found = False
+    for name in ("execution_state.json", "execution_state.json.bak"):
+        path = out_dir / "live" / name
+        if path.is_file():
+            found = True
+            digest.update(name.encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest() if found else ""
+
+
+def _check_directory(directory: Path) -> Path:
+    out = directory.expanduser().resolve()
+    output = ROOT / "output"
+    marker = out / ".sim_marker"
+    allowed = out.parent == output and out.name.startswith("sim_exchange")
+    if out in (ROOT, output, output / "live", output / "testnet", output / "testnet" / "live"):
+        raise SystemExit(f"拒绝使用保留目录 {out}")
+    if not allowed and not marker.is_file():
+        raise SystemExit(f"拒绝使用 {out}，仅允许 output/sim_exchange* 或带 .sim_marker 的专用目录")
+    if out.exists() and any(path.is_symlink() for path in out.rglob("*")):
+        raise SystemExit(f"拒绝使用含符号链接的模拟目录 {out}")
+    digest = _state_digest(out)
+    if digest and (not marker.is_file() or marker.read_text().strip() != digest):
+        raise SystemExit(f"拒绝覆盖 {out} 内来源未确认的 execution_state.json 或备份")
+    return out
+
+
 def main() -> int:
     args = _parse()
-    out_dir = args.dir.resolve()
-    forbidden_dirs = {
-        (ROOT / "output").resolve(),
-        (ROOT / "output" / "live").resolve(),
-        (ROOT / "output" / "testnet").resolve(),
-        (ROOT / "output" / "testnet" / "live").resolve(),
-    }
-    if out_dir in forbidden_dirs:
-        sys.exit(f"拒绝使用 {out_dir} 作演练/模拟目录：不得与实盘或主 testnet live 状态混在一起")
+    out_dir = _check_directory(args.dir)
+    result = _run(args, out_dir)
+    if args.cmd not in {"reset", "fault"}:
+        digest = _state_digest(out_dir)
+        if digest:
+            (out_dir / ".sim_marker").write_text(digest + "\n", encoding="utf-8")
+    return result
+
+
+def _run(args: argparse.Namespace, out_dir: Path) -> int:
     # 必须在导入项目模块之前设置：config.paths 在导入时读取输出目录
     os.environ["CRYPTO_OPTIONS_OUTPUT_DIR"] = str(out_dir)
     sys.path.insert(0, str(ROOT))
 
-    from config.loader import load_config
+    from config.loader import load_config, load_strategy_config, validate_config
+    from config.paths import OUTPUT_DIR
+
+    if OUTPUT_DIR.resolve() != out_dir:
+        raise SystemExit("拒绝运行，已加载的输出目录与模拟目录不一致")
 
     from .exchange import SimExchange, rest_class
     from .market import StaticMarket, TestnetMarket
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     state_path = out_dir / "exchange_state.json"
 
     if args.cmd == "reset":
@@ -79,10 +116,16 @@ def main() -> int:
         return 0
 
     def sim_config(*, real_credentials: bool = False) -> dict:
-        cfg = load_config(ROOT / "config" / "default.yaml")
-        cfg["deribit"]["testnet"] = True
-        if not real_credentials:
-            cfg["deribit"]["api_key"] = cfg["deribit"]["api_secret"] = "sim"
+        if real_credentials:
+            try:
+                cfg = load_config(require_testnet_account=True)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+        else:
+            cfg = load_strategy_config()
+            validate_config(cfg)
+            cfg["deribit"].update(testnet=True, api_key="sim", api_secret="sim")
+            cfg["monitor"]["webhook_url"] = ""
         cfg["execution"]["dry_run"] = False
         return cfg
 

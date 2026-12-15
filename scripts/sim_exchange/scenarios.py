@@ -609,10 +609,20 @@ class FaultScenario:
     target_perp: float
     expect_rc: int
     not_submitted: tuple[str, ...] = ()   # 本轮不得提交订单的腿
+    pending_perp: bool = False
     expect_perp: float | None = None      # 本轮结束后 Perp 应为
 
 
 FAULT_SCENARIOS: tuple[FaultScenario, ...] = (
+    FaultScenario("永续残单 → 无 Perp 计划也阻止 A（P3-2）",
+                  {"S": -AMOUNT}, 0, {}, {}, 0, expect_rc=1, not_submitted=("S",), pending_perp=True),
+    FaultScenario("A 成交响应缺 id → 清扫记账并中止（P3-3）",
+                  {"S": -AMOUNT}, 0, {"missing_id": (1,)}, {"H": AMOUNT}, 0, expect_rc=1, not_submitted=("H",)),
+    FaultScenario("B 异常响应 → 撤单清扫部分成交并中止（P3-3）",
+                  {}, 0, {"malformed": (1,), "partial_only": (1,)}, {"H": 2 * AMOUNT, "N": -AMOUNT}, 0,
+                  expect_rc=1, not_submitted=("N",)),
+    FaultScenario("Perp 响应缺 id → 清扫记账，阻止 D（P3-3）",
+                  {}, 0, {"missing_id": (1,)}, {"N": -AMOUNT}, -20, expect_rc=1, not_submitted=("N",), expect_perp=-20),
     FaultScenario("D 响应丢失但已成交 → 按 label 清扫记 FILLED（F5）",
                   {}, 0, {"lost_response": (1,)}, {"N": -AMOUNT}, 0, expect_rc=0),
     FaultScenario("A 未落地 → 屏障拉下、D 不提交（F1）",
@@ -669,6 +679,11 @@ def run_fault_scenario(ctx: Context, sc: FaultScenario) -> dict:
                            perp_target=sc.setup_perp)
         if rc != 0:
             return {"name": sc.name, "problems": [f"起点仓位未建成（返回码 {rc}）"]}
+    if sc.pending_perp:
+        ctx.exchange.private_get("private/buy", {
+            "instrument_name": ctx.perp.symbol, "contracts": 1, "type": "limit", "price": 1, "label": "old",
+        })
+    prior = set(ctx.exchange.orders())
     for kind, offsets in sc.faults.items():
         ctx.exchange.inject(kind, *offsets)
     t0 = int(time.time() * 1000)
@@ -677,9 +692,15 @@ def run_fault_scenario(ctx: Context, sc: FaultScenario) -> dict:
     problems = check_books(ctx, t0)
     if rc != sc.expect_rc:
         problems.append(f"返回码 {rc}，期望 {sc.expect_rc}")
+    if _live_status() != ("partial" if sc.expect_rc else "confirmed"):
+        problems.append("落盘状态与预期不符")
+    submitted = [o for oid, o in ctx.exchange.orders().items() if oid not in prior]
+    if {"missing_id", "malformed"}.intersection(sc.faults) and not any(o["filled_amount"] > 0 for o in submitted):
+        problems.append("未触发预期的异常响应成交")
+    if any(o["order_state"] == "open" for o in submitted):
+        problems.append("本轮仍有挂单")
     for key in sc.not_submitted:
-        late = [o["order_id"] for o in ctx.exchange.orders().values()
-                if o["instrument_name"] == n[key] and o["creation_timestamp"] >= t0]
+        late = [o["order_id"] for o in submitted if o["instrument_name"] == n[key]]
         if late:
             problems.append(f"{key} 腿不应提交，却有订单 {late}")
     if sc.expect_perp is not None and ctx.actual().get(PERP_COL, 0.0) != sc.expect_perp:

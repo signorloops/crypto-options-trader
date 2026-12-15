@@ -13,7 +13,8 @@
 - **订单历史**：语义与 2026-12-08 在 testnet 上确认的一致。只含已结束的订单，零成交的默认不返回，按新到旧排序。
 - **隔离**
   - 所有输出写在 `--dir`（默认 `output/sim_exchange/`），包括模拟账户 `exchange_state.json`、`live/execution_state.json`、行情 cache 和日志，不碰 `output/live/`。
-  - 配置一律强制 `deribit.testnet: true`。模拟模式忽略任何凭据。
+  - 仅可使用仓库的 `output/sim_exchange*` 或预先创建空文件 `.sim_marker` 的专用目录，目录内不得含符号链接。工具将主状态与备份的摘要写入标记。已有状态没有匹配的摘要时，所有命令（含 `reset`）都拒绝运行。旧目录或中断后遇到摘要不匹配时，请保留原目录核对，另用空目录。
+  - 模拟模式不加载 `account.yaml`，禁用 webhook。两个 `testnet-*` 演练命令要求 `account.yaml` 本身声明 `deribit.testnet: true`，即使凭据来自环境变量也要声明。
 
 ## 命令
 
@@ -29,7 +30,7 @@ uv run python -m scripts.sim_exchange run --adopt-state
 # 给接下来第 N 笔下单挂一次性故障（1 = 下一笔），再跑 run --execute 观察
 uv run python -m scripts.sim_exchange fault lost_response 1
 
-# 全部场景：8 个故障注入 + 下单顺序 + 降风险屏障 + 部分成交；全部通过时退出码 0
+# 全部场景：12 个故障注入 + 下单顺序 + 降风险屏障 + 部分成交；全部通过时退出码 0
 uv run python -m scripts.sim_exchange scenarios             # 行情取自 testnet（部分成交场景要等满限价超时，比离线慢）
 uv run python -m scripts.sim_exchange scenarios --offline   # 离线，约 1 秒
 
@@ -45,6 +46,7 @@ uv run python -m scripts.sim_exchange reset                 # 清空 --dir
 |------|------|
 | `lost_response` | 订单照常撮合，但响应丢失（客户端收到 `TransientError`） |
 | `lost_response_unlanded` | 客户端收到 `TransientError`，订单没有落地 |
+| `missing_id` / `malformed` | 订单撮合后，响应缺少订单号或订单对象类型错误 |
 | `partial_only` | 最多成交一半，剩余挂着（市价单则撤销） |
 | `cancel_race` | 订单若挂着，撤单时先全部成交，再报 `not_open_order` |
 
@@ -59,6 +61,8 @@ uv run python -m scripts.sim_exchange reset                 # 清空 --dir
 
 | 场景 | 覆盖 |
 |------|------|
+| 永续残单 | P3-2，未计划永续调仓也拦截 A 腿 |
+| A 或 Perp 缺订单号、B 部分成交且响应异常 | P3-3，清理挂单、补记成交、停止后续步骤 |
 | D 响应丢失但已成交 | F5：按 label 清扫成交，记为 FILLED |
 | A 未落地 | F1：屏障拉下，D 不提交 |
 | 同量反转同 label | 377eb0c：B 不得借用 A 的成交 |

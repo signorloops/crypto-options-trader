@@ -71,7 +71,7 @@ class StaticMarket:
         if m == "get_instruments":
             return [
                 {"instrument_name": name, "expiration_timestamp": self.expiry_ms, "kind": "option",
-                 "min_trade_amount": 0.1, "tick_size": 0.0005, "contract_size": 1.0}
+                 "strike": float(name.split("-")[-2]), "min_trade_amount": 0.1, "tick_size": 0.0005, "contract_size": 1.0}
                 for name in self.options
             ]
         if m == "get_instrument":

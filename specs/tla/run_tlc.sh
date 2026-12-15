@@ -89,13 +89,14 @@ run FAIL RebalanceOrdering "$c" "current  / TAKEOVER_CC (transient)"
 for fix in FALSE TRUE; do
   cfg "ro_btc_any_${fix}" "CONSTANTS FIX = $fix SCENARIO = \"ANY\" PLAN_SKIPS = TRUE WHEEL = \"btc\"
 SPECIFICATION Spec
-INVARIANTS TypeOK AtRestRiskBounded TransientRiskBounded HappyPathReachesTarget
+INVARIANTS TypeOK AtRestRiskBounded TransientRiskBounded HappyPathReachesTarget NoSubmitWithPending
 CHECK_DEADLOCK FALSE"; c="$CFG"
   run "$([[ $fix == TRUE ]] && echo PASS || echo FAIL)" RebalanceOrdering "$c" \
     "$([[ $fix == TRUE ]] && echo "fixed   " || echo current)  / ANY, btc wheel (+transient)"
 done
 
 echo "== OrderLifecycle：单腿订单与交易所异步交互 =="
+run PASS OrderLifecycle "$HERE/OrderLifecycle_fixed.cfg" "fixed    / all + MalformedStops"
 for inv in NoOrphanOnReturn FillsAccounted FilledIsTrue; do
   for fix in FALSE TRUE; do
     cfg "ol_${inv}_${fix}" "CONSTANTS FIX = $fix LATE_LANDING = FALSE Q = 2

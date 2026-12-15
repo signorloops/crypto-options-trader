@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
+from config.loader import live_config_hash
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from models.instruments import PERP_COL
@@ -212,6 +213,7 @@ def emergency_reduce_on_refusal(
     ]
     audit = {
         "kind": "emergency_reduce",
+        "config_hash": live_config_hash(cfg),
         "decision_date": decision_date,
         "reason": reason,
         "stress_pct": plan.stress_pct,

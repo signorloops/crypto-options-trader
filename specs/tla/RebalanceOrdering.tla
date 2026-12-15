@@ -26,8 +26,8 @@ CONSTANTS
     WHEEL        \* "legacy" = USD wheel of 1df3dce (put ITM -> long perp)
                  \* "btc"    = BTC-denominated wheel (call ITM -> short perp = hold USD)
 
-VARIABLES start, target, pos, queue, barrier, fails, stage, log
-vars == <<start, target, pos, queue, barrier, fails, stage, log>>
+VARIABLES start, target, pos, queue, barrier, fails, stage, log, pending
+vars == <<start, target, pos, queue, barrier, fails, stage, log, pending>>
 
 Inst      == {"C1", "H1", "H2", "P1", "P2", "PERP"}
 Opts      == Inst \ {"PERP"}
@@ -136,7 +136,9 @@ Init ==
                          THEN ~\E i \in d \cap Changed(s, t) : PhaseOf(i, s, t) \in {"A", "B"}
                          ELSE TRUE
            /\ fails = 0
-           /\ stage = "run"
+           \* P3-2: check both order books before the first leg or hook.
+           /\ pending \in IF FIX THEN {"none", "option", "perp"} ELSE {"none"}
+           /\ stage = IF pending = "none" THEN "run" ELSE "refused"
            /\ log = <<>>
 
 Reduces(ph) == ph \in {"A", "C", "PR"}           \* reduce_only legs
@@ -191,16 +193,18 @@ PerpStep ==
     /\ stage' = "done"
     /\ UNCHANGED <<start, target, queue, barrier, fails>>
 
-Done == stage = "done" /\ UNCHANGED vars
+Done == stage \in {"done", "refused"} /\ UNCHANGED vars
 
-Next == Step \/ OptionsDone \/ PerpStep \/ Done
+Next == UNCHANGED pending /\ (Step \/ OptionsDone \/ PerpStep \/ Done)
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 TypeOK ==
     /\ pos \in [Inst -> -1..1]
-    /\ stage \in {"run", "perp", "done"}
+    /\ stage \in {"run", "perp", "done", "refused"}
     /\ barrier \in BOOLEAN
+
+NoSubmitWithPending == pending # "none" => (stage = "refused" /\ pos = start /\ log = <<>>)
 
 Bounded(p) ==
     /\ Downside(p) <= Max(Downside(start), Downside(target))

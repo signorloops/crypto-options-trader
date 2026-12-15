@@ -591,7 +591,17 @@ class FillVwapDirectionTest(unittest.TestCase):
             {"instrument": sym, "action": "sell", "filled_amount": 1.0, "average_price": 0.08},
         ]
         vwap = _fill_vwap_by_instrument(fills)
-        self.assertAlmostEqual(vwap[sym], 0.09)  # (0.10+0.08)/2，不含 0.02
+        self.assertAlmostEqual(vwap[sym], 0.08)  # 第一批已平仓
+
+    def test_fifo_partial_close_flat_and_reversal(self) -> None:
+        def fill(side, qty, px):
+            return {"instrument": "S", "action": side, "filled_amount": qty, "average_price": px}
+
+        self.assertEqual(_fill_vwap_by_instrument([{**fill("buy", 1, 0.01), "reduce_only": True}]), {})
+        fills = [fill("sell", 1, 0.02), fill("sell", 1, 0.01), fill("buy", 0.5, 0.005)]
+        self.assertAlmostEqual(_fill_vwap_by_instrument(fills)["S"], 0.02 / 1.5)
+        self.assertEqual(_fill_vwap_by_instrument([*fills, fill("buy", 1.5, 0.03)]), {})
+        self.assertAlmostEqual(_fill_vwap_by_instrument([*fills, fill("buy", 2, 0.03)])["S"], 0.03)
 
     def test_reconcile_entry_mark_uses_sell_vwap(self) -> None:
         sym = "BTC-260731-90000-P"
@@ -611,7 +621,7 @@ class FillVwapDirectionTest(unittest.TestCase):
             decision_date="2026-07-10",
             all_fills=fills,
         )
-        self.assertAlmostEqual(committed.shorts[0].entry_mark, 0.09)
+        self.assertAlmostEqual(committed.shorts[0].entry_mark, 0.08)
 
 
 class BundleCacheRoundtripTest(unittest.TestCase):

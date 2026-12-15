@@ -176,7 +176,9 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 `--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策。`--execute` 持有实盘锁期间，挂单与仓位差异视为执行途中的过渡态，只提示不告警；持锁超过 30 分钟本身就告警。告警后如何处置留给人。
 
-安装为 wheel 后，可用 `CRYPTO_OPTIONS_CONFIG_DIR` 指向包含 `default.yaml`/`account.yaml` 的配置目录，用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指向可写输出目录。wheel 提供 `cot` 控制台入口（`run_trade.py` 本身不进 wheel——与 `run_trade/` 包同名冲突）；`python -m run_trade` 同样可用。
+`CRYPTO_OPTIONS_CONFIG_DIR` 指向环境配置目录。加载顺序为仓库或安装包内的 `config/default.yaml`、环境目录的 `overrides.yaml`、`account.yaml`，最后应用凭据和通知环境变量。环境目录中旧的 `default.yaml` 副本会被忽略，请将有意覆盖的键迁到 `overrides.yaml`，核对 `account.yaml` 的网络选择。`--execute` 会记录脱敏后的生效配置及其 SHA256，配置变化时告警。用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指定可写输出目录。安装 wheel 后可用 `cot` 或 `python -m run_trade`。
+
+`--plan` 在内存计算，不写行情缓存或因子文件。执行和采纳状态前会检查所有币种的合约持仓，仅接受配置币种的期权和指定永续。期权或永续残单会阻止调仓。巡检按真实仓位和策略账本分别计算压力损失，取较大值，缺指数价时告警。主状态损坏或仅剩 `.bak` 时，执行和采纳均停止。备份仅供巡检和人工核对，请保留两份文件，核实仓位和缺失成交后再恢复主文件。
 
 策略阶段输出 `output/substrat/strategy_ledger.csv`，记录 strategy action、premium cashflow、trade intent、risk decision 和 paper fill；Step3 现金汇总以 `premium_cashflow` 为准，`paper_fill` 只做成交审计。strict 风控下若压力损失超 `emergency_reduce_limit`，先强制买回 short option，仍不够则把 perp 缩减到线内，并买回因此失去 USD 覆盖的 Put。研究定仓跟随模拟 NAV（`NavTracker` 与策略同步记账），亏损之后的仓位会像实盘一样缩小。回测输出包括 `output/backtest/pnl.csv` 和可审计事件账本 `output/backtest/ledger.csv`；账本记录 option trade、option MTM、perp MTM、perp funding、perp rebalance 与 NAV snapshot。
 

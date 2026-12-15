@@ -347,7 +347,9 @@ def _backfill_deribit_history(
 
     col = underlying_close.columns[0]
     today = underlying_close.index.max()
-    window = delivery[(delivery.index < today) & (delivery.index >= today - pd.Timedelta(days=days))]
+    window = delivery
+    if not delivery.empty:
+        window = delivery[(delivery.index < today) & (delivery.index >= today - pd.Timedelta(days=days))]
     if len(window):
         filled = underlying_close[col].combine_first(window).sort_index()
         max_days = int(cfg["data"].get("max_history_days", DEFAULTS["data"]["max_history_days"]))
@@ -379,7 +381,7 @@ def _load_historical_bundle(cfg: dict):
     )
 
 
-def run_step1(cfg: dict | None = None) -> dict:
+def run_step1(cfg: dict | None = None, *, persist: bool = True) -> dict:
     cfg = cfg or load_config()
     source = cfg["data"]["source"]
     underlying = cfg["universe"][0]
@@ -431,23 +433,25 @@ def run_step1(cfg: dict | None = None) -> dict:
         logger.info(f"合成数据: {len(snapshots)} 日 × {len(snapshots[0].quotes)} 合约")
         data_source = "synthetic"
 
-    cache_path = cache_path_for(cfg)
-    save_cache(
-        underlying_close,
-        snapshots,
-        cache_path,
-        funding_8h=funding_8h,
-        delivery_prices=delivery_prices,
-        iv_history=iv_history,
-        data_source=data_source,
-    )
     logger.info(f"标的范围: {underlying_close.index[0].date()} ~ {underlying_close.index[-1].date()}")
-    logger.info(f"已保存: {cache_path}")
+    if persist:
+        cache_path = cache_path_for(cfg)
+        save_cache(
+            underlying_close,
+            snapshots,
+            cache_path,
+            funding_8h=funding_8h,
+            delivery_prices=delivery_prices,
+            iv_history=iv_history,
+            data_source=data_source,
+        )
+        logger.info(f"已保存: {cache_path}")
     return {
         "underlying_close": underlying_close,
         "snapshots": snapshots,
         "funding_8h": funding_8h,
         "delivery_prices": delivery_prices,
+        "iv_history": iv_history,
         "data_source": data_source,
     }
 

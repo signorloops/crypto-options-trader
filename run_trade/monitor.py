@@ -21,12 +21,13 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import pandas as pd
 
-from execution.live_state import LiveExecutionState, positions_match
+from execution.live_state import LiveExecutionState, StateReadError, positions_match
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
 from models.margin import (
@@ -76,8 +77,20 @@ def _record_stress_loss(
     now: pd.Timestamp,
     quotes: Mapping[str, OptionQuote] | None = None,
 ) -> None:
-    if spot <= 0:
+    if not math.isfinite(spot) or spot <= 0:
+        report.alerts.append("无法取得指数价，压力损失未评估")
         return
+    if not actual and live_state is None:
+        return
+    spec = get_perp_spec(get_perp_symbol(cfg), cfg)
+    shorts, contracts, tail, qty, extra = stress_legs_from_positions(
+        actual, spot=spot, now=now, mc=mc, quotes=quotes,
+    )
+    stress = estimate_portfolio_mm(
+        shorts, spot=spot, perp_contracts=contracts, tail=tail, tail_contracts=qty,
+        extra_longs=extra, spec=spec, mc=mc,
+    )
+    label = "压力损失（按交易所仓位估算）"
     if live_state is not None and live_state.strategy:
         st, wings = strategy_from_dict(live_state.strategy)
         # 过滤已过交割时刻（08:00 UTC）的旧腿，避免跨日空仓时仍按已交割仓位计压力损失
@@ -92,27 +105,13 @@ def _record_stress_loss(
             if not is_settled(quote.expiration_utc, now)
         }
         tail, tail_qty, extra = _primary_wing(active_wings)
-        perp_contracts = st.perp_contracts
-        label = "压力损失"
-    elif actual or live_state is not None:
-        # --adopt-state 当天或无本地状态时 strategy 为空：基于交易所实际仓位估算压力损失
-        active_shorts, perp_contracts, tail, tail_qty, extra = stress_legs_from_positions(
-            actual, spot=spot, now=now, mc=mc, quotes=quotes,
+        committed = estimate_portfolio_mm(
+            active_shorts, spot=spot, perp_contracts=st.perp_contracts, tail=tail,
+            tail_contracts=tail_qty, extra_longs=extra, spec=spec, mc=mc,
         )
-        label = "压力损失（按交易所仓位估算）"
-    else:
-        return
-
-    stress = estimate_portfolio_mm(
-        active_shorts,
-        spot=spot,
-        perp_contracts=perp_contracts,
-        tail=tail,
-        tail_contracts=tail_qty,
-        extra_longs=extra,
-        spec=get_perp_spec(get_perp_symbol(cfg), cfg),
-        mc=mc,
-    )
+        if committed >= stress:
+            label = "压力损失"
+            stress = committed
     stress_pct = stress / equity
     report.info.append(
         f"{label} {stress:.6f} BTC = {stress_pct:.1%} 权益"
@@ -135,12 +134,17 @@ def evaluate_monitor(
     now: pd.Timestamp,
     execution_running_seconds: float | None = None,
     quotes: Mapping[str, OptionQuote] | None = None,
+    state_error: str = "",
 ) -> MonitorReport:
     """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。
 
     execution_running_seconds：执行进程已持锁的秒数（None = 无执行在跑）。
     """
     report = MonitorReport()
+    if state_error:
+        report.alerts.append(state_error)
+    if live_state and live_state.recovered_from_backup:
+        report.alerts.append("主状态文件不可读或缺失，正在使用 .bak 旧检查点，须人工核对并恢复")
     in_flight = execution_running_seconds is not None
     if in_flight and execution_running_seconds > EXECUTION_STALE_SECONDS:
         report.alerts.append(
@@ -170,13 +174,13 @@ def evaluate_monitor(
     if open_orders:
         transient(f"存在 {open_orders} 笔未完成挂单（执行后应已成交或撤销）")
 
+    _record_stress_loss(
+        report, cfg, mc=mc, equity=equity, spot=spot,
+        actual=actual, live_state=live_state, now=now, quotes=quotes,
+    )
     if live_state is None:
-        if actual:
+        if actual and not state_error:
             transient("账户有仓位但无本地实盘状态（需 --adopt-state）")
-            _record_stress_loss(
-                report, cfg, mc=mc, equity=equity, spot=spot,
-                actual=actual, live_state=None, now=now, quotes=quotes,
-            )
         return report
 
     if live_state.status != "confirmed":
@@ -198,10 +202,6 @@ def evaluate_monitor(
             f"今日（{today.date()}）尚无成功决策：最近一次 {live_state.decision_date or '无'}（cron 漏跑？）"
         )
 
-    _record_stress_loss(
-        report, cfg, mc=mc, equity=equity, spot=spot,
-        actual=actual, live_state=live_state, now=now, quotes=quotes,
-    )
     return report
 
 
@@ -212,7 +212,7 @@ def _fetch_position_quotes(
     spot: float,
     now: pd.Timestamp,
 ) -> dict[str, OptionQuote]:
-    """strategy 为空时，尽力拉取交易所已持仓期权的实时 ticker 供压力损失估算。"""
+    """尽力拉取交易所已持仓期权的实时 ticker 供压力损失估算。"""
     from deribit.option_chain import _f, _normalize_iv
 
     now_utc = coerce_utc(now)
@@ -267,23 +267,31 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     summary = rebalancer.get_account_summary()
     actual = _actual_positions(rebalancer, perp)
     currency = cfg.get("deribit", {}).get("currency", "BTC")
-    index = rebalancer.rest.public_get("public/get_index_price", {"index_name": index_name_for(currency)}) or {}
-    spot = float(index.get("index_price", 0.0) or 0.0)
+    try:
+        index = rebalancer.rest.public_get("public/get_index_price", {"index_name": index_name_for(currency)})
+        spot = float(index.get("index_price")) if isinstance(index, dict) else 0.0
+    except Exception:
+        spot = 0.0
     perp_orders = rebalancer.rest.private_get(
         "private/get_open_orders_by_instrument", {"instrument_name": perp.symbol},
     ) or []
     open_orders = len(rebalancer.get_open_orders() or []) + len(perp_orders)
 
-    live_state = LiveExecutionState.load()
+    state_error = ""
+    try:
+        live_state = LiveExecutionState.load(allow_backup=True)
+    except StateReadError as exc:
+        live_state = None
+        state_error = str(exc)
     quotes = (
         _fetch_position_quotes(rebalancer.rest, actual, spot=spot, now=now)
-        if (live_state is None or not live_state.strategy) and actual and spot > 0
+        if actual and math.isfinite(spot) and spot > 0
         else None
     )
     report = evaluate_monitor(
         cfg, summary=summary, actual=actual, live_state=live_state,
         spot=spot, open_orders=open_orders, now=now, execution_running_seconds=running,
-        quotes=quotes,
+        quotes=quotes, state_error=state_error,
     )
     for line in report.info:
         logger.info(f"[monitor] {line}")

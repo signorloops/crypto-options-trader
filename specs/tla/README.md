@@ -203,3 +203,9 @@ JAVA=... TLA2TOOLS=... specs/tla/run_tlc.sh -v                                  
 - `fills_by_label` 依赖 Deribit 订单历史返回已成交 / 部分成交订单的 `label` 与 `creation_timestamp`。2026-12-08 已在 testnet 上确认（默认参数、count=20）：全部成交、部分成交后撤单的订单都会返回，字段齐全，清扫量与交易所成交量一致；零成交撤单默认不返回，不影响清扫；结果按新到旧排序，提交后 0.2 秒内可见。
 - `LATE_LANDING`（网关排队后才进撮合）仍是剩余风险，见 F6。
 
+
+### P3-2 / P3-3 订单前置检查与异常响应
+
+- `RebalanceOrdering` 在 FIX 模式枚举期权或永续残单。发现残单直接进入 `refused`，`NoSubmitWithPending` 检查仓位和提交日志均未变化。
+- `OrderLifecycle` 增加响应缺少订单号或结构异常的路径。`MalformedStops` 检查清理挂单、按 label 核对成交后仍以 `UNKNOWN` 中止，包括查到足额成交的情形。提交超时且清扫足额的既有路径仍可继续。
+- `scripts/sim_exchange/scenarios.py` 对应覆盖无永续计划时的残单、A 腿缺订单号、B 腿部分成交且响应异常、永续缺订单号。延迟落单的反例仍保留。

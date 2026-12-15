@@ -165,7 +165,7 @@ class PerpExecutor:
                     timeout_seconds=self.fill_timeout_seconds,
                     poll_interval_seconds=self.fill_poll_interval_seconds,
                 ))
-            except RuntimeError as exc:
+            except Exception as exc:
                 # 提交/轮询瞬时错误：永续订单可能已落地。按 label 对账取消该 instrument
                 # 下可能存在的挂单，避免孤儿单，再上抛由调用方记 partial。
                 try:
@@ -176,7 +176,7 @@ class PerpExecutor:
                         exc, step=step, label=params.get("label"),
                         since_ms=submitted_ms - LABEL_SWEEP_SKEW_MS, known=confirmed_orders,
                     )
-                except OrderStateUnknown as unknown:
+                except Exception as unknown:
                     # 挂单查询 / 撤单 / 成交查询失败：订单可能仍挂着或成交量未知，
                     # 不做反转补偿（可能叠加下单）。
                     raise PerpExecutionError(
@@ -186,6 +186,11 @@ class PerpExecutor:
                 # 已落地的成交（撤单前部分成交、撤单竞态中成交、提交响应丢失但已成交）
                 # 先并入 confirmed_orders，否则 partial 状态的 fills 账本漏记。
                 confirmed_orders.extend(landed)
+                if isinstance(exc, OrderStateUnknown) or not isinstance(exc, RuntimeError):
+                    raise PerpExecutionError(
+                        f"{self.symbol} 订单状态未知，已按 label 核对，停止后续步骤及补偿: {exc}",
+                        confirmed_orders=confirmed_orders,
+                    ) from exc
                 if any(str(f.get("order_state", "")).lower() == "filled" for f in landed):
                     continue  # 这一步其实已足额成交，照常执行下一步
                 # 两步反转的第二步（开新仓）失败：账户停在对冲归零状态（审计 P1-7）。
@@ -304,7 +309,7 @@ class PerpExecutor:
             confirmed_orders.append({**fill, "direction": fill.get("direction") or rebuild["action"]})
             restored = self.get_position()
             return f"补偿成交 {rebuild['action']} {rebuild['amount']:.0f} 张，仓位恢复至 {restored:.0f}"
-        except RuntimeError as exc2:
+        except Exception as exc2:
             note = ""
             if params.get("label"):
                 try:
@@ -316,7 +321,7 @@ class PerpExecutor:
                     confirmed_orders.extend(landed)
                     if landed:
                         note = f"；补偿单已落地成交 {len(landed)} 笔，已记录"
-                except OrderStateUnknown as unknown:
+                except Exception as unknown:
                     note = f"；补偿单状态未知（{unknown}），需人工核对挂单"
             return f"补偿下单也失败（{exc2}）{note}，账户可能停在对冲归零状态，需人工介入"
 

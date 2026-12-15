@@ -190,7 +190,8 @@ def fills_by_label(
     except RuntimeError as exc:
         raise OrderStateUnknown(f"{instrument} 订单历史查询失败，label={label} 成交未知: {exc}") from exc
     fills: list[dict] = []
-    for order in history:
+    # 交易所历史从新到旧，按成交账本的追加顺序返回，供后续 FIFO 核销。
+    for order in reversed(history):
         if not isinstance(order, dict) or order.get("label") != label:
             continue
         if int(order.get("creation_timestamp", 0) or 0) < since_ms:
@@ -224,10 +225,10 @@ def wait_for_order_fill(
     then OrderNotConfirmed is raised. A failed cancel (order may still be live)
     or a failed post-cancel fill lookup raises OrderStateUnknown.
     """
-    order = (result or {}).get("order") or {}
-    order_id = order.get("order_id")
-    if not order_id:
-        raise RuntimeError("Deribit 下单响应缺少 order_id")
+    order = result.get("order") if isinstance(result, dict) else None
+    order_id = order.get("order_id") if isinstance(order, dict) else None
+    if not isinstance(order_id, (str, int)) or isinstance(order_id, bool) or not order_id or not str(order_id).strip():
+        raise OrderStateUnknown("Deribit 下单响应缺少 order_id 或格式无效")
 
     state = str(order.get("order_state", "")).lower()
     if state == "filled":

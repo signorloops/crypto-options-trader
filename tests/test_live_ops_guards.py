@@ -81,6 +81,16 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(report.alerts, [], report.alerts)
         self.assertEqual(report.exit_code, 0)
 
+    def test_stress_uses_worse_of_partial_and_committed_positions(self) -> None:
+        for book, actual in [(0.1, 1.0), (1.0, 0.1)]:
+            report = self._eval(spot=60_000, live_state=_live("partial", contracts=book), actual={SYM: -actual})
+            self.assertTrue(any("紧急减仓线" in a for a in report.alerts), report.alerts)
+
+    def test_missing_index_alerts_even_without_state(self) -> None:
+        for spot in (0, -1, float("nan"), float("inf")):
+            report = self._eval(spot=spot, actual={}, live_state=None)
+            self.assertTrue(any("无法取得指数价" in a for a in report.alerts))
+
     def test_exchange_mm_breach_alerts(self) -> None:
         report = self._eval(summary={"equity": 1.0, "maintenance_margin": 0.8})
         self.assertEqual(report.exit_code, ALERT_EXIT_CODE)

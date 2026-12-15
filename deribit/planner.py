@@ -257,7 +257,7 @@ class RebalancePlanner:
 
         bid, ask, mark = self._book(symbol)
         mid = self._mid_from_book(bid, ask, mark)
-        if mid is None:
+        if mid is None or not math.isfinite(mid) or mid <= 0:
             return [], [f"跳过 {symbol}: 无有效报价"]
 
         min_amount, amount_step, info = self._instrument_rules(symbol)
@@ -281,8 +281,21 @@ class RebalancePlanner:
             )
             if message:
                 messages.append(message)
-            if order:
-                orders.append(order)
+            if order is None:
+                continue
+            if order.limit_price is not None and order.phase in {"A", "B", "D"}:
+                # 沿用策略的入场价差上限。低价合约至少容纳 2 档盘口偏移和 1 档取整。
+                limit = order.limit_price
+                tick = self._select_tick(info, limit)
+                spread = self.tail_spread if order.phase == "B" else self.wheel_spread
+                if not mark or not math.isfinite(mark) or mark <= 0 or abs(limit - mark) > max(mark * spread, 3 * tick) + 1e-12:
+                    detail = f"{symbol} {order.phase} 限价 {limit:g} 超出 mark 保护带或缺少有效 mark（mark={mark}）"
+                    if order.phase != "A":
+                        messages.append(f"跳过 {detail}")
+                        continue
+                    logger.warning("%s，保留 reduce_only 买回", detail)
+                    messages.append(f"警告：{detail}，保留买回")
+            orders.append(order)
         return orders, messages
 
     @staticmethod

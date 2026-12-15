@@ -73,6 +73,9 @@ Submit ==
        \/ \E f \in 0..Q :                      \* accepted, response lost (read timeout / 5xx)
             /\ ex' = Land(f) /\ inflight' = FALSE
             /\ Goto("reconcile")
+       \/ \E f \in 0..Q :                      \* P3-3: missing id / malformed response
+            /\ ex' = Land(f) /\ inflight' = FALSE
+            /\ IF FIX THEN Goto("malformed") ELSE Finish("HARDFAIL", 0)
        \/ /\ ex' = ex /\ inflight' = FALSE     \* rejected before the matcher (5xx)
           /\ Goto("reconcile")
        \/ /\ LATE_LANDING                      \* still queued at the gateway
@@ -149,23 +152,24 @@ ReconcileCurrent ==
        \/ /\ ex' = ex                                      \* lookup raised -> []
           /\ Finish("SKIPPED", 0)
 
-(* Proposed: lookup failure / surviving order => UNKNOWN (barrier + abort), *)
+(* Lookup failure / surviving order => UNKNOWN (barrier + abort).         *)
 (* then sweep this label's trades (get_user_trades_by_instrument filtered  *)
 (* on label, or get_order_history_by_instrument) and record what filled.   *)
 ReconcileFix ==
     /\ FIX
-    /\ pc = "reconcile"
+    /\ pc \in {"reconcile", "malformed"}
     /\ UNCHANGED <<inflight, pollErr>>
-    /\ \/ ex' = ex /\ Finish("UNKNOWN", 0)                 \* lookup failed
+    /\ \/ ex' = ex /\ Goto("abortSweep")                    \* lookup failed
        \/ /\ ex.st = "open"
-          /\ \/ ex' = [ex EXCEPT !.st = "cancelled"] /\ Goto("sweep")
-             \/ ex' = ex /\ Finish("UNKNOWN", 0)           \* cancel failed
-       \/ ex.st # "open" /\ ex' = ex /\ Goto("sweep")
+          /\ \/ ex' = [ex EXCEPT !.st = "cancelled"] /\ Goto(IF pc = "malformed" THEN "abortSweep" ELSE "sweep")
+             \/ ex' = ex /\ Goto("abortSweep")              \* cancel failed
+       \/ ex.st # "open" /\ ex' = ex /\ Goto(IF pc = "malformed" THEN "abortSweep" ELSE "sweep")
 
 Sweep ==
-    /\ pc = "sweep"
+    /\ pc \in {"sweep", "abortSweep"}
     /\ UNCHANGED <<ex, inflight, pollErr>>
-    /\ \/ Finish(IF ex.filled = Q THEN "FILLED" ELSE "SKIPPED", ex.filled)
+    /\ \/ Finish(IF pc = "abortSweep" THEN "UNKNOWN" ELSE IF ex.filled = Q THEN "FILLED" ELSE "SKIPPED",
+                 IF ex.st = "open" THEN 0 ELSE ex.filled)
        \/ Finish("UNKNOWN", 0)
 
 Done == pc = "done" /\ UNCHANGED <<pc, pollErr, rec, outcome>> /\ UNCHANGED <<ex, inflight>>
@@ -187,6 +191,9 @@ TypeOK ==
     /\ outcome \in {"none", "FILLED", "SKIPPED", "HARDFAIL", "UNKNOWN"}
 
 Returned == pc = "done" /\ outcome # "UNKNOWN"   \* UNKNOWN is an explicit "don't know"
+
+(* Even a successful sweep cannot turn a malformed reply into permission to proceed. *)
+MalformedStops == [][(pc \in {"malformed", "abortSweep"}) /\ pc' = "done" => outcome' = "UNKNOWN"]_vars
 
 (* L1: "filled or cancelled": nothing of ours is still live on return      *)
 NoOrphanOnReturn == Returned => (ex.st # "open" /\ ~inflight)

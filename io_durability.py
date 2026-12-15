@@ -7,9 +7,8 @@ execution/live_state.py」）人肉比对，改一侧漏一侧即为静默漂移
 
 协议骨架（顺序、fsync 语义、异常边界）集中于此，序列化差异由调用方回调承载：
 - ``writer`` 只负责把 payload 序列化进已打开的句柄（json.dumps / pickle.dump）；
-- ``reader`` 自行捕获其序列化异常并转 None——cache 侧的 EOFError / PickleError
-  与 live_state 侧的 ValueError/JSONDecodeError 是各自回调的实现细节，
-  本模块不枚举异常集。
+- cache 的 ``reader`` 自行捕获序列化异常并转 None。实盘状态需要区分缺失与损坏，
+  由 LiveExecutionState.load 单独判断备份是否只供核对，禁止自动回滚。
 
 句柄统一以二进制打开（``"wb"``）：文本侧（JSON）写入 ``str.encode("utf-8")``
 字节，内容与原文本模式逐字节一致；pickle 本就必须二进制。

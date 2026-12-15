@@ -45,6 +45,9 @@ class LiveExecutionTest(unittest.TestCase):
 
                 self.rest = _FakeRest()
 
+            def assert_strategy_positions(self):
+                pass
+
             def get_account_summary(self):
                 return {"equity": 0.25}
 

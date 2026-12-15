@@ -106,10 +106,11 @@ class SimExchangeMatchingTest(unittest.TestCase):
 
 
 class SimExchangeScenariosTest(unittest.TestCase):
-    """离线行情上跑全部端到端场景（故障注入 8 个 + partial 次日收敛 + 顺序 + 屏障 + 部分成交）。"""
+    """离线行情上跑全部端到端场景（故障注入 12 个 + partial 次日收敛 + 顺序 + 屏障 + 部分成交）。"""
 
     def test_offline_scenarios_all_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".sim_marker").touch()
             env = {**os.environ, "SIM_EXCHANGE_DIR": tmp}
             env.pop("CRYPTO_OPTIONS_OUTPUT_DIR", None)
             proc = subprocess.run(
@@ -118,10 +119,13 @@ class SimExchangeScenariosTest(unittest.TestCase):
             )
             result_path = Path(tmp) / "scenarios.result.json"
             results = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else []
+            from scripts.sim_exchange.__main__ import _check_directory
+
+            self.assertEqual(_check_directory(Path(tmp)), Path(tmp).resolve())
             # 场景确实写在临时目录里，而不是 output/live/
             self.assertTrue((Path(tmp) / "live" / "execution_state.json").exists())
         self.assertEqual(proc.returncode, 0, proc.stdout[-3000:] + proc.stderr[-3000:])
-        self.assertEqual(len(results), 12)
+        self.assertEqual(len(results), 16)
         self.assertEqual([r["name"] for r in results if r["problems"]], [])
         self.assertIn("partial 次日自动收敛（P1-1）", [r["name"] for r in results])
         partial = results[-1]

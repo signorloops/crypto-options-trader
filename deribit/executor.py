@@ -7,6 +7,7 @@ Deribit 期权组合调仓执行器
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ from enum import StrEnum
 
 import pandas as pd
 
+from config.schema import section_default
 from deribit.orders_common import OrderPlan, RebalanceResult
 from deribit.planner import RebalancePlanner, _dedupe
 from deribit.rest import DeribitRest, TransientError
@@ -27,6 +29,8 @@ from execution.orders import (
     wait_for_order_fill,
 )
 from models.fees import FeeSchedule
+from models.option_math import parse_option_symbol
+from models.perp import get_perp_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +88,9 @@ class OptionsRebalancer(RebalancePlanner):
             api_secret=dcfg.get("api_secret", ""),
         )
         self.currency = dcfg.get("currency", "BTC")
+        self.perp_symbol = get_perp_symbol(cfg)
+        self.wheel_spread = section_default("wheel", "max_entry_spread_pct", cfg.get("wheel"))
+        self.tail_spread = section_default("tail", "max_entry_spread_pct", cfg.get("tail"))
         self.dry_run = exec_cfg.get("dry_run", True)
         self.order_type = exec_cfg.get("order_type", "limit")
         self.limit_offset_pct = exec_cfg.get("limit_offset_pct", 0.02)
@@ -107,6 +114,31 @@ class OptionsRebalancer(RebalancePlanner):
             "initial_margin": float(result.get("initial_margin", 0)),
         }
 
+    def assert_strategy_positions(self) -> None:
+        """全币种查询，省略 kind 才能同时看到期权、期货与组合。"""
+        rows = self.rest.private_get("private/get_positions", {"currency": "any"})
+        if not isinstance(rows, list):
+            raise RuntimeError("无法核对全账户仓位")
+        unexpected = []
+        for row in rows:
+            try:
+                size = float(row["size"])
+                sym = row["instrument_name"]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError("账户仓位响应无效") from exc
+            if not math.isfinite(size) or not isinstance(sym, str):
+                raise RuntimeError("账户仓位响应无效")
+            if size == 0 or sym == self.perp_symbol:
+                continue
+            try:
+                parsed = parse_option_symbol(sym)
+            except ValueError:
+                parsed = None
+            if row.get("kind") != "option" or not parsed or parsed.underlying != self.currency:
+                unexpected.append(sym)
+        if unexpected:
+            raise RuntimeError("存在策略外持仓，请使用专用子账户: " + ", ".join(sorted(unexpected)))
+
     def get_positions(self) -> pd.Series:
         result = self.rest.private_get(
             "private/get_positions",
@@ -125,7 +157,9 @@ class OptionsRebalancer(RebalancePlanner):
             "private/get_open_orders_by_currency",
             {"currency": self.currency, "kind": "option"},
         )
-        return list(result or [])
+        if not isinstance(result, list):
+            raise RuntimeError("期权挂单响应无效")
+        return result
 
     def _book(self, instrument: str) -> tuple[float | None, float | None, float | None]:
         """拉 public/ticker 得到 (bid, ask, mark)；缺失字段为 None，调用失败全 None。"""
@@ -165,9 +199,6 @@ class OptionsRebalancer(RebalancePlanner):
                     "private/get_user_trades_by_order",
                     {"order_id": oid},
                 )
-            except RuntimeError as exc:
-                logger.warning("get_user_trades_by_order(%s) 失败，手续费按费率表估算: %s", oid, exc)
-            else:
                 fee = 0.0
                 found = False
                 for trade in trades or []:
@@ -176,8 +207,10 @@ class OptionsRebalancer(RebalancePlanner):
                         continue
                     found = True
                     fee += abs(float(raw))
-                if found:
+                if found and math.isfinite(fee):
                     return fee, "actual"
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                logger.warning("get_user_trades_by_order(%s) 失败，手续费按费率表估算: %s", oid, exc)
         schedule = self._fee_schedule
         estimated = schedule.option_trade_fee_btc(
             float(price_btc or 0.0), abs(float(amount or 0.0)),
@@ -244,8 +277,8 @@ class OptionsRebalancer(RebalancePlanner):
         if order_state is not None:
             record["order_state"] = order_state
         record.update(markers)
-        plan.confirmed_order_ids.append(record["order_id"])
         plan.confirmed_orders.append(self._with_fee(record))
+        plan.confirmed_order_ids.append(record["order_id"])
 
     def _execute_single_order(self, order: OrderPlan) -> tuple[OrderOutcome, dict]:
         """下单 → 确认成交。只做这一腿，不触碰 plan（记录/计数归编排层）。
@@ -261,7 +294,10 @@ class OptionsRebalancer(RebalancePlanner):
             timeout_seconds=self.fill_timeout_seconds,
             poll_interval_seconds=self.fill_poll_interval_seconds,
         )
-        if order.phase in BARRIER_PHASES and _filled_amount_of(filled) + 1e-9 < order.amount:
+        amount = _filled_amount_of(filled)
+        if not math.isfinite(amount) or amount <= 0:
+            raise OrderStateUnknown(f"{_barrier_kind(order) if order.phase in BARRIER_PHASES else order.phase} 成交量无效")
+        if order.phase in BARRIER_PHASES and amount + 1e-9 < order.amount:
             if order.phase == "B":
                 return OrderOutcome.PARTIAL_HEDGE, filled
             return OrderOutcome.PARTIAL_BUYBACK, filled
@@ -290,29 +326,35 @@ class OptionsRebalancer(RebalancePlanner):
           ——账户会停在更高风险状态；开新仓腿失败则中止（后续新仓可能建立在错误
           前提上，审计 P1-6）。
         """
-        if isinstance(exc, OrderStateUnknown):
-            return self._abort_unknown(plan, order, exc)
-        if isinstance(exc, TransientError):
+        unknown = isinstance(exc, OrderStateUnknown) or not isinstance(exc, RuntimeError)
+        if unknown or isinstance(exc, TransientError):
             since = (
                 submitted_ms if submitted_ms is not None else int(time.time() * 1000)
             ) - LABEL_SWEEP_SKEW_MS
+            # 响应结构异常时即使清扫足额也不能继续。撤单失败仍尝试补记已终结的成交。
             try:
                 cancelled = reconcile_after_transient(
                     self.rest, instrument=order.instrument, label=order.label,
                 )
+            except Exception as failure:
+                unknown = True
+                cancelled = []
+                plan.messages.append(f"挂单清理失败 {order.instrument}: {failure}")
+            try:
                 swept = fills_by_label(
                     self.rest, instrument=order.instrument, label=order.label, since_ms=since,
                 )
-            except OrderStateUnknown as unknown:
-                return self._abort_unknown(plan, order, unknown)
-            # label 只由（合约, 方向, 数量, 目标）决定：同量反转（-1 → +1）的 A 买回与
-            # B 买入同名。已记录的订单是别的腿的成交，不能再算作本腿的。
-            recorded = set(plan.confirmed_order_ids)
-            swept = [fill for fill in swept if str(fill.get("order_id", "")) not in recorded]
+                # 同量反转的 A/B 腿可能同名，不能借用已入账的订单。
+                recorded = set(plan.confirmed_order_ids)
+                swept = [fill for fill in swept if str(fill.get("order_id", "")) not in recorded]
+                swept_amount = sum(_filled_amount_of(fill) for fill in swept)
+                for fill in swept:
+                    self._record_fill(plan, order=order, fill=fill, swept_after_transient=True)
+            except Exception as failure:
+                return self._abort_unknown(plan, order, failure)
+            if unknown:
+                return self._abort_unknown(plan, order, exc)
             note = f"已取消可能落地的挂单 {cancelled}" if cancelled else "未发现可取消的挂单"
-            swept_amount = sum(_filled_amount_of(fill) for fill in swept)
-            for fill in swept:
-                self._record_fill(plan, order=order, fill=fill, swept_after_transient=True)
             if swept and swept_amount + 1e-9 >= order.amount:
                 plan.messages.append(
                     f"瞬时错误但订单已成交 {order.instrument}: {swept_amount:.6g}（按 label 清扫记录）: {exc}"
@@ -342,6 +384,7 @@ class OptionsRebalancer(RebalancePlanner):
             f"订单状态未知 {order.instrument}: {exc}；中止本轮（降风险屏障拉下），"
             "请核对该合约挂单与成交后再运行"
         )
+        logger.error(plan.messages[-1])
         return OrderOutcome.ABORTED
 
     def _handle_not_confirmed(
@@ -369,10 +412,10 @@ class OptionsRebalancer(RebalancePlanner):
         submitted_ms = int(time.time() * 1000)
         try:
             outcome, filled = self._execute_single_order(order)
-        except (TransientError, OrderNotConfirmed, RuntimeError) as exc:
+            self._on_fill_outcome(plan, order=order, outcome=outcome, fill=filled)
+            return outcome
+        except Exception as exc:
             return self._handle_order_exception(plan, order, exc, submitted_ms=submitted_ms)
-        self._on_fill_outcome(plan, order=order, outcome=outcome, fill=filled)
-        return outcome
 
     def _execute_orders(
         self,
@@ -491,12 +534,20 @@ class OptionsRebalancer(RebalancePlanner):
 
         try:
             pending = self.get_open_orders()
+            perp_pending = self.rest.private_get(
+                "private/get_open_orders_by_instrument", {"instrument_name": self.perp_symbol},
+            )
+            if not isinstance(perp_pending, list):
+                raise RuntimeError("永续挂单响应无效")
+            pending = pending + perp_pending
         except RuntimeError as exc:
             plan.messages.append(f"调仓未开始：无法查询挂单（{exc}）")
+            logger.error(plan.messages[-1])
             return plan
         if pending:
             ids = ", ".join(str(order.get("order_id", "?")) for order in pending)
-            plan.messages.append(f"调仓未开始：账户存在未完成期权挂单 {ids}")
+            plan.messages.append(f"调仓未开始：账户存在未完成期权或永续挂单 {ids}")
+            logger.error(plan.messages[-1])
             return plan
 
         if not plan.orders:

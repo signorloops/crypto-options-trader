@@ -27,7 +27,7 @@ LIVE_LOCK_PATH = OUTPUT_DIR / "live" / "execution.lock"
 LIVE_LOG_PATH = OUTPUT_DIR / "live" / "trade.log"
 PNL_PATH = OUTPUT_DIR / "backtest" / "pnl.csv"
 LEDGER_PATH = OUTPUT_DIR / "backtest" / "ledger.csv"
-DEFAULT_CONFIG_PATH = CONFIG_DIR / "default.yaml"
+DEFAULT_CONFIG_PATH = PROJECT_DIR / "config" / "default.yaml"
 
 
 def ensure_output_dirs() -> None:

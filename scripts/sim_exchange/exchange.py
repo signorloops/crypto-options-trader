@@ -7,6 +7,7 @@
 故障注入（一次性，按「第 n 笔下单」计数，见 SimExchange.inject）：
   lost_response           正常撮合，但响应丢失（抛 TransientError）
   lost_response_unlanded  抛 TransientError，订单没有落地
+  missing_id / malformed  正常撮合，但响应缺 order_id / order 字段类型异常
   partial_only            最多成交一半，剩余挂着（市价单则撤销）
   cancel_race             订单若挂着，撤单时先全部成交、再报 not_open_order
 """
@@ -22,7 +23,7 @@ from deribit.rest import ApiError, DeribitRest, TransientError
 
 PERP = "BTC-PERPETUAL"
 PERP_USD_PER_CONTRACT = 10.0
-FAULT_KINDS = ("lost_response", "lost_response_unlanded", "partial_only", "cancel_race")
+FAULT_KINDS = ("lost_response", "lost_response_unlanded", "partial_only", "cancel_race", "missing_id", "malformed")
 
 
 def _now_ms() -> int:
@@ -97,8 +98,8 @@ class SimExchange:
             return {"currency": "BTC", "equity": equity, "balance": st["balance"],
                     "available_funds": equity - mm, "maintenance_margin": mm, "initial_margin": mm * 1.3}
         if m == "get_positions":
-            return [{"instrument_name": n, "size": s, "kind": "option"}
-                    for n, s in positions.items() if n != PERP and abs(s) > 1e-12]
+            return [{"instrument_name": n, "size": s, "kind": "future" if n == PERP else "option"}
+                    for n, s in positions.items() if (n != PERP or p.get("currency") == "any") and abs(s) > 1e-12]
         if m == "get_position":
             return {"instrument_name": p["instrument_name"], "size": positions.get(p["instrument_name"], 0.0)}
         if m == "get_open_orders_by_currency":
@@ -185,6 +186,10 @@ class SimExchange:
         st["orders"][order["order_id"]] = order
         if hit("lost_response"):
             raise TransientError("sim: read timeout（订单已落地）")
+        if hit("missing_id"):
+            return {"order": {k: v for k, v in order.items() if k != "order_id"}}
+        if hit("malformed"):
+            return {"order": ["invalid"]}
         return {"order": dict(order), "trades": []}
 
     def _cancel(self, st: dict, order_id: str) -> dict:

@@ -403,11 +403,13 @@ class PendingStrategyPersistenceTest(_StateFileMixin, unittest.TestCase):
         self.assertEqual(self._run(executed=False, actual_after={B_NEW: -0.6}), 1)
         saved = LiveExecutionState.load()
         self.assertEqual(saved.status, "partial")
+        self.assertEqual(len(saved.config_hash), 64)
         self.assertEqual(strategy_from_dict(saved.pending_strategy)[0].shorts[0].exit_policy_id, "weekly_custom")
         self.assertEqual(saved.audit_log, [{"kind": "auto_converge"}])
         self.assertEqual(self._run(executed=True, actual_after={B_NEW: -1.0}), 0)
         saved = LiveExecutionState.load()
         self.assertEqual(saved.status, "confirmed")
+        self.assertEqual(len(saved.config_hash), 64)
         self.assertIsNone(saved.pending_strategy)
         self.assertEqual(saved.audit_log, [{"kind": "auto_converge"}])
 
@@ -497,6 +499,7 @@ class EmergencyChannelTest(_StateFileMixin, unittest.TestCase):
         self.assertEqual(plan.buybacks, {SHORT_PUT: 1.0})
         saved = LiveExecutionState.load()
         self.assertEqual([f["order_id"] for f in saved.fills], ["em-1"])
+        self.assertEqual(len(saved.config_hash), 64)
         self.assertAlmostEqual(saved.gross_option_cashflow_btc, -0.03)
         self.assertEqual(saved.actual_positions, recorded, "记录不动：下次运行仍拒绝，直到人工 adopt")
         self.assertEqual(saved.status, "partial")
@@ -521,6 +524,7 @@ class EmergencyChannelTest(_StateFileMixin, unittest.TestCase):
         self._run(rebalancer)
         saved = LiveExecutionState.load()
         self.assertEqual([f["order_id"] for f in saved.fills], ["em-1"])
+        self.assertEqual(len(saved.config_hash), 64)
         self.assertEqual(saved.actual_positions, {})
         self.assertIsNone(saved.strategy)
 
@@ -535,8 +539,7 @@ class RunStrategyRefusalTest(unittest.TestCase):
             patch("run_trade.executor._prepare_live_context",
                   return_value=(object(), type("P", (), {"symbol": "BTC-PERPETUAL"})(),
                                 {"equity": 1.0}, {SHORT_PUT: -1.0})),
-            patch("run_trade.executor.run_step1"),
-            patch("run_trade.executor.load_cache", return_value=cache),
+            patch("run_trade.executor.run_step1", return_value=cache),
             patch("run_trade.executor.decision_time_check", return_value=None),
             patch("run_trade.executor._resolve_strategy_target", side_effect=resolve_side_effect),
             patch("run_trade.executor.emergency_reduce_on_refusal") as emergency,

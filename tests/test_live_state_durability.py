@@ -1,4 +1,4 @@
-"""P0-4 回归：execution_state.json 损坏不得锁死运维通道。"""
+"""状态损坏阻止执行，保留只读核对通道。"""
 
 from __future__ import annotations
 
@@ -22,17 +22,35 @@ class LiveStateDurabilityTest(unittest.TestCase):
         LiveExecutionState(phase="short_put", gross_option_cashflow_btc=0.7).save(self.path)
         # 掉电截断主文件
         self.path.write_text('{"phase": "short_put", "gross_opt', encoding="utf-8")
-        st = LiveExecutionState.load(self.path)
+        with self.assertRaisesRegex(RuntimeError, "bak"):
+            LiveExecutionState.load(self.path)
+        st = LiveExecutionState.load(self.path, allow_backup=True)
+        self.assertTrue(st.recovered_from_backup)
         self.assertIsNotNone(st)
         self.assertEqual(st.phase, "cash")  # .bak 是上一版
         self.assertAlmostEqual(st.gross_option_cashflow_btc, 0.5)
+        with self.assertRaisesRegex(RuntimeError, "只读"):
+            st.save(self.path)
+        self.path.unlink()
+        with self.assertRaisesRegex(RuntimeError, "bak"):
+            LiveExecutionState.load(self.path)
 
-    def test_both_corrupted_returns_none_not_exception(self) -> None:
+    def test_both_corrupted_refuses_cold_start(self) -> None:
         self.path.write_text("not json", encoding="utf-8")
         Path(str(self.path) + ".bak").write_text("also broken {", encoding="utf-8")
-        # JSONDecodeError 是 ValueError 子类，曾逃过所有 except RuntimeError
-        st = LiveExecutionState.load(self.path)
-        self.assertIsNone(st)
+        with self.assertRaisesRegex(RuntimeError, "不可读"):
+            LiveExecutionState.load(self.path)
+        self.assertEqual(self.path.read_text(), "not json")
+
+    def test_invalid_payload_does_not_look_like_empty_account(self) -> None:
+        for data in (
+            '[]', '{}', '{"phase":"cash"}', '{"actual_positions": {}, "fills": null}',
+            '{"actual_positions": [], "fills": []}', '{"actual_positions": {"BTC": NaN}, "fills": []}',
+            '{"actual_positions": {}, "fills": [], "gross_option_cashflow_btc": "bad"}',
+        ):
+            self.path.write_text(data)
+            with self.assertRaises(RuntimeError):
+                LiveExecutionState.load(self.path)
 
     def test_missing_file_returns_none(self) -> None:
         self.assertIsNone(LiveExecutionState.load(self.path))

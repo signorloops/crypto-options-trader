@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
 from config.paths import LIVE_STATE_PATH, ensure_output_dirs
-from io_durability import atomic_replace, load_with_bak
+from io_durability import atomic_replace
 from models.instruments import PERP_COL
 from models.option_math import parse_option_symbol
 
 logger = logging.getLogger(__name__)
+
+
+class StateReadError(RuntimeError):
+    """存在状态文件但无法安全续跑。不得转入冷启动或紧急交易。"""
 
 
 @dataclass
@@ -37,23 +42,66 @@ class LiveExecutionState:
     # 只追加的审计记录：自动收敛（auto_converge）、降风险通道（emergency_reduce）。
     audit_log: list[dict] = field(default_factory=list)
     version: int = 2
+    config_hash: str = ""
+    recovered_from_backup: bool = field(default=False, init=False, repr=False)
 
     @classmethod
-    def load(cls, path: Path = LIVE_STATE_PATH) -> LiveExecutionState | None:
-        """读取持久化状态；主文件损坏时回退 .bak，双败返回 None（fail-closed）。
+    def load(cls, path: Path = LIVE_STATE_PATH, *, allow_backup: bool = False) -> LiveExecutionState | None:
+        """只有两份文件都不存在才允许冷启动。备份只供显式只读检查。"""
+        unreadable = False
+        for candidate in (path, path.with_suffix(path.suffix + ".bak")):
+            try:
+                payload = json.loads(candidate.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict) or not cls._valid_payload(payload):
+                    raise ValueError("状态结构无效")
+            except FileNotFoundError:
+                if not candidate.is_symlink():
+                    continue
+                unreadable = True
+                continue
+            except (OSError, ValueError) as exc:
+                logger.warning("状态文件 %s 不可读: %s", candidate, exc)
+                unreadable = True
+                continue
 
-        修复前 load() 裸 json.loads：掉电/截断导致的 JSONDecodeError(ValueError)
-        逃过 run_trade 所有 except RuntimeError，此后 --execute/--status/--adopt-state
-        每次运行硬失败，官方恢复通道被一并锁死，只能手工删文件（fills/权利金
-        现金流历史永久丢失）。fills 按 order_id 去重，.bak 回退最多丢最后一次
-        save 的增量，positions 对账会暴露任何残差。
-        """
-        payload = load_with_bak(path, cls._read_payload)
-        if payload is None:
-            return None
-        cls._migrate_payload(payload)
-        supported = {item.name for item in fields(cls)}
-        return cls(**{key: value for key, value in payload.items() if key in supported})
+            cls._migrate_payload(payload)
+            supported = {item.name for item in fields(cls) if item.init}
+            state = cls(**{key: value for key, value in payload.items() if key in supported})
+            if candidate != path:
+                if not allow_backup:
+                    raise StateReadError(f"{path} 不可读或缺失，须人工核对 .bak、补齐成交并恢复主文件")
+                state.recovered_from_backup = True
+                logger.warning("仅供核对，读取旧检查点 %s", candidate)
+            return state
+        if unreadable:
+            raise StateReadError(f"{path} 不可读且无有效备份，拒绝冷启动，请人工恢复")
+        return None
+
+    @staticmethod
+    def _valid_payload(payload: dict) -> bool:
+        # 兼容 v1 现金流记录和只有日期、状态的旧检查点，拒绝无关 JSON。
+        if not (
+            "actual_option_cashflow_btc" in payload
+            or {"decision_date", "status"} <= payload.keys()
+            or {"actual_positions", "fills"} <= payload.keys()
+        ):
+            return False
+        if payload.get("status", "confirmed") not in ("confirmed", "partial"):
+            return False
+        for key in ("desired_positions", "actual_positions"):
+            positions = payload.get(key, {})
+            if not isinstance(positions, dict) or not all(
+                isinstance(qty, (int, float)) and math.isfinite(qty) for qty in positions.values()
+            ):
+                return False
+        cashflow = payload.get("actual_option_cashflow_btc", payload.get("gross_option_cashflow_btc", 0))
+        if not isinstance(cashflow, (int, float)) or not math.isfinite(cashflow):
+            return False
+        for key in ("fills", "audit_log"):
+            rows = payload.get(key, [])
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                return False
+        return all(payload.get(key) is None or isinstance(payload[key], dict) for key in ("strategy", "pending_strategy"))
 
     @staticmethod
     def _migrate_payload(payload: dict) -> None:
@@ -70,25 +118,18 @@ class LiveExecutionState:
                 payload["gross_option_cashflow_btc"] = payload.pop("actual_option_cashflow_btc")
             payload["version"] = 2
 
-    @staticmethod
-    def _read_payload(path: Path) -> dict | None:
-        if not path.exists():
-            return None
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            logger.warning("状态文件 %s 无法解析（可能损坏）", path)
-            return None
-        return payload if isinstance(payload, dict) else None
-
     def save(self, path: Path = LIVE_STATE_PATH) -> None:
+        if self.recovered_from_backup:
+            raise StateReadError("禁止把 .bak 只读检查点直接写回")
         ensure_output_dirs()
         self.updated_at = datetime.now(UTC).isoformat()
         # 原子写协议（tmp + fsync + .bak 轮转 + 目录 fsync）见 io_durability.atomic_replace
+        payload = asdict(self)
+        del payload["recovered_from_backup"]
         atomic_replace(
             path,
             lambda fh: fh.write(
-                json.dumps(asdict(self), indent=2, sort_keys=True).encode("utf-8"),
+                json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"),
             ),
         )
 

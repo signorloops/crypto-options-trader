@@ -10,6 +10,7 @@ from dataclasses import replace
 
 import pandas as pd
 
+from config.loader import live_config_hash, live_config_json
 from config.paths import cache_path_for
 from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
@@ -125,8 +126,7 @@ def _propose_single_day(
 ) -> tuple[dict[str, float], str, str, dict]:
     """从给定策略状态做单日决策（committed strategy 与冷启动共用）。"""
     cache = cache if cache is not None else load_cache(cache_path_for(cfg))
-    # run_step2 内部已 build_factor_frame 并落盘，直接复用返回值，避免重复计算。
-    factor_df = run_step2(cfg)
+    factor_df = run_step2(cfg, cache=cache, persist=execute)
     uc = cache["underlying_close"]
     col = uc.columns[0]
     snap, day = _snapshot_for_decision(cache, decision_date, cfg)
@@ -181,10 +181,11 @@ def _resolve_from_committed_strategy(
     live_state: LiveExecutionState,
     decision_date: str,
     execute: bool = False,
+    cache: dict | None = None,
 ) -> tuple[dict[str, float], str, str, dict]:
     """有 committed strategy 时：单日 propose，禁止全量 mark 重放。"""
     st, wings = strategy_from_dict(live_state.strategy)
-    result = _propose_single_day(cfg, st=st, wings=wings, decision_date=decision_date, execute=execute)
+    result = _propose_single_day(cfg, st=st, wings=wings, decision_date=decision_date, execute=execute, cache=cache)
     logger.info("使用 committed strategy 单日决策（P0-5），跳过全量 mark 重放")
     return result
 
@@ -195,6 +196,7 @@ def _resolve_cold_start(
     actual: dict[str, float] | None,
     decision_date: str,
     execute: bool,
+    cache: dict | None = None,
 ) -> tuple[dict[str, float], str, str, dict]:
     """无 committed strategy：以交易所真实仓位为起点做单日决策（硬伤审查 #8）。
 
@@ -214,7 +216,7 @@ def _resolve_cold_start(
     if settled:
         logger.warning(f"起点仓位中已交割的期权不计入冷启动（交割盈亏不在本次预览里）: {settled}")
         positions = {k: v for k, v in positions.items() if k not in settled}
-    cache = load_cache(cache_path_for(cfg))
+    cache = cache if cache is not None else load_cache(cache_path_for(cfg))
     if positions:
         snap, _day = _snapshot_for_decision(cache, decision_date, cfg)
         spot = float(cache["underlying_close"].iloc[-1, 0])
@@ -286,6 +288,7 @@ def _converge_partial_basis(
     actual: dict[str, float] | None,
     decision_date: str,
     execute: bool,
+    cache: dict | None = None,
 ) -> LiveExecutionState:
     """partial 次日自动收敛（审查 P1-1）：按交易所仓位重建 committed strategy，保留策略字段。
 
@@ -306,7 +309,7 @@ def _converge_partial_basis(
             actual=current,
             decision_date=decision_date,
             decision_ts=decision_ts_for(cfg, decision_date),
-            market=LazyMarket(cfg, decision_date, cache_loader=lambda: load_cache(cache_path_for(cfg))),
+            market=LazyMarket(cfg, decision_date, cache_loader=lambda: cache if cache is not None else load_cache(cache_path_for(cfg))),
         )
     except MarketDataUnavailable:
         raise  # 行情不可用不是状态不一致：拒绝但不触发真实买回
@@ -329,8 +332,11 @@ def _resolve_strategy_target(
     execute: bool,
     actual: dict[str, float] | None,
     decision_date: str,
+    cache: dict | None = None,
 ) -> tuple[dict[str, float], str, str, dict | None]:
     live_state = LiveExecutionState.load()
+    if execute and live_state and live_state.config_hash and live_state.config_hash != live_config_hash(cfg):
+        logger.warning("生效配置与上次执行不同，上次 SHA256=%s", live_state.config_hash)
     if execute and actual is not None:
         if live_state is None and actual:
             raise StateConsistencyError("账户已有仓位但无本地实盘状态；请先运行 --adopt-state")
@@ -361,14 +367,14 @@ def _resolve_strategy_target(
 
     if live_state is not None and _needs_partial_convergence(live_state, decision_date):
         live_state = _converge_partial_basis(
-            cfg, live_state=live_state, actual=actual, decision_date=decision_date, execute=execute,
+            cfg, live_state=live_state, actual=actual, decision_date=decision_date, execute=execute, cache=cache,
         )
 
     if live_state is not None and live_state.strategy:
         _check_strategy_basis(cfg, live_state=live_state, actual=actual,
                               decision_date=decision_date, execute=execute)
         return _resolve_from_committed_strategy(
-            cfg, live_state=live_state, decision_date=decision_date, execute=execute,
+            cfg, live_state=live_state, decision_date=decision_date, execute=execute, cache=cache,
         )
 
     # 起点仓位：交易所实际（execute 已校验与本地一致）→ adopt 记录的仓位 → 空仓
@@ -376,7 +382,7 @@ def _resolve_strategy_target(
         dict(live_state.actual_positions) if live_state is not None else {}
     )
     return _resolve_cold_start(
-        cfg, actual=start_positions, decision_date=decision_date, execute=execute,
+        cfg, actual=start_positions, decision_date=decision_date, execute=execute, cache=cache,
     )
 
 
@@ -450,6 +456,7 @@ def _execute_live_target(
     proposed_strategy: dict | None = None,
     option_plan=None,
 ) -> int:
+    config_hash = live_config_hash(cfg)
     order_ids: list[str] = []
     fills: list[dict] = []
     option_fills_collected = False
@@ -534,6 +541,7 @@ def _execute_live_target(
         except Exception:
             confirmed = actual
         _persist_live_state(
+            config_hash=config_hash,
             decision_date=decision_date,
             status="partial",
             desired=target,
@@ -575,6 +583,7 @@ def _execute_live_target(
             committed_blob = strategy_to_dict(st, wings)
 
         _persist_live_state(
+            config_hash=config_hash,
             decision_date=decision_date,
             status="confirmed",
             desired=target,
@@ -588,6 +597,7 @@ def _execute_live_target(
         )
     except Exception as exc:
         _persist_live_state(
+            config_hash=config_hash,
             decision_date=decision_date,
             status="partial",
             desired=target,
@@ -626,8 +636,10 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         logger.error(f"实盘前置检查失败，拒绝执行: {exc}")
         return 1
 
-    run_step1(cfg)
-    cache = load_cache(cache_path_for(cfg))
+    if execute:
+        logger.info("生效配置 SHA256=%s %s", live_config_hash(cfg), live_config_json(cfg))
+    # plan 与 execute 共用一次采集的内存快照，只有持锁执行才写缓存与因子文件。
+    cache = run_step1(cfg, persist=execute)
     decision_date = str(cache["underlying_close"].index[-1].date())
     too_early = decision_time_check(cfg, decision_date)
     if too_early:
@@ -638,6 +650,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
     try:
         target_dict, phase, regime, proposed_strategy = _resolve_strategy_target(
             cfg,
+            cache=cache,
             execute=execute,
             actual=actual,
             decision_date=decision_date,
