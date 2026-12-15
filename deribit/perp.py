@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 
 from deribit.orders_common import make_order_label, slices
@@ -29,12 +30,27 @@ class PerpExecutionError(RuntimeError):
     保持 RuntimeError 子类以兼容现有 ``except RuntimeError`` 调用方；
     run_trade/executor._execute_live_target 据 confirmed_orders 把已成交
     订单并入 fills 落 partial，否则前序步骤的真实成交丢失（权利金/仓位
-    账目与交易所不一致）。
+    账目与交易所不一致）。unverified_orders 保留方向或数值异常、待人工核对的原始成交证据（复审 R10）。
     """
 
-    def __init__(self, msg: str, *, confirmed_orders: list[dict] | None = None) -> None:
+    def __init__(
+        self,
+        msg: str,
+        *,
+        confirmed_orders: list[dict] | None = None,
+        unverified_orders: list[dict] | None = None,
+    ) -> None:
         super().__init__(msg)
         self.confirmed_orders: list[dict] = list(confirmed_orders or [])
+        self.unverified_orders: list[dict] = list(unverified_orders or [])
+
+
+class PerpFillAttributionError(OrderStateUnknown):
+    """永续成交回包方向与已知下单步骤矛盾或数值非法，需保留原始成交证据并要求人工核对（复审 R10）。"""
+
+    def __init__(self, msg: str, *, raw_fill: dict) -> None:
+        super().__init__(msg)
+        self.raw_fill = dict(raw_fill)
 
 
 class PerpExecutor:
@@ -153,18 +169,27 @@ class PerpExecutor:
             raise RuntimeError(f"{self.symbol} 存在未完成挂单 {ids}")
 
         confirmed_orders: list[dict] = []
+        unverified_orders: list[dict] = []
         steps = plan.get("steps", [plan])
         for index, step in enumerate(steps):
             params = self._order_params(step, plan, order_type, limit_offset_pct, index=index)
             submitted_ms = int(time.time() * 1000)
             try:
                 result = self.rest.private_get(f"private/{step['action']}", params)
-                confirmed_orders.append(wait_for_order_fill(
+                raw_fill = wait_for_order_fill(
                     self.rest,
                     result,
                     timeout_seconds=self.fill_timeout_seconds,
                     poll_interval_seconds=self.fill_poll_interval_seconds,
-                ))
+                )
+                confirmed_orders.append(self._normalize_step_fill(raw_fill, step["action"]))
+            except PerpFillAttributionError as attr_exc:
+                unverified_orders.append(attr_exc.raw_fill)
+                raise PerpExecutionError(
+                    f"{self.symbol} 成交回包归属校验失败，需人工核对: {attr_exc}",
+                    confirmed_orders=confirmed_orders,
+                    unverified_orders=unverified_orders,
+                ) from attr_exc
             except Exception as exc:
                 # 提交/轮询瞬时错误：永续订单可能已落地。按 label 对账取消该 instrument
                 # 下可能存在的挂单，避免孤儿单，再上抛由调用方记 partial。
@@ -175,6 +200,7 @@ class PerpExecutor:
                     landed = self._landed_fills(
                         exc, step=step, label=params.get("label"),
                         since_ms=submitted_ms - LABEL_SWEEP_SKEW_MS, known=confirmed_orders,
+                        unverified=unverified_orders,
                     )
                 except Exception as unknown:
                     # 挂单查询 / 撤单 / 成交查询失败：订单可能仍挂着或成交量未知，
@@ -182,14 +208,22 @@ class PerpExecutor:
                     raise PerpExecutionError(
                         f"{self.symbol} 步骤失败且订单状态未知（{unknown}），需人工核对挂单: {exc}",
                         confirmed_orders=confirmed_orders,
+                        unverified_orders=unverified_orders,
                     ) from exc
                 # 已落地的成交（撤单前部分成交、撤单竞态中成交、提交响应丢失但已成交）
                 # 先并入 confirmed_orders，否则 partial 状态的 fills 账本漏记。
                 confirmed_orders.extend(landed)
+                if unverified_orders:
+                    raise PerpExecutionError(
+                        f"{self.symbol} 清扫成交存在方向或数值矛盾，需人工核对: {exc}",
+                        confirmed_orders=confirmed_orders,
+                        unverified_orders=unverified_orders,
+                    ) from exc
                 if isinstance(exc, OrderStateUnknown) or not isinstance(exc, RuntimeError):
                     raise PerpExecutionError(
                         f"{self.symbol} 订单状态未知，已按 label 核对，停止后续步骤及补偿: {exc}",
                         confirmed_orders=confirmed_orders,
+                        unverified_orders=unverified_orders,
                     ) from exc
                 if any(str(f.get("order_state", "")).lower() == "filled" for f in landed):
                     continue  # 这一步其实已足额成交，照常执行下一步
@@ -207,34 +241,89 @@ class PerpExecutor:
                     and not step.get("reduce_only", False)
                 ):
                     recovery = self._recover_reversal(
-                        plan, order_type, limit_offset_pct, confirmed_orders=confirmed_orders,
+                        plan, order_type, limit_offset_pct,
+                        confirmed_orders=confirmed_orders,
+                        unverified_orders=unverified_orders,
                     )
                     raise PerpExecutionError(
                         f"{self.symbol} 反转开新仓失败: {exc}；{recovery}",
                         confirmed_orders=confirmed_orders,
+                        unverified_orders=unverified_orders,
                     ) from exc
                 if cancelled:
                     raise PerpExecutionError(
                         f"{self.symbol} 步骤瞬时错误，已取消可能落地的挂单 {cancelled}: {exc}",
                         confirmed_orders=confirmed_orders,
+                        unverified_orders=unverified_orders,
                     ) from exc
                 raise PerpExecutionError(
                     f"{self.symbol} 步骤失败: {exc}",
                     confirmed_orders=confirmed_orders,
+                    unverified_orders=unverified_orders,
                 ) from exc
 
-        confirmed_contracts = self.get_position()
+        try:
+            confirmed_contracts = self.get_position()
+        except Exception as pos_exc:
+            raise PerpExecutionError(
+                f"{self.symbol} 成交后持仓查询失败: {pos_exc}",
+                confirmed_orders=confirmed_orders,
+                unverified_orders=unverified_orders,
+            ) from pos_exc
         target_contracts = float(plan["target_contracts"])
         if abs(confirmed_contracts - target_contracts) >= 1.0:
             raise PerpExecutionError(
                 f"{self.symbol} 成交后仓位 {confirmed_contracts:.0f} 与目标 {target_contracts:.0f} 不一致",
                 confirmed_orders=confirmed_orders,
+                unverified_orders=unverified_orders,
             )
         return {
             "orders": confirmed_orders,
             "order": confirmed_orders[-1] if confirmed_orders else {},
             "confirmed_contracts": confirmed_contracts,
         }
+
+    def _normalize_step_fill(self, fill: dict, expected_action: str) -> dict:
+        """将成交与已知下单步骤关联并核验回包方向与数值（复审 R10）。"""
+        expected = str(expected_action).strip().lower()
+        if expected not in {"buy", "sell"}:
+            raise PerpFillAttributionError(
+                f"{self.symbol} 未知下单方向 {expected_action!r}",
+                raw_fill=fill,
+            )
+        raw_dir = fill.get("direction")
+        if raw_dir is None or (isinstance(raw_dir, str) and raw_dir.strip().lower() in {"", expected}):
+            direction = expected
+        else:
+            raise PerpFillAttributionError(
+                f"{self.symbol} 回包 direction={raw_dir!r} 与下单步骤 {expected!r} 矛盾",
+                raw_fill=fill,
+            )
+        raw_qty = fill.get("filled_amount", 0.0)
+        if raw_qty is None:
+            raw_qty = 0.0
+        raw_px = fill.get("average_price", fill.get("price", 0.0))
+        if raw_px is None:
+            raw_px = 0.0
+        if isinstance(raw_qty, bool) or isinstance(raw_px, bool):
+            raise PerpFillAttributionError(
+                f"{self.symbol} 回包数量或价格类型非法",
+                raw_fill=fill,
+            )
+        try:
+            qty = float(raw_qty)
+            px = float(raw_px)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise PerpFillAttributionError(
+                f"{self.symbol} 回包数量或价格无法解析: {exc}",
+                raw_fill=fill,
+            ) from exc
+        if not math.isfinite(qty) or qty < 0.0 or not math.isfinite(px) or px < 0.0:
+            raise PerpFillAttributionError(
+                f"{self.symbol} 回包数量或价格越界: filled_amount={raw_qty!r}, average_price={raw_px!r}",
+                raw_fill=fill,
+            )
+        return {**fill, "direction": direction, "filled_amount": qty, "average_price": px}
 
     def _landed_fills(
         self,
@@ -244,6 +333,7 @@ class PerpExecutor:
         label: str | None,
         since_ms: int,
         known: list[dict],
+        unverified: list[dict] | None = None,
     ) -> list[dict]:
         """失败步骤已落地的成交：OrderNotConfirmed.partial_fill + 按 label 清扫。
 
@@ -265,7 +355,13 @@ class PerpExecutor:
             if float(fill.get("filled_amount", 0.0) or 0.0) <= 0.0 or order_id in seen:
                 continue
             seen.add(order_id)
-            landed.append({**fill, "direction": fill.get("direction") or step["action"]})
+            try:
+                landed.append(self._normalize_step_fill(fill, step["action"]))
+            except PerpFillAttributionError as attr_exc:
+                if unverified is not None:
+                    unverified.append(attr_exc.raw_fill)
+                else:
+                    raise
         return landed
 
     def _recover_reversal(
@@ -275,6 +371,7 @@ class PerpExecutor:
         limit_offset_pct: float,
         *,
         confirmed_orders: list[dict],
+        unverified_orders: list[dict] | None = None,
     ) -> str:
         """两步反转的开新仓腿失败后，朝目标方向重试一次（把仓位推向 target）。
 
@@ -306,9 +403,13 @@ class PerpExecutor:
                 timeout_seconds=self.fill_timeout_seconds,
                 poll_interval_seconds=self.fill_poll_interval_seconds,
             )
-            confirmed_orders.append({**fill, "direction": fill.get("direction") or rebuild["action"]})
+            confirmed_orders.append(self._normalize_step_fill(fill, rebuild["action"]))
             restored = self.get_position()
             return f"补偿成交 {rebuild['action']} {rebuild['amount']:.0f} 张，仓位恢复至 {restored:.0f}"
+        except PerpFillAttributionError as attr_exc:
+            if unverified_orders is not None:
+                unverified_orders.append(attr_exc.raw_fill)
+            return f"补偿成交回包方向矛盾需人工核对（{attr_exc}）"
         except Exception as exc2:
             note = ""
             if params.get("label"):
@@ -317,6 +418,7 @@ class PerpExecutor:
                     landed = self._landed_fills(
                         exc2, step=rebuild, label=params["label"],
                         since_ms=submitted_ms - LABEL_SWEEP_SKEW_MS, known=confirmed_orders,
+                        unverified=unverified_orders,
                     )
                     confirmed_orders.extend(landed)
                     if landed:

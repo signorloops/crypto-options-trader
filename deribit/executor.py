@@ -222,10 +222,17 @@ class OptionsRebalancer(RebalancePlanner):
         """给 confirmed_orders 条目补上 fee / fee_source（不覆盖已存在的 fee）。"""
         if record.get("fee") is not None:
             return record
+        raw_px = record.get("average_price", 0.0)
+        try:
+            px_val = float(raw_px or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            px_val = 0.0
+        if not math.isfinite(px_val) or px_val < 0.0:
+            px_val = 0.0
         fee, source = self._fill_fee_btc(
             str(record.get("order_id", "")),
             float(record.get("filled_amount", 0.0) or 0.0),
-            float(record.get("average_price", 0.0) or 0.0),
+            px_val,
         )
         record["fee"] = fee
         record["fee_source"] = source
@@ -261,6 +268,16 @@ class OptionsRebalancer(RebalancePlanner):
         fill 为 wait_for_order_fill 的返回（或 OrderNotConfirmed.partial_fill 的字段）；
         order_state / markers（partial_hedge、partial_cancelled）覆盖默认值以区分场景。
         """
+        raw_avg_px = fill.get("average_price", fill.get("price", 0.0))
+        if raw_avg_px is None:
+            avg_px: object = 0.0 if ("average_price" not in fill and "price" not in fill) else None
+        elif isinstance(raw_avg_px, bool):
+            avg_px = raw_avg_px
+        else:
+            try:
+                avg_px = float(raw_avg_px)
+            except (TypeError, ValueError, OverflowError):
+                avg_px = raw_avg_px
         record = {
             "instrument": order.instrument,
             "action": order.action,
@@ -268,9 +285,7 @@ class OptionsRebalancer(RebalancePlanner):
             "order_id": str(fill.get("order_id", "")),
             "order_state": str(fill.get("order_state", "filled")),
             "filled_amount": _filled_amount_of(fill),
-            "average_price": float(
-                fill.get("average_price", fill.get("price", 0.0)) or 0.0
-            ),
+            "average_price": avg_px,
             "reduce_only": order.reduce_only,
             "reason": order.reason,
         }

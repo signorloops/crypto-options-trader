@@ -232,6 +232,10 @@ def propose_live_day(
     structured_actions.extend(tail_result.actions)
     tlogs.extend(tail_result.logs)
 
+    exec_option_step = max(
+        float(wcfg.margin.min_contracts) if wcfg.margin is not None else 0.1,
+        float((cfg.get("execution") or {}).get("rebalance_threshold", 0.0) or 0.0),
+    )
     pos, reduce_actions, reduce_logs, mm_btc, mm_pct, mm_limit = _apply_margin_controls(
         st,
         wings,
@@ -245,6 +249,7 @@ def propose_live_day(
         cfg.get("risk", {}).get("strict", True),
         # E1：强平门控用 manage 前已持翼；新开仓门控仍用含计划翼的 projected wings
         reduce_wings=wings_snapshot,
+        option_step=exec_option_step,
     )
     structured_actions.extend(reduce_actions)
     tlogs.extend(reduce_logs)

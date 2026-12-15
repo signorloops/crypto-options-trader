@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import replace
 
 import pandas as pd
@@ -9,7 +11,7 @@ import pandas as pd
 from accounting.ledger import Ledger
 from accounting.portfolio import PositionBook
 from accounting.premium import PremiumSummary, sync_pool_from_summary
-from models.instruments import PERP_COL
+from models.instruments import PERP_COL, QTY_EPS, quantize_down_to_step
 from models.option_math import SettlementPrices
 from models.perp import PERP_INSTRUMENT, btc_exposure_from_contracts, get_perp_spec
 from models.symbols import OptionQuote
@@ -17,6 +19,7 @@ from risk.limits import RiskManager
 from strategy.actions import StrategyAction, StrategyActionType
 from strategy.intents import intents_from_target_positions
 from strategy.lots import (
+    OPTION_CONTRACT_SIZE_BTC,
     close_lots_when_perp_flat,
     reduce_lots_usd,
     short_perp_usd,
@@ -48,6 +51,16 @@ from strategy.tail_engine.state import (
     _TailTransition,
 )
 from strategy.wheel import WheelState, _remove_leg, portfolio_margin_btc, sync_phase, wheel_positions
+
+logger = logging.getLogger(__name__)
+
+
+def _effective_option_step(wcfg, option_step: float | None = None) -> float:
+    if option_step is not None:
+        return max(float(option_step), 0.0)
+    if wcfg is not None and getattr(wcfg, "margin", None) is not None:
+        return max(float(getattr(wcfg.margin, "min_contracts", 0.1) or 0.0), 0.0)
+    return 0.1
 
 
 def _manage_tail(
@@ -103,6 +116,7 @@ def _apply_margin_controls(
     strict: bool,
     *,
     reduce_wings: dict[str, tuple[OptionQuote, float]] | None = None,
+    option_step: float | None = None,
 ) -> tuple[dict[str, float], list[StrategyAction], list[str], float, float, float]:
     """保证金门控。
 
@@ -128,7 +142,7 @@ def _apply_margin_controls(
     if strict and unhedged_mm_pct > reduce_limit:
         actions, logs, mm_btc, mm_pct, new_risk_limit = _force_reduce_margin(
             st, snap, spot, date, ds, r_primary, r_qty, wcfg, regime,
-            extra_longs=r_extra,
+            extra_longs=r_extra, option_step=option_step,
         )
         pos = wheel_positions(st)
         _merge_wings(pos, wings)
@@ -294,14 +308,17 @@ def _force_reduce_margin(
     regime: str,
     *,
     extra_longs: list[tuple[OptionQuote, float]] | None = None,
+    option_step: float | None = None,
 ) -> tuple[list[StrategyAction], list[str], float, float, float]:
     actions: list[StrategyAction] = []
     logs: list[str] = []
+    step = _effective_option_step(wcfg, option_step)
     # 强平阈值用 reduce_mm_pct_for（emergency_reduce_limit），开仓门控仍用 new_risk。
     mm_btc, mm_pct, mm_limit = portfolio_margin_btc(
         st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
         extra_longs=extra_longs, limit_kind="reduce",
     )
+    initial_mm_pct = mm_pct
     while mm_pct > mm_limit and st.shorts:
         # 只买回「移除后压力确实下降」的腿：BTC 本位下 USD 阶段的压力常来自空 perp
         # 的上涨情景，买回有覆盖的 OTM Put 不降压力、白付权利金（同理旧设计里
@@ -349,11 +366,21 @@ def _force_reduce_margin(
         perp_actions, perp_logs = _force_reduce_perp(
             st, spot, ds, tail, opt_size if tail else 0.0, wcfg, regime,
             extra_longs=extra_longs, mm_pct=mm_pct, mm_limit=mm_limit,
+            option_step=step,
         )
         actions.extend(perp_actions)
         logs.extend(perp_logs)
         if perp_actions and not getattr(wcfg, "allow_naked_puts", False):
-            _buy_back_uncovered_puts(st, snap, spot, date, ds, wcfg, actions, logs)
+            _buy_back_uncovered_puts(
+                st, snap, spot, date, ds, wcfg, actions, logs, option_step=step,
+            )
+    if initial_mm_pct > mm_limit and not actions:
+        warn_msg = (
+            f"警告：压力损失 {initial_mm_pct:.1%} > 紧急线 {mm_limit:.0%}，"
+            "但受网格步长与覆盖约束无可执行安全减仓方案，需人工处置"
+        )
+        logger.warning(warn_msg)
+        logs.append(warn_msg)
     # 返回给 RiskManager 的仍是 new_risk 上限
     mm_btc, mm_pct, new_risk_limit = portfolio_margin_btc(
         st, spot, tail, opt_size if tail else 0.0, wcfg, regime,
@@ -362,28 +389,49 @@ def _force_reduce_margin(
     return actions, logs, mm_btc, mm_pct, new_risk_limit
 
 
-def _buy_back_uncovered_puts(st: WheelState, snap, spot, date, ds, wcfg, actions, logs) -> None:
-    """缩减空 perp（花掉 USD）后，买回失去 USD 覆盖的 short Put（BTC 本位不变量）。
+def _buy_back_uncovered_puts(
+    st: WheelState,
+    snap,
+    spot,
+    date,
+    ds,
+    wcfg,
+    actions,
+    logs,
+    *,
+    option_step: float = 0.1,
+) -> None:
+    """缩减空 perp（花掉 USD）后，按可执行步长向上量化买回失去 USD 覆盖的 short Put（BTC 本位不变量 + 复审 R8）。
 
     Put 是「用 K 的 USD 买回币」的承诺；USD 被强平用掉后，这部分 Put 在币本位下
     亏损 (K−S)/S 无界。按 uncovered_put_contracts 的口径（USD 先覆盖高行权价）从
-    最低行权价开始买回超额张数，可部分买回。
+    最低行权价开始买回超额张数；买回量按期权网格步长向上取整（不超过已有短仓的可执行步长上限），
+    消除规划器向下取整造成的覆盖缺口与整轮重复拒绝。
     """
     spec = wcfg.perp_spec or get_perp_spec(PERP_INSTRUMENT)
-    excess = uncovered_put_contracts(st.shorts, st.perp_contracts, spec)
-    if excess <= 1e-9:
+    if uncovered_put_contracts(st.shorts, st.perp_contracts, spec) <= QTY_EPS:
         return
     puts = sorted((s for s in st.shorts if s.option_type == "P"), key=lambda s: float(s.quote.strike))
     for leg in puts:
-        if excess <= 1e-9:
+        excess = uncovered_put_contracts(st.shorts, st.perp_contracts, spec)
+        if excess <= QTY_EPS:
             break
-        qty = min(leg.contracts, excess)
+        if option_step > 0:
+            max_buyable = quantize_down_to_step(leg.contracts, option_step)
+            if max_buyable < option_step - QTY_EPS:
+                continue
+            steps_needed = max(math.ceil((min(max_buyable, excess) - QTY_EPS) / option_step), 1)
+            qty = min(max_buyable, round(steps_needed * option_step, 8))
+        else:
+            qty = min(leg.contracts, excess)
+        if qty <= QTY_EPS:
+            continue
         price = _symbol_price_btc(leg.quote.raw_symbol, snap, spot, date)
         cost = price * qty
         reason = f"USD 缩减后买回失覆盖 Put {leg.quote.raw_symbol}"
         st.premium.force_debit(cost, reason, ds)
-        remaining = leg.contracts - qty
-        if remaining <= 1e-9:
+        remaining = round(leg.contracts - qty, 8)
+        if remaining <= QTY_EPS:
             _remove_leg(st, leg)
             remaining = 0.0
         else:
@@ -400,7 +448,6 @@ def _buy_back_uncovered_puts(st: WheelState, snap, spot, date, ds, wcfg, actions
             metadata={"risk_control": "force_reduce_margin", "option_type": "P", "tenor": leg.tenor},
         ))
         logs.append(f"{reason} ×{qty:.2f}（USD 覆盖不足）")
-        excess -= qty
     sync_phase(st)
 
 
@@ -430,13 +477,9 @@ def _force_reduce_perp(
     extra_longs: list[tuple[OptionQuote, float]] | None,
     mm_pct: float,
     mm_limit: float,
+    option_step: float = 0.1,
 ) -> tuple[list[StrategyAction], list[str]]:
-    """买回短腿已无法降压、压力损失仍超紧急线 → 把 perp 向 0 缩减至恰好不超线。
-
-    BTC 本位下 perp 是空头（= 持有的 USD）：缩减即「提前用 USD 买回币」，lot 按
-    USD FIFO 消耗。按二分找「保留比例上限」，只平超出部分；全平时关闭所有 lot。
-    旧设计（多头 perp）同一路径即止损，两种符号共用。
-    """
+    """买回短腿已无法降压、压力损失仍超紧急线 → 把 perp 向 0 缩减至整数张且不失不可买回残差覆盖（复审 R8）。"""
     spec = wcfg.perp_spec or get_perp_spec(PERP_INSTRUMENT)
     original = st.perp_contracts
 
@@ -451,8 +494,26 @@ def _force_reduce_perp(
             st.perp_contracts = original
         return pct
 
+    # 若已有短 Put 含小于最小期权步长的不可买回零股残差，保留其所需最小整数空永续覆盖（复审 R8）。
+    min_usd_floor = 0.0
+    if original < 0 and not getattr(wcfg, "allow_naked_puts", False) and option_step > 0:
+        for s in st.shorts:
+            if s.option_type != "P":
+                continue
+            buyable = quantize_down_to_step(s.contracts, option_step)
+            if buyable < option_step - QTY_EPS:
+                buyable = 0.0
+            min_rem = max(float(s.contracts) - buyable, 0.0)
+            if min_rem > QTY_EPS:
+                min_usd_floor += min_rem * OPTION_CONTRACT_SIZE_BTC * float(s.quote.strike)
+    max_kept_neg = (
+        -float(math.ceil(min_usd_floor / spec.contract_size_usd - 1e-12))
+        if min_usd_floor > QTY_EPS and spec.contract_size_usd > 0
+        else 0.0
+    )
+
     if stress_pct(0.0) > mm_limit:
-        kept = 0.0
+        raw_kept = 0.0
     else:
         lo, hi = 0.0, 1.0
         for _ in range(60):
@@ -461,9 +522,22 @@ def _force_reduce_perp(
                 lo = mid
             else:
                 hi = mid
-        kept = original * lo
+        raw_kept = original * lo
+
+    if raw_kept < 0:
+        kept = float(math.ceil(raw_kept - 1e-9))
+    elif raw_kept > 0:
+        kept = float(math.floor(raw_kept + 1e-9))
+    else:
+        kept = 0.0
+    orig_int = float(round(original))
+    if abs(orig_int - kept) < 1.0 and abs(orig_int) >= 1.0 and stress_pct(original) > mm_limit:
+        kept = orig_int + 1.0 if orig_int < 0 else orig_int - 1.0
+    if original < 0 and not getattr(wcfg, "allow_naked_puts", False):
+        kept = min(kept, max(original, max_kept_neg))
+
     cut = original - kept
-    if abs(cut) <= 1e-9:
+    if abs(round(original) - round(kept)) < 1.0 or abs(cut) <= 1e-9:
         return [], []
     cut_btc = abs(btc_exposure_from_contracts(cut, spot, spec))
     if st.lots and original < 0:

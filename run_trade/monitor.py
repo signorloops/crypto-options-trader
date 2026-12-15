@@ -25,6 +25,7 @@ import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pandas as pd
 
@@ -32,7 +33,10 @@ from execution.live_state import (
     LiveExecutionState,
     StateContentError,
     StateReadError,
+    emergency_journal_path,
+    event_requires_manual_review,
     positions_match,
+    resolve_state_path,
     unacknowledged_emergency_events,
 )
 from execution.strategy_state import strategy_from_dict
@@ -142,6 +146,7 @@ def evaluate_monitor(
     execution_running_seconds: float | None = None,
     quotes: Mapping[str, OptionQuote] | None = None,
     state_error: str = "",
+    state_path: Path | None = None,
 ) -> MonitorReport:
     """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。
 
@@ -185,6 +190,24 @@ def evaluate_monitor(
         report, cfg, mc=mc, equity=equity, spot=spot,
         actual=actual, live_state=live_state, now=now, quotes=quotes,
     )
+    # 复审 R1 / R6：即使 live_state 为 None（主文件与 .bak 均缺失），也按生效状态路径核查独立降风险日志。
+    source_path = resolve_state_path(state_path=state_path, live_state=live_state)
+    if source_path is not None:
+        try:
+            pending_emergency = unacknowledged_emergency_events(source_path)
+        except StateReadError as exc:
+            report.alerts.append(f"独立降风险事件日志不可用: {exc}")
+        else:
+            review_events = [ev for ev in pending_emergency if event_requires_manual_review(ev)]
+            if review_events:
+                report.alerts.append(
+                    f"存在 {len(review_events)} 条未核对的独立降风险事件记录（核对后需运行 --adopt-state）"
+                )
+            elif live_state is None and not state_error and emergency_journal_path(source_path).exists():
+                report.alerts.append(
+                    "主状态文件与 .bak 检查点均缺失，但存在独立降风险事件日志（需核对历史缺口后运行 --adopt-state）"
+                )
+
     if live_state is None:
         if actual and not state_error:
             transient("账户有仓位但无本地实盘状态（需 --adopt-state）")
@@ -192,17 +215,6 @@ def evaluate_monitor(
 
     if live_state.manual_review_required:
         report.alerts.append("降风险通道已触发紧急买回，待人工核对（核对后需运行 --adopt-state 解除）")
-    source_path = getattr(live_state, "_source_path", None)
-    if source_path is not None:
-        try:
-            pending_emergency = unacknowledged_emergency_events(source_path)
-        except StateReadError as exc:
-            report.alerts.append(f"独立降风险事件日志不可用: {exc}")
-        else:
-            if pending_emergency:
-                report.alerts.append(
-                    f"存在 {len(pending_emergency)} 条未核对的独立降风险事件记录（核对后需运行 --adopt-state）"
-                )
     if live_state.status != "confirmed":
         report.alerts.append(f"上次执行状态为 {live_state.status}（{live_state.decision_date}），需人工核对后重跑")
     matched, mismatches = positions_match(

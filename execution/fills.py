@@ -69,13 +69,13 @@ def option_fill_cashflow(fill: dict) -> float | None:
     action = fill.get("action")
     if not isinstance(action, str) or action.lower() not in _VALID_FILL_ACTIONS:
         raise ValueError(f"期权成交缺少或非法方向 action={action!r}: {instrument}")
-    raw_qty = fill.get("filled_amount", 0.0)
-    raw_px = fill.get("average_price", 0.0)
+    if "filled_amount" not in fill:
+        raise ValueError(f"期权成交缺少 filled_amount: {instrument}")
+    if "average_price" not in fill:
+        raise ValueError(f"期权成交缺少 average_price: {instrument}")
+    raw_qty = fill["filled_amount"]
+    raw_px = fill["average_price"]
     raw_fee = fill.get("fee", 0.0)
-    if raw_qty is None:
-        raw_qty = 0.0
-    if raw_px is None:
-        raw_px = 0.0
     if raw_fee is None:
         raw_fee = 0.0
     if not _is_finite_number(raw_qty) or float(raw_qty) < 0:

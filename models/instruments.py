@@ -26,12 +26,14 @@ def delta_in_steps(delta: float, step: float) -> int:
 
 
 def reaches_threshold(delta: float, threshold: float) -> bool:
-    """差额是否达到调仓/失配阈值（审计 B-04）。
+    """差额是否达到「触发调仓 / 对账判失配」阈值（审计 B-04 + 复审 R11）。
 
-    - ``threshold > 0``：用整数档比较（``delta_in_steps(delta, threshold) >= 1``），
-      避免 ``0.09999999999999998 < 0.1`` 跳过一整档；
-    - ``threshold <= 0``（含配置允许的 0）：完全相等（``abs(delta) <= QTY_EPS``）判匹配/不触发，
-      任何非零差额均判达到阈值。
+    明确区分三个层级（保留绝对数值容差 ``QTY_EPS = 1e-9``）：
+    - ``abs(delta) <= QTY_EPS``（如完全相等或 ``1e-10`` 浮点噪声）：恒判匹配 / 不触发；
+    - ``threshold > 0``：按整数档比较（``delta_in_steps(delta, threshold) >= 1``），
+      吸收 ``0.09999999999999998`` 等 IEEE-754 残差而不跳过一整档；
+    - ``threshold <= 0``（含配置允许的 ``0``）：``abs(delta) > QTY_EPS`` 的非零残差判失配 / 触发调仓规划，
+      但最终是否实际产出订单仍取决于按合约步长向下量化后是否达到交易所 ``min_trade_amount``（及名义门槛）。
     """
     mag = abs(float(delta))
     if mag <= QTY_EPS:

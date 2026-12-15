@@ -20,7 +20,13 @@ from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import portfolio_risk_btc
 from deribit.rest import DeribitRest
-from execution.live_state import LiveExecutionState, unacknowledged_emergency_events
+from execution.live_state import (
+    LiveExecutionState,
+    emergency_journal_path,
+    event_requires_manual_review,
+    resolve_state_path,
+    unacknowledged_emergency_events,
+)
 from execution.lock import live_execution_lock
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
@@ -40,15 +46,18 @@ def show_status(cfg: dict | None = None) -> None:
     # 实盘部署的主数据源是 execution_state.json（含真实成交/持仓/committed
     # 策略），离线研究 journal 只在无实盘状态时作回退（P2-28）。
     live_state = LiveExecutionState.load()
+    source_path = resolve_state_path(live_state=live_state)
     if live_state is not None:
         logger.info(f"实盘状态: {live_state.status} ({live_state.updated_at})")
         logger.info(f"阶段: {live_state.phase}")
         logger.info(f"regime: {live_state.regime}")
         if live_state.manual_review_required:
             logger.warning("待人工核对: 是（降风险通道已触发紧急买回，核对后需运行 --adopt-state 解除）")
-        source_path = getattr(live_state, "_source_path", None)
         if source_path is not None:
-            pending_emergency = unacknowledged_emergency_events(source_path)
+            pending_emergency = [
+                ev for ev in unacknowledged_emergency_events(source_path)
+                if event_requires_manual_review(ev)
+            ]
             if pending_emergency:
                 logger.warning(f"独立降风险事件待核对: {len(pending_emergency)} 条（核对后需运行 --adopt-state）")
         if live_state.status == "partial":
@@ -72,6 +81,19 @@ def show_status(cfg: dict | None = None) -> None:
                 else:
                     side = "卖" if qty < 0 else "买"
                     logger.info(f"  {side} {abs(qty):.1f} 张 {sym}")
+        return
+
+    # 复审 R1：无主文件与 .bak 但存在独立降风险日志时显式告警待核对状态与历史检查点缺口。
+    if source_path is not None and emergency_journal_path(source_path).exists():
+        pending_emergency = [
+            ev for ev in unacknowledged_emergency_events(source_path)
+            if event_requires_manual_review(ev)
+        ]
+        logger.warning(
+            "未找到实盘主状态文件与 .bak 检查点，但检测到独立降风险事件日志（待核对 %d 条）；"
+            "请核对账户持仓与历史缺口后运行 --adopt-state",
+            len(pending_emergency),
+        )
         return
 
     if not WHEEL_JOURNAL_PATH.exists():
@@ -125,6 +147,16 @@ def show_account(cfg: dict) -> None:
         logger.info(f"  mm_pct: {mm / equity:.2%} (维持保证金 / 权益)")
 
     live_state = LiveExecutionState.load()
+    account_source_path = resolve_state_path(live_state=live_state)
+    if live_state is None and account_source_path is not None and emergency_journal_path(account_source_path).exists():
+        pending_em = [
+            ev for ev in unacknowledged_emergency_events(account_source_path)
+            if event_requires_manual_review(ev)
+        ]
+        logger.warning(
+            "未找到实盘主状态检查点，但存在独立降风险事件日志（待核对 %d 条，需运行 --adopt-state）",
+            len(pending_em),
+        )
     if live_state is not None:
         last_pos = live_state.desired_positions
     elif WHEEL_JOURNAL_PATH.exists():

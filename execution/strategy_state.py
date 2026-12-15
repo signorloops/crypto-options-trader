@@ -16,7 +16,14 @@ from typing import Any
 
 from execution.fills import option_fill_cashflow
 from models.instruments import PERP_COL
-from models.option_math import coerce_utc, dte_at, expiry_date, is_settled, parse_option_symbol
+from models.option_math import (
+    coerce_utc,
+    dte_at,
+    expiry_date,
+    is_settled,
+    normalize_expiry,
+    parse_option_symbol,
+)
 from models.symbols import OptionQuote
 from strategy.lots import (
     UsdLot,
@@ -154,13 +161,40 @@ def quote_from_dict(payload: dict[str, Any]) -> OptionQuote:
     underlying = _require_str(payload["underlying"], "quote.underlying", non_empty=True)
     expiry_str = _require_str(payload["expiry_str"], "quote.expiry_str", non_empty=True)
     try:
-        expiry_date(expiry_str)
+        norm_expiry = normalize_expiry(expiry_str)
+        exp_date = expiry_date(norm_expiry)
     except ValueError as exc:
         raise ValueError(f"quote.expiry_str 日期非法: {expiry_str!r}") from exc
     strike = _require_finite_float(payload["strike"], "quote.strike", positive=True)
     option_type = _require_str(payload["option_type"], "quote.option_type", non_empty=True)
     if option_type not in _VALID_OPTION_TYPES:
         raise ValueError(f"quote.option_type 必须为 C / P，实际 {option_type!r}")
+    expiration_timestamp = _dt_from_iso(payload.get("expiration_timestamp"), "quote.expiration_timestamp")
+    if expiration_timestamp is not None and coerce_utc(expiration_timestamp).date() != exp_date:
+        raise ValueError(
+            f"quote.expiration_timestamp ({expiration_timestamp.isoformat()}) 与 quote.expiry_str ({expiry_str}) 日期矛盾"
+        )
+    # 复审 R5：对可解析合约名，强制核对标的、规范化到期日、行权价与期权类型，短腿与保护翼共用校验
+    parsed = parse_option_symbol(raw_symbol.strip())
+    if parsed is not None:
+        parsed_norm_expiry = normalize_expiry(parsed.expiry_str)
+        expiry_date(parsed_norm_expiry)
+        if parsed.underlying.upper() != underlying.strip().upper():
+            raise ValueError(
+                f"quote.underlying ({underlying!r}) 与合约名 {raw_symbol!r} 标的 ({parsed.underlying!r}) 不一致"
+            )
+        if parsed_norm_expiry != norm_expiry:
+            raise ValueError(
+                f"quote.expiry_str ({norm_expiry!r}) 与合约名 {raw_symbol!r} 到期日 ({parsed_norm_expiry!r}) 不一致"
+            )
+        if not math.isclose(parsed.strike, strike, rel_tol=0.0, abs_tol=1e-6):
+            raise ValueError(
+                f"quote.strike ({strike!r}) 与合约名 {raw_symbol!r} 行权价 ({parsed.strike!r}) 不一致"
+            )
+        if parsed.option_type != option_type:
+            raise ValueError(
+                f"quote.option_type ({option_type!r}) 与合约名 {raw_symbol!r} 类型 ({parsed.option_type!r}) 不一致"
+            )
     return OptionQuote(
         raw_symbol=raw_symbol,
         underlying=underlying,
@@ -184,7 +218,7 @@ def quote_from_dict(payload: dict[str, Any]) -> OptionQuote:
         volume=_optional_finite_float(payload.get("volume"), "quote.volume", min_value=0.0),
         open_interest=_optional_finite_float(payload.get("open_interest"), "quote.open_interest", min_value=0.0),
         timestamp=_dt_from_iso(payload.get("timestamp"), "quote.timestamp"),
-        expiration_timestamp=_dt_from_iso(payload.get("expiration_timestamp"), "quote.expiration_timestamp"),
+        expiration_timestamp=expiration_timestamp,
     )
 
 

@@ -13,18 +13,24 @@ import pandas as pd
 
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
-from execution.fills import option_fill_cashflow
+from execution.fills import option_fill_cashflow, validate_fill_record
 from execution.live_state import (
     LiveExecutionState,
     StateContentError,
+    StateReadError,
     acknowledge_emergency_events,
     append_emergency_event,
+    default_state_path,
+    emergency_journal_path,
+    json_safe_evidence,
     positions_match,
+    resolve_state_path,
     unacknowledged_emergency_events,
 )
-from execution.strategy_state import strategy_from_dict
+from execution.strategy_state import apply_fills_to_premium, strategy_from_dict, strategy_to_dict
 from models.instruments import PERP_COL
 from models.perp import get_perp_symbol
+from strategy.premium_pool import PremiumPool
 from strategy.tail_engine.state import _merge_wings
 from strategy.wheel import wheel_positions
 
@@ -231,26 +237,102 @@ def persist_emergency_fills(
     require_review = bool(incoming) or not outcome.startswith("aborted")
     now_iso = datetime.now(UTC).isoformat()
     record = {**audit, "at": now_iso}
+
+    # 复审 R3：先独立校验/估算 incoming 现金流，把「必须人工核对锁的持久化」与「成交现金流估值」彻底解耦；
+    # 估值失败时保留原始成交证据与待核对锁，绝不因异常丢失核对标志或写坏状态文件。
+    fill_problems: list[str] = []
+    for idx, item in enumerate(incoming):
+        fill_problems.extend(validate_fill_record(item, idx))
+    valuation_error: str | None = "; ".join(fill_problems) if fill_problems else None
+    incoming_cashflow: float | None = None
+    if valuation_error is None:
+        try:
+            incoming_cashflow = _option_cashflow(incoming)
+        except (ValueError, TypeError) as exc:
+            valuation_error = str(exc)
+
     try:
         previous = LiveExecutionState.load()
     except StateContentError as exc:
+        if valuation_error is not None:
+            event = {
+                "version": 1,
+                "kind": str(audit.get("kind") or "emergency_reduce"),
+                "at": now_iso,
+                "decision_date": decision_date,
+                "state_path": str(exc.path),
+                "state_problems": list(exc.problems),
+                "fills": [],
+                "raw_fills": json_safe_evidence(incoming),
+                "valuation_error": valuation_error,
+                "option_cashflow_btc": None,
+                "audit": dict(audit),
+                "manual_review_required": True,
+            }
+        else:
+            event = {
+                "version": 1,
+                "kind": str(audit.get("kind") or "emergency_reduce"),
+                "at": now_iso,
+                "decision_date": decision_date,
+                "state_path": str(exc.path),
+                "state_problems": list(exc.problems),
+                "fills": incoming,
+                "option_cashflow_btc": float(incoming_cashflow or 0.0),
+                "audit": dict(audit),
+                "manual_review_required": require_review,
+            }
+        journal = append_emergency_event(event, state_path=exc.path)
+        logger.warning(
+            "本地状态内容非法，降风险事件已另存至独立追加日志 %s（成交 %d 笔%s）；原状态文件与 .bak 保持不变",
+            journal,
+            len(incoming),
+            f"，估值异常: {valuation_error}" if valuation_error else "",
+        )
+        return
+
+    if valuation_error is not None:
+        target_path = resolve_state_path(live_state=previous) or default_state_path()
+        safe_raw = json_safe_evidence(incoming)
         event = {
             "version": 1,
             "kind": str(audit.get("kind") or "emergency_reduce"),
             "at": now_iso,
             "decision_date": decision_date,
-            "state_path": str(exc.path),
-            "state_problems": list(exc.problems),
-            "fills": incoming,
-            "option_cashflow_btc": _option_cashflow(incoming),
+            "state_path": str(target_path),
+            "fills": [],
+            "raw_fills": safe_raw,
+            "valuation_error": valuation_error,
+            "option_cashflow_btc": None,
             "audit": dict(audit),
-            "manual_review_required": require_review,
+            "manual_review_required": True,
         }
-        journal = append_emergency_event(event, state_path=exc.path)
-        logger.warning(
-            "本地状态内容非法，降风险事件已另存至独立追加日志 %s（成交 %d 笔）；原状态文件与 .bak 保持不变",
-            journal,
+        journal = append_emergency_event(event, state_path=target_path)
+        err_record = {**record, "valuation_error": valuation_error, "raw_fills": safe_raw}
+        if previous is None:
+            state = LiveExecutionState(
+                decision_date=decision_date,
+                status="partial",
+                fills=[],
+                gross_option_cashflow_btc=0.0,
+                phase="emergency_reduce",
+                config_hash=audit.get("config_hash", ""),
+                audit_log=[err_record],
+                manual_review_required=True,
+            )
+        else:
+            state = replace(
+                previous,
+                audit_log=[*previous.audit_log, err_record],
+                config_hash=audit.get("config_hash", previous.config_hash),
+                manual_review_required=True,
+            )
+        state.save()
+        logger.error(
+            "降风险通道成交估值失败（%s）：已持久化待人工核对锁，并将 %d 笔原始成交证据写入 %s",
+            valuation_error,
             len(incoming),
+            journal,
         )
         return
 
@@ -335,19 +417,45 @@ def adopt_live_state(cfg: dict) -> int:
     # adopt 不会把未落盘运行做过的币/USD 转换再做一遍）；收敛不了才清空，下一次运行
     # 由 strategy_from_positions 冷启动重建。premium 池在 commit 时从全量 fills 重建。
     previous = LiveExecutionState.load()
-    state_path = getattr(previous, "_source_path", None) if previous is not None else None
+    # 复审 R1：即使主文件与 .bak 均缺失（previous is None），也直接按生效状态路径查找独立降风险日志。
+    state_path = resolve_state_path(live_state=previous)
+    journal_exists = state_path is not None and emergency_journal_path(state_path).exists()
     pending_emergency = unacknowledged_emergency_events(state_path) if state_path is not None else []
-    recovered_fills: list[dict] = []
     for event in pending_emergency:
-        event_fills = event.get("fills")
-        if isinstance(event_fills, list):
-            recovered_fills.extend(item for item in event_fills if isinstance(item, dict))
+        if event.get("valuation_error"):
+            raise StateReadError(
+                f"独立降风险日志存在估值失败的原始成交（{event['valuation_error']}），"
+                "请先人工核实修复成交价格后再运行 --adopt-state"
+            )
+    raw_recovered_fills: list[dict] = []
+    for event in pending_emergency:
+        raw_recovered_fills.extend(event["fills"])
+
+    checkpoint_gap = previous is None and journal_exists
+    if checkpoint_gap:
+        logger.warning(
+            "未找到主状态文件与 .bak 检查点，正从独立降风险日志恢复 %d 笔待核对成交（请人工核对此前历史缺口）",
+            len(raw_recovered_fills),
+        )
+
+    # 复审 R7：采纳前先合并并去重独立日志成交，按腿收敛与最终落盘共用同一份全量成交。
+    existing_fills = list(previous.fills) if previous else []
+    new_recovered_fills = _new_unique_fills(existing_fills, raw_recovered_fills)
+    merged_fills = existing_fills + new_recovered_fills
+    prev_cashflow = previous.gross_option_cashflow_btc if previous else 0.0
+    merged_cashflow = prev_cashflow + _option_cashflow(new_recovered_fills)
+    effective_previous = (
+        replace(previous, fills=merged_fills, gross_option_cashflow_btc=merged_cashflow)
+        if previous is not None
+        else None
+    )
+
     commit = False
     strategy: dict | None = None
     audit: dict | None = None
-    if previous is not None and previous.strategy:
+    if effective_previous is not None and effective_previous.strategy:
         consistent, mismatches = strategy_book_matches(
-            previous.strategy,
+            effective_previous.strategy,
             actual,
             valuation_date=date,
             option_tolerance=float(cfg["execution"].get("rebalance_threshold", 0.1)),
@@ -355,7 +463,7 @@ def adopt_live_state(cfg: dict) -> int:
         if not consistent:
             commit = True
             try:
-                strategy, audit = _converge_for_adopt(cfg, previous, actual, rebalancer, date, now)
+                strategy, audit = _converge_for_adopt(cfg, effective_previous, actual, rebalancer, date, now)
             except Exception as exc:
                 logger.warning(
                     f"committed strategy 与交易所仓位不一致且无法按腿收敛（{exc}），已清空，"
@@ -368,27 +476,46 @@ def adopt_live_state(cfg: dict) -> int:
                     "committed strategy 与交易所仓位不一致，已按交易所仓位收敛并保留策略字段"
                     f"（{describe(audit)}）: " + "; ".join(mismatches)
                 )
-    had_review_flag = bool(previous and previous.manual_review_required) or bool(pending_emergency)
-    adopt_audit = (
-        {**audit, "kind": "adopt_converge"}
-        if audit
-        else (
-            {
-                "kind": "adopt_manual_review_cleared",
-                "recovered_emergency_events": len(pending_emergency),
-                "recovered_fills": len(recovered_fills),
-            }
-            if had_review_flag
-            else None
-        )
-    )
+        else:
+            # 复审 R7：仓位一致时也要核对策略权利金池与合并后全量成交是否一致（覆盖紧急买回支出）。
+            st_cur, wings_cur = strategy_from_dict(effective_previous.strategy)
+            rebuilt_pool = PremiumPool()
+            apply_fills_to_premium(rebuilt_pool, merged_fills, date=date)
+            pool_drifted = (
+                abs(st_cur.premium.balance_btc - rebuilt_pool.balance_btc) > 1e-9
+                or abs(st_cur.premium.total_earned_btc - rebuilt_pool.total_earned_btc) > 1e-9
+                or abs(st_cur.premium.total_spent_btc - rebuilt_pool.total_spent_btc) > 1e-9
+                or len(st_cur.premium.ledger) != len(rebuilt_pool.ledger)
+            )
+            if pool_drifted:
+                st_cur.premium = rebuilt_pool
+                strategy = strategy_to_dict(st_cur, wings_cur)
+                commit = True
+
+    had_review_flag = bool(previous and previous.manual_review_required) or bool(pending_emergency) or checkpoint_gap
+    if audit:
+        adopt_audit: dict | None = {
+            **audit,
+            "kind": "adopt_converge",
+            **({"checkpoint_gap": True} if checkpoint_gap else {}),
+        }
+    elif had_review_flag:
+        adopt_audit = {
+            "kind": "adopt_manual_review_cleared",
+            "recovered_emergency_events": len(pending_emergency),
+            "recovered_fills": len(new_recovered_fills),
+            **({"checkpoint_gap": True} if checkpoint_gap else {}),
+        }
+    else:
+        adopt_audit = None
+
     _persist_live_state(
         decision_date=date,
         status="confirmed",
         desired=actual,
         actual=actual,
         order_ids=[],
-        fills=recovered_fills,
+        fills=new_recovered_fills,
         phase="adopted",
         regime="normal",
         strategy=strategy,
@@ -397,6 +524,10 @@ def adopt_live_state(cfg: dict) -> int:
         manual_review_required=False,
     )
     if state_path is not None and pending_emergency:
+        # 复审 R6：写后回读核对成功才向独立降风险日志追加确认记录。
+        verified = LiveExecutionState.load()
+        if verified is None or verified.manual_review_required:
+            raise StateReadError("采纳写入后回读校验失败，拒绝确认独立降风险日志")
         acknowledge_emergency_events(state_path=state_path, decision_date=date, note="adopt_live_state")
     logger.info(f"已采纳交易所实际持仓，共 {len(actual)} 个非零仓位")
     return 0

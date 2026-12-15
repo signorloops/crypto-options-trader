@@ -6,7 +6,7 @@
   覆盖零成交、部分成交、坏记账字段下原两份文件不变且事件可恢复。
 - B-03: load 内容校验补齐嵌套损坏（日期、成交方向、数量/价格/费用有限性、ledger 元素、
   腿字段、旧版显式迁移与非法版本拒绝）。
-- B-04: 一档差额用整数档比较（0.0999... 不跳过一档）、阈值为 0 时完全相等非空仓位判匹配、
+- B-04: 一档差额用整数档比较（0.0999... 不跳过一档）、阈值为 0 时区分 QTY_EPS 数值容差、触发失配与达到最小可执行量产单、
   保护腿向下量化后重建实际可达组合再校验覆盖与压力。
 """
 
@@ -847,7 +847,7 @@ class AuditB04IntegerStepAndPostQuantizationTest(unittest.TestCase):
         self.assertEqual(plan_no_a.orders, [])
 
     def test_zero_threshold_matches_equal_nonempty_positions_and_flags_any_diff(self) -> None:
-        """rebalance_threshold=0（schema 允许）时：完全相等的非空仓位必须判匹配，任意非零差判失配/下单。"""
+        """rebalance_threshold=0（schema 允许）时：QTY_EPS（1e-9）内判匹配，超过 QTY_EPS 触发失配/调仓规划，达到最小步长（0.1）才实际产单（复审 R11）。"""
         matched, mismatches = positions_match(
             {SHORT_PUT_1: -1.0, TAIL_PUT: 0.5},
             {SHORT_PUT_1: -1.0, TAIL_PUT: 0.5},
@@ -855,6 +855,15 @@ class AuditB04IntegerStepAndPostQuantizationTest(unittest.TestCase):
             option_tolerance=0.0,
         )
         self.assertTrue(matched, mismatches)
+
+        # 绝对容差 QTY_EPS（1e-9）内的浮点噪声（如 1e-10）仍判匹配
+        matched_eps, _ = positions_match(
+            {SHORT_PUT_1: -1.0},
+            {SHORT_PUT_1: -1.0 - 1e-10},
+            valuation_date=D1,
+            option_tolerance=0.0,
+        )
+        self.assertTrue(matched_eps)
 
         # 已到期合约在 0 阈值且交易所为空仓时同样判匹配
         matched_exp, _ = positions_match(
@@ -865,7 +874,7 @@ class AuditB04IntegerStepAndPostQuantizationTest(unittest.TestCase):
         )
         self.assertTrue(matched_exp)
 
-        # 任意非零差额在 0 阈值下判失配
+        # 超过 QTY_EPS 但小于最小步长 0.1 的差额（-1.0 → -1.05）：对账判失配并触发调仓规划，但因未达最小可执行量 0.1 不产出订单
         matched_diff, _ = positions_match(
             {SHORT_PUT_1: -1.0},
             {SHORT_PUT_1: -1.05},
@@ -874,10 +883,10 @@ class AuditB04IntegerStepAndPostQuantizationTest(unittest.TestCase):
         )
         self.assertFalse(matched_diff)
 
-        # planner 在 0 阈值下：相等非空仓位不产单，差 0.1 产单
         rest = FakeDeribitRest(positions=[{"instrument_name": SHORT_PUT_1, "size": -1.0}])
         reb = make_rebalancer(rest, dry_run=True, min_order_value=0.0, rebalance_threshold=0.0)
         self.assertEqual(reb.plan_rebalance({SHORT_PUT_1: -1.0}).orders, [])
+        self.assertEqual(reb.plan_rebalance({SHORT_PUT_1: -1.05}).orders, [])
         plan_move = reb.plan_rebalance({SHORT_PUT_1: -1.1})
         self.assertEqual([(o.instrument, o.action, round(o.amount, 6)) for o in plan_move.orders], [(SHORT_PUT_1, "sell", 0.1)])
 

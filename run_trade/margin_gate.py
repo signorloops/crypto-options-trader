@@ -579,6 +579,38 @@ def _positions_differ(a: Mapping[str, float], b: Mapping[str, float]) -> bool:
     )
 
 
+def _plan_baseline_positions(
+    option_plan: RebalanceResult,
+    perp_plan: Mapping[str, object] | None,
+    fallback_current: Mapping[str, float] | None,
+) -> dict[str, float]:
+    """提取规划器在计算本轮订单时实际观测到的持仓快照（复审 R4）。"""
+    base: dict[str, float] = {
+        sym: float(qty)
+        for sym, qty in option_plan.current_positions.items()
+        if sym != PERP_COL and abs(float(qty)) > QTY_EPS
+    }
+    if perp_plan and "current_contracts" in perp_plan and perp_plan["current_contracts"] is not None:
+        perp_qty = float(perp_plan["current_contracts"])
+    elif fallback_current is not None:
+        perp_qty = float(fallback_current.get(PERP_COL, 0.0))
+    else:
+        perp_qty = 0.0
+    if abs(perp_qty) > QTY_EPS:
+        base[PERP_COL] = perp_qty
+    return base
+
+
+def _position_drift_details(a: Mapping[str, float], b: Mapping[str, float]) -> list[str]:
+    details: list[str] = []
+    for sym in sorted(set(a) | set(b)):
+        qa = float(a.get(sym, 0.0))
+        qb = float(b.get(sym, 0.0))
+        if abs(qa - qb) > QTY_EPS:
+            details.append(f"{sym}: 决策快照={qa:+g}, 规划快照={qb:+g}")
+    return details
+
+
 def _post_plan_risk_allowed(
     cfg: dict,
     *,
@@ -595,11 +627,18 @@ def _post_plan_risk_allowed(
     spot: float | None = None,
     now: pd.Timestamp | None = None,
 ) -> bool:
-    """规划后按实际可达组合复验覆盖、压力损失与交易所 MM（审计 B-04）。"""
+    """规划后按同一轮规划持仓快照重建实际可达组合，并复验覆盖、压力损失与交易所 MM（审计 B-04 + 复审 R4）。"""
+    plan_current = _plan_baseline_positions(option_plan, perp_plan, current)
+    if current is not None and _positions_differ(current, plan_current):
+        drifts = "；".join(_position_drift_details(current, plan_current))
+        if execute:
+            logger.warning("决策快照与规划快照持仓不一致（%s），停止本轮并拒绝执行", drifts)
+            return False
+        logger.warning("警告：决策快照与规划快照持仓不一致（%s），按规划快照复验", drifts)
+
     if not option_plan.orders and not perp_plan:
         return True
-    base_current = dict(current) if current is not None else dict(option_plan.current_positions)
-    achievable = achievable_positions(base_current, option_plan, perp_plan)
+    achievable = achievable_positions(plan_current, option_plan, perp_plan)
     if not _positions_differ(target, achievable):
         return True
 
@@ -608,7 +647,7 @@ def _post_plan_risk_allowed(
     coverage_problems = post_plan_coverage_problems(
         target=target,
         achievable=achievable,
-        current=base_current,
+        current=plan_current,
         option_plan=option_plan,
         spec=spec,
         now=now_ts,
@@ -627,7 +666,7 @@ def _post_plan_risk_allowed(
         perp=perp,
         summary=summary,
         target=achievable,
-        current=base_current,
+        current=plan_current,
         regime=regime,
         strategy=None,
         spot=spot,
