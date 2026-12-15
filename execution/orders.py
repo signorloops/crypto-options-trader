@@ -43,6 +43,29 @@ class OrderStateUnknown(RuntimeError):
     """
 
 
+def _fill_average_price(order: dict) -> Any:
+    """成交均价原样保留（复审 C3，与 deribit/executor.py::_record_fill 同口径）。
+
+    交易所显式返回 ``average_price: null``（或无法解析的值）时保留 None / 原值，交给
+    ``validate_fill_record`` 判为非法成交、走待人工核对；此前 ``float(x or 0.0)`` 把它
+    归零，0 价成交能通过校验，紧急买回成本被低估。两个键都缺失、或零成交时仍按 0.0（旧行为）。
+    """
+    raw = order.get("average_price", order.get("price", 0.0))
+    if raw is None:
+        try:
+            filled = float(order.get("filled_amount", 0.0) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        # 零成交（撤单前未成交）无均价可言：保持旧行为 0.0，不把干净撤单误判为可疑成交。
+        return None if filled > 0.0 else 0.0
+    if isinstance(raw, bool):
+        return raw
+    try:
+        return float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return raw
+
+
 def _capture_partial_fill(rest, order_id: Any) -> dict | None:
     """撤单成功后取最终订单状态，提取已成交部分量。
 
@@ -57,7 +80,7 @@ def _capture_partial_fill(rest, order_id: Any) -> dict | None:
         "order_id": str(order_id),
         "order_state": str(st.get("order_state", "")),
         "filled_amount": float(st.get("filled_amount", 0.0) or 0.0),
-        "average_price": float(st.get("average_price", st.get("price", 0.0)) or 0.0),
+        "average_price": _fill_average_price(st),
     }
 
 
@@ -83,7 +106,7 @@ def _terminal_failure(order_id: Any, state: str, order: dict) -> Exception:
             "order_id": str(order_id),
             "order_state": str(order.get("order_state", state)),
             "filled_amount": amount,
-            "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
+            "average_price": _fill_average_price(order),
         },
     )
 
@@ -203,7 +226,7 @@ def fills_by_label(
             "order_id": str(order.get("order_id", "")),
             "order_state": str(order.get("order_state", "")),
             "filled_amount": amount,
-            "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
+            "average_price": _fill_average_price(order),
         })
     return fills
 

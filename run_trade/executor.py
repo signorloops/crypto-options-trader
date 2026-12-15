@@ -16,7 +16,7 @@ from config.paths import cache_path_for
 from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
-from execution.fills import validate_fill_record
+from execution.fills import option_fill_cashflow, validate_fill_record
 from execution.live_state import (
     LiveExecutionState,
     StateContentError,
@@ -57,6 +57,7 @@ from run_trade.session import (
     _persist_live_state,
     _prepare_fill_state,
     _prepare_live_context,
+    journal_persist_failure,
     persist_converged_strategy,
     strategy_book_matches,
 )
@@ -677,15 +678,56 @@ def _split_perp_plan(plan: dict | None) -> tuple[dict | None, dict | None]:
     return reduce_plan, increase_plan
 
 
+def _fill_cashflow_is_finite(fill: dict) -> bool:
+    """单笔期权成交的现金流是否可估且有限（复审 N1：各字段有限而乘积溢出为 inf 的回包）。"""
+    try:
+        cashflow = option_fill_cashflow(fill)
+    except (ValueError, TypeError):
+        return False
+    return cashflow is None or math.isfinite(cashflow)
+
+
 def _partition_valid_fills(candidates: list[dict]) -> tuple[list[dict], list[dict]]:
     valid: list[dict] = []
     invalid: list[dict] = []
     for idx, fill in enumerate(candidates):
-        if validate_fill_record(fill, idx):
+        if validate_fill_record(fill, idx) or not _fill_cashflow_is_finite(fill):
             invalid.append(fill)
         else:
             valid.append(fill)
     return valid, invalid
+
+
+def _persist_partial_or_journal(
+    *,
+    all_fills: list[dict],
+    decision_date: str,
+    error: Exception,
+    **persist_kwargs,
+) -> None:
+    """成交后 except 分支的 partial 落盘；save 自检/IO 失败时兜底写独立日志再上抛（复审 N1）。
+
+    此前这里直接调用 _persist_live_state：写前自检一旦拒绝（如合计现金流溢出、proposed_strategy
+    含反序列化器会拒绝的字段），异常在订单已成交后逃出，本轮 fills 一笔都不落盘。
+    """
+    try:
+        _persist_live_state(decision_date=decision_date, **persist_kwargs)
+    except Exception as persist_exc:
+        journal_persist_failure(
+            decision_date=decision_date,
+            kind="execution_persist_failure",
+            raw_fills=all_fills,
+            error=persist_exc,
+            audit={
+                "kind": "execution_persist_failure",
+                "outcome": "persist_failed",
+                "status": str(persist_kwargs.get("status", "")),
+                "phase": str(persist_kwargs.get("phase", "")),
+                "trigger_error": f"{type(error).__name__}: {error}",
+                "config_hash": str(persist_kwargs.get("config_hash", "")),
+            },
+        )
+        raise
 
 
 def _execute_live_target(
@@ -821,7 +863,9 @@ def _execute_live_target(
             if raw_unverified
             else None
         )
-        _persist_live_state(
+        _persist_partial_or_journal(
+            all_fills=fills + unverified_fills,
+            error=exc,
             config_hash=config_hash,
             decision_date=decision_date,
             status="partial",
@@ -881,7 +925,9 @@ def _execute_live_target(
     except Exception as exc:
         valid_fills, invalid_fills = _partition_valid_fills(fills)
         raw_unverified = invalid_fills + unverified_fills
-        _persist_live_state(
+        _persist_partial_or_journal(
+            all_fills=fills + unverified_fills,
+            error=exc,
             config_hash=config_hash,
             decision_date=decision_date,
             status="partial",

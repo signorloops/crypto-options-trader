@@ -937,6 +937,31 @@ python run_trade.py --monitor   # 只读巡检，告警退出码 2
 cron（UTC）：每日 `5 9 * * *` 跑 `--execute --yes-mainnet`，每 15 分钟跑 `--monitor`
 并按非零退出码告警——完整示例见 README「Live safety workflow / 实盘安全流程」。
 
+### 17.6 待人工核对锁与成交证据修复
+
+`manual_review_required=True`，或 `execution_state.emergency.jsonl` 中有未确认事件时，`--execute` 拒绝运行，
+需要人工核对后运行 `--adopt-state` 解除。以下几类“成交证据未入账”的情况，`--adopt-state` 会直接拒绝，
+不会静默清锁。各类情况都要先按交易所成交记录修正成交，再重新采纳：
+
+1. 独立日志事件带 `valuation_error`，来源包括：紧急买回成交数值非法、现金流估值结果非有限（如数量 × 均价溢出），
+   以及主状态写入失败的兜底事件（`persist_error`，`kind` 为 `emergency_reduce` 或 `execution_persist_failure`）。
+   修复方法：编辑该 JSONL 行，把 `raw_fills` 按交易所记录修正后移入 `fills`，删除 `raw_fills` 和 `valuation_error`，
+   再把 `option_cashflow_btc` 设为修正后 fills 的期权现金流合计。现金流按每笔
+   `±数量×均价−|fee|` 计算，买为负、卖为正，永续不计入，与合计的误差须在 1e-9 以内；否则整个日志按损坏处理（fail-closed）。
+2. 主状态 `audit_log` 中最近一次采纳之后的原始成交证据，即 `kind=unverified_fill_evidence` 或带 `valuation_error`
+   的记录，证据放在 `raw_fills` 中。满足以下任一条件即视为已处理：
+   - 修正后的成交（`order_id` 与证据相同）已并入主状态 `fills`，或已按第 1 类方法并入独立日志的 `fills`；
+     如果并入的是主状态 `fills`，需同步修改 `gross_option_cashflow_btc`。
+   - 证据没有 `order_id`，或核实后确认该单未实际成交：在 `audit_log` 末尾追加
+     `{"kind": "unverified_fill_evidence_resolved", "note": "<核实说明>"}`。`note` 不能为空。
+     该记录只核销它之前的证据。
+
+规则实现见 `run_trade/session.py::unresolved_fill_evidence`，回归测试见 `tests/test_options_n1n2.py`。
+
+**旧版本升级**：主状态缺少 `manual_review_required` 键时，如果历史中有紧急执行记录、之后又没有采纳审计，
+升级后会自动加锁（fail-closed）。旧版采纳在仓位一致、策略为空或收敛失败时不写审计，
+因此即使当时已经人工采纳，升级后也可能需要再运行一次 `--adopt-state`。
+
 ---
 
 ## 18. 与 us_equity_trader 的关系
@@ -984,6 +1009,9 @@ cron（UTC）：每日 `5 9 * * *` 跑 `--execute --yes-mainnet`，每 15 分钟
 4. **Wing 双边**：可同时持有 Put+Call wing（§0.14 修复后）。
 5. **Greeks**：Deribit 链缺 Delta 时用 mark IV 和 Black-Scholes 近似。
 6. **实盘**：干跑/实盘由 CLI 决定（`--plan` / `--execute`），`execution.dry_run` 配置值不生效；上线前须 testnet 端到端验证。
+7. **回测口径变更（复审 R8 / C5）**：强制减仓联动量化同样作用于回测。`simulate_wheel_with_tail` 调用的也是
+   `propose_live_day`，因此永续向 0 取整到整张，买回量按 `max(min_contracts, rebalance_threshold)` 网格向上取整。
+   配置数值没有变化，但 R8 之前与之后的历史回测结果，在强制减仓日会有细微差异。
 
 ### 20.2 扩展建议
 

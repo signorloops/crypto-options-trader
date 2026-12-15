@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pandas as pd
 
@@ -104,6 +106,59 @@ def _option_cashflow(fills: list[dict]) -> float:
         for cf in (option_fill_cashflow(fill) for fill in fills)
         if cf is not None
     )
+
+
+def journal_persist_failure(
+    *,
+    decision_date: str,
+    kind: str,
+    raw_fills: list[dict] | None,
+    error: BaseException | str,
+    audit: dict | None = None,
+    live_state: LiveExecutionState | None = None,
+) -> Path:
+    """主状态 ``save()`` 失败时的独立兜底（复审 N1）。
+
+    ``save()`` 的写前自检（复审 R6 / R10）拒绝会写出坏检查点的对象；若此时订单已经成交，
+    直接把异常抛出会让本轮成交证据与待核对锁一并丢失（同日重跑落入冷启动）。这里把
+    **全部** 原始成交写入独立降风险日志（``*.emergency.jsonl``，与坏主文件分支同构）：
+
+    - 有成交：``fills=[]`` + ``raw_fills`` + ``valuation_error``——执行入口按待核对事件拦截，
+      ``--adopt-state`` 与 R3 同口径拒绝，须人工修正成交后再采纳；
+    - 零成交：只记一条待核对事件（``option_cashflow_btc=0.0``）。
+
+    调用方写完后必须把原异常继续上抛。日志本身写失败时异常上抛（fail-closed）。
+    """
+    target = resolve_state_path(live_state=live_state) or default_state_path()
+    safe_raw = json_safe_evidence(list(raw_fills or []))
+    error_text = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else str(error)
+    event: dict = {
+        "version": 1,
+        "kind": kind,
+        "at": datetime.now(UTC).isoformat(),
+        "decision_date": decision_date,
+        "state_path": str(target),
+        "persist_error": error_text,
+        "fills": [],
+        "audit": dict(audit or {}),
+        "manual_review_required": True,
+    }
+    if safe_raw:
+        event.update(
+            raw_fills=safe_raw,
+            valuation_error=f"主状态写入失败，本轮成交未入账: {error_text}",
+            option_cashflow_btc=None,
+        )
+    else:
+        event["option_cashflow_btc"] = 0.0
+    journal = append_emergency_event(event, state_path=target)
+    logger.critical(
+        "主状态写入失败（%s）：已将 %d 笔原始成交与待核对锁写入独立日志 %s，须人工核对后 --adopt-state",
+        error_text,
+        len(safe_raw),
+        journal,
+    )
+    return journal
 
 
 def _prepare_fill_state(
@@ -250,6 +305,12 @@ def persist_emergency_fills(
             incoming_cashflow = _option_cashflow(incoming)
         except (ValueError, TypeError) as exc:
             valuation_error = str(exc)
+        else:
+            # 复审 N1：各字段有限不代表乘积/合计有限（如 1e200 × 1e200 = inf）。非有限现金流
+            # 走估值失败分支（原始证据 + 待核对锁），否则 save() 写前自检会拒绝、什么也不写。
+            if not math.isfinite(incoming_cashflow):
+                valuation_error = f"成交现金流估值结果非有限: {incoming_cashflow!r}"
+                incoming_cashflow = None
 
     try:
         previous = LiveExecutionState.load()
@@ -327,7 +388,12 @@ def persist_emergency_fills(
                 config_hash=audit.get("config_hash", previous.config_hash),
                 manual_review_required=True,
             )
-        state.save()
+        try:
+            state.save()
+        except Exception:
+            # 原始证据与待核对锁已先写入独立日志 journal，主文件写失败不丢锁；照常上抛。
+            logger.critical("估值失败分支主状态写入失败；待核对锁与原始成交已在独立日志 %s", journal)
+            raise
         logger.error(
             "降风险通道成交估值失败（%s）：已持久化待人工核对锁，并将 %d 笔原始成交证据写入 %s",
             valuation_error,
@@ -364,9 +430,22 @@ def persist_emergency_fills(
             config_hash=audit.get("config_hash", previous.config_hash),
             manual_review_required=bool(previous.manual_review_required) or require_review,
         )
+    try:
+        state.save()
+    except Exception as exc:
+        # 复审 N1：写前自检拒绝（如合计现金流溢出）或 IO 失败时，成交已在交易所落地，
+        # 必须把原始成交与待核对锁写入独立日志后再上抛，不能「什么也不写」。
+        journal_persist_failure(
+            decision_date=decision_date,
+            kind=str(audit.get("kind") or "emergency_reduce"),
+            raw_fills=incoming,
+            error=exc,
+            audit=dict(audit),
+            live_state=previous,
+        )
+        raise
     if new_fills:
         logger.warning(f"降风险通道成交已记账：新增 {len(new_fills)} 笔 fills")
-    state.save()
 
 
 def _converge_for_adopt(
@@ -393,6 +472,67 @@ def _converge_for_adopt(
         decision_ts=now,
         market=LazyMarket(cfg, date, spot_hint=index_price),
     )
+
+
+_ADOPT_AUDIT_KINDS = frozenset({"adopt_converge", "adopt_manual_review_cleared"})
+FILL_EVIDENCE_RESOLVED_KIND = "unverified_fill_evidence_resolved"
+
+
+def unresolved_fill_evidence(audit_log: list, fills: list[dict]) -> list[str]:
+    """最近一次采纳之后、尚未并入 fills 的原始成交证据（复审 N2）。
+
+    R10 / R3 把方向矛盾、数值非法、估值失败的成交只写进主状态 ``audit_log``
+    （``kind=unverified_fill_evidence`` 或带 ``valuation_error``，证据在 ``raw_fills``），不进 fills。
+    采纳若直接清锁，这些成交的权利金会永久缺失于 gross 与权利金池（与 R7 同类）。
+
+    一条证据视为已解决，当且仅当：
+    - 其 ``order_id`` 非空，且同 ``order_id`` 的修正成交已在 ``fills``（主文件或独立日志合并后）；或
+    - 其后存在人工明确核销记录 ``{"kind": "unverified_fill_evidence_resolved", "note": "<非空说明>"}``
+      （用于无 order_id、或核实后确认未实际成交的证据）。
+
+    返回未解决证据的描述列表；空列表表示可以采纳。无法解析的证据一律视为未解决（fail-closed）。
+    """
+    entries = list(audit_log or [])
+    start = 0
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, dict) and entry.get("kind") in _ADOPT_AUDIT_KINDS:
+            start = idx + 1
+    known_ids = {
+        str(fill.get("order_id") or "")
+        for fill in fills
+        if isinstance(fill, dict)
+    } - {""}
+    unresolved: list[str] = []
+    for entry in entries[start:]:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") == FILL_EVIDENCE_RESOLVED_KIND:
+            note = entry.get("note")
+            if isinstance(note, str) and note.strip():
+                unresolved = []  # 人工核销：此前全部证据已明确处理
+            continue
+        raw = entry.get("raw_fills")
+        is_evidence = entry.get("kind") == "unverified_fill_evidence" or bool(entry.get("valuation_error"))
+        if not raw and not is_evidence:
+            continue
+        label = str(entry.get("kind") or "?")
+        if not isinstance(raw, list) or not raw:
+            unresolved.append(f"{label}: 原始成交证据缺失或格式非法")
+            continue
+        for item in raw:
+            if not isinstance(item, dict):
+                unresolved.append(f"{label}: 无法解析的成交证据 {item!r}")
+                continue
+            oid = item.get("order_id")
+            oid_str = oid if isinstance(oid, str) else ""
+            if oid_str and oid_str in known_ids:
+                continue
+            unresolved.append(
+                f"{label}: {item.get('instrument', '?')} {item.get('action', item.get('direction', '?'))} "
+                f"amount={item.get('filled_amount')!r} price={item.get('average_price')!r} "
+                f"order_id={oid_str or '<缺失>'}"
+            )
+    return unresolved
 
 
 def adopt_live_state(cfg: dict) -> int:
@@ -444,6 +584,19 @@ def adopt_live_state(cfg: dict) -> int:
     merged_fills = existing_fills + new_recovered_fills
     prev_cashflow = previous.gross_option_cashflow_btc if previous else 0.0
     merged_cashflow = prev_cashflow + _option_cashflow(new_recovered_fills)
+
+    # 复审 N2：与 R3 同口径——主状态 audit_log 中尚未并入 fills 的原始成交证据（R10 的
+    # unverified_fill_evidence、估值失败记录）不得随采纳被静默丢弃。拒绝采纳，须先修正并入。
+    evidence_problems = unresolved_fill_evidence(previous.audit_log if previous else [], merged_fills)
+    if evidence_problems:
+        shown = "; ".join(evidence_problems[:5])
+        more = f"（另有 {len(evidence_problems) - 5} 笔）" if len(evidence_problems) > 5 else ""
+        raise StateReadError(
+            f"主状态存在 {len(evidence_problems)} 笔未并入 fills 的原始成交证据（{shown}{more}）；"
+            "请按交易所成交记录把修正后的成交（同 order_id）并入 fills 并同步 gross_option_cashflow_btc，"
+            f"或在 audit_log 追加 {{\"kind\": \"{FILL_EVIDENCE_RESOLVED_KIND}\", \"note\": \"<核实说明>\"}} "
+            "明确核销后，再运行 --adopt-state"
+        )
     effective_previous = (
         replace(previous, fills=merged_fills, gross_option_cashflow_btc=merged_cashflow)
         if previous is not None
