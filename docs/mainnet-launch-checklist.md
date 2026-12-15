@@ -22,7 +22,7 @@
 | 1.2 | CI 全绿 | 上线提交在 GitHub Actions 的 `test`（含 wheel smoke）和 `tla` 两个 job 都通过 | ❌ 本地 master 未 push，§0.25 之后的提交从没在 CI 跑过 |
 | 1.3 | TLA+ 模型实跑 | `specs/tla/run_tlc.sh` 在真实 JDK 上 32/32 符合期望 | ❌ 本机没有 JDK，只用 mock 验证过退出码逻辑（§0.25）|
 | 1.4 | 真实数据回测 | 用真实 Tardis 期权链 bundle（manifest 里 `data_provenance: tardis`）跑严格交割价（`allow_delivery_price_proxy: false`）walk-forward，复核 `docs/param-sensitivity-analysis.md` 的参数区间 | ❌ 所有收益和参数区间结论都来自合成数据（smoke），不是收益证据 |
-| 1.5 | testnet 无人值守连跑 | launchd 每日 `--execute` 加每 15 分钟 `--monitor`，连续运行足够长且没有人工干预。建议至少 3 周，覆盖 ≥ 2 次周五周权交割、≥ 1 次 volatile 日权、≥ 1 次 partial 次日自动收敛 | ❌ 每日连跑 2026-12-14 才开始 |
+| 1.5 | testnet 无人值守连跑 | launchd 每日 `--execute` 加每 15 分钟 `--monitor`，连续运行足够长且没有人工干预。建议至少 3 周，覆盖 ≥ 2 次周五周权交割、≥ 1 次 volatile 日权、≥ 1 次 partial 次日自动收敛（`--status` 的 `audit_log` 有 `auto_converge` 记录） | ❌ 每日连跑 2026-12-14 才开始；partial 次日自动收敛路径 2026-12-15 才实现（深度审查 P1-1，分支 `fix-partial-convergence`），真实 testnet 尚未触发过 |
 | 1.6 | 关键路径已在真实 testnet 跑过 | 下单顺序与降风险屏障 ✅（§0.24）；真实部分成交 → 超时撤单 → partial ✅（§0.26）；OTM 跨日交割 ✅（§0.24）；**ITM 交割后的币 ⇄ USD 轮转（Perp 调整）跨日路径** ❌；**strict 紧急减仓（压力损失超 `emergency_reduce_limit` 后强制买回）** ❌（交接文档中没有真实 testnet 触发记录）；`--adopt-state` 崩溃恢复：模拟交易所已覆盖，真实 testnet 未完整演练 | 部分满足 |
 | 1.7 | 已知未关闭项逐条处置 | 下列每条要么修复，要么在 §8 签字接受：A6 sizing 层与交易所粒度统一（另一半）；A10–A13（低优先审计项）；`LATE_LANDING` 客户端无法消除，只能靠轮末挂单检查和 `--monitor`；`--monitor` 只告警、不自动减仓；导入的 `--delivery-csv` / `--funding-csv` 无法判定来源 | ❌ 待处置 |
 | 1.8 | 应急停机能力 | 项目**没有**一键全撤或停机命令。要么补一个命令（如按 `execution.order_label_prefix` 撤单），要么把 §6 的人工流程在 testnet 上演练并计时 | ❌ 缺口 |
@@ -31,7 +31,7 @@
 
 ## 2. 资金
 
-- [ ] **专用子账户**：mainnet 使用独立的 Deribit 子账户，里面只放本策略的资金和仓位。策略遇到无法表示的仓位（多头 perp、同向多条多头期权、期权链里找不到的合约）会直接拒绝执行，和其他持仓混用会导致 fail-closed 停摆，或者让 `--adopt-state` 清空策略状态。
+- [ ] **专用子账户**：mainnet 使用独立的 Deribit 子账户，里面只放本策略的资金和仓位。策略遇到无法表示的仓位（多头 perp、同向多条多头期权、期权链里找不到的合约）会直接拒绝执行，和其他持仓混用会导致 fail-closed 停摆，或者让 `--adopt-state` 收敛失败、退回清空策略状态。
 - [ ] **起始仓位为空**：上线前子账户内期权、perp 仓位和挂单都为 0。如果不为空，必须先 `--adopt-state`，再用 `--plan` 审阅。
 - [ ] **计价口径确认**：策略按 BTC 本位记账，权益以 BTC 计。Call 由持有的币覆盖，Put 由持有的 USD（空 perp）覆盖。运营者要理解：USD 计价的净值会随币价波动，`docs/param-sensitivity-analysis.md` 里的收益是 BTC 计价。
 - [ ] **首阶段资金额度**：取能完全承受归零的金额，同时满足最小可交易粒度。
@@ -100,11 +100,11 @@
   - `--execute` 持锁超过 30 分钟。
 - [ ] **webhook 实测送达**：在 mainnet 配置目录里配置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。上线前要实际制造一次告警并确认收到，比如在 testnet 配置下让当天决策缺失。token 不入库、不进日志（日志里只有脱敏后的 host）。
 - [ ] **双通道**：webhook 发送失败只会记日志，所以调度器还要按 `--monitor` 的非零退出码另走一条告警通道，例如包装脚本发邮件或推送。
-- [ ] **每日执行结果告警**：`--execute` 退出码非 0 时告警，不能只依赖下一次 `--monitor` 发现。
+- [ ] **每日执行结果告警**：`--execute` 退出码非 0 时告警，不能只依赖下一次 `--monitor` 发现。`scripts/run_testnet_daily.sh` 会在非零退出后同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒），告警应以最后一次的结果为准，同时保留每次尝试的日志。
 - [ ] **监控本身的心跳**：如果 `--monitor` 自己停了（主机休眠、launchd 失效、Python 环境损坏），现在没有任何机制会发现。需要外部心跳，即「定期没收到就报警」的机制。**当前未实现，属于缺口。**
 - [ ] **日志**：`--execute` / `--monitor` 的输出与 `live.log` 都按 mainnet 输出目录落盘，并配置轮转和磁盘告警。
 - [ ] **值守安排**：指定告警接收人和确认时限（例如 15 分钟内确认）。加密市场 24/7 运行，要覆盖夜间和周末，尤其是周五 08:00 UTC 周权交割前后。
-- [ ] **认清处置边界**：`--monitor` 只告警，不减仓。盘中压力损失超过紧急线时，要等下一次 09:00 UTC `--execute` 才会自动强制买回，在那之前只能按 §6 人工处置。
+- [ ] **认清处置边界**：`--monitor` 只告警，不减仓。盘中压力损失超过紧急线时，要等下一次 09:00 UTC `--execute` 才会自动强制买回，在那之前只能按 §6 人工处置。`--execute` 因状态不一致等原因拒绝决策时，会按实际仓位走紧急减仓通道（`run_trade/emergency.py`）：压力损失超过 `emergency_reduce_limit` 才动作，而且只买回空头期权（reduce-only），不动 perp、不改 strategy，之后仍然拒绝，直到状态收敛或人工 `--adopt-state`。
 - [ ] **外部信息源**：订阅 Deribit 平台状态与维护公告，异常交割价或停机期间暂停执行。
 
 ---
@@ -129,7 +129,7 @@
    1. 先买回短期权（短 Put / 短 Call），**确认成交**后再处理 perp；
    2. **不要先平空头 perp**：空 perp 就是持有的 USD，是短 Put 的覆盖，先平掉等于裸卖 Put，BTC 本位下跌时亏损无界；
    3. 保护翼放到最后处理，也可以留到到期。
-5. **恢复前对账**：依次跑 `--status`、`--account`、`--monitor`。人工改过仓位之后，本地状态一定和交易所不一致，`--execute` 会拒绝执行（F4）。先用 `--adopt-state` 重建基线（它会清空不一致的 strategy），再用 `--plan` 审阅，确认无误后才恢复定时任务。
+5. **恢复前对账**：依次跑 `--status`、`--account`、`--monitor`。人工改过仓位之后，本地状态一定和交易所不一致，`--execute` 会拒绝执行（F4）。先用 `--adopt-state` 重建基线：strategy 与仓位不一致时它先尝试收敛（仍持有的腿保留 entry_mark / 止盈策略，lots 按交易所 perp 调整，结果和依据写进 `audit_log`），收敛不了才清空 strategy。然后用 `--plan` 审阅，确认无误后才恢复定时任务。
 6. **凭据泄露**：立刻在 Deribit 网页端禁用或删除 API key，检查账户的订单、成交和出入金记录，然后轮换 key 并更新 mainnet 配置目录。
 
 ### 6.3 演练

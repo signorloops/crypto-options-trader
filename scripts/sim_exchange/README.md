@@ -67,6 +67,7 @@ uv run python -m scripts.sim_exchange reset                 # 清空 --dir
 | Perp 响应丢失但已成交 | d6c56da：Perp 清扫并记账 |
 | Perp 反转开仓未落地 | e7b2af8 / b676d08：同轮补偿，补偿单入账 |
 | Perp 市价单部分成交 | d6c56da：部分成交量随异常落入 partial |
+| partial 次日自动收敛 | 审查 P1-1：滚仓日 A 买回成交、D 只成交一半 → partial 带 `pending_strategy`；次日 `converge_live_state` 收敛出的账本等于交易所仓位，新腿保留 exit policy / 止盈，entry_mark = 成交均价（`partial_next_day_convergence`，只在模拟交易所上跑） |
 | 下单顺序 | F3：A → Perp 平仓 → B → Perp 开仓 → C → D |
 | 降风险屏障 | F1 / F3：Perp 加仓 hook 失败后，C、D 不提交 |
 | 部分成交 | 买入量 = 执行器限价内的卖盘总量 + 0.5 张：先吃到的成交记账，剩余超时撤单，落 partial，不留挂单。按订单历史核对账本，所以真实 testnet 上也能跑 |

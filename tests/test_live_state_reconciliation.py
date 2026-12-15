@@ -863,15 +863,20 @@ class StaleStrategyBasisTest(unittest.TestCase):
             _resolve_strategy_target(copy.deepcopy(_STALE_CFG), execute=execute, actual=actual, decision_date=day)
         return mock_resolve
 
-    def test_partial_next_day_with_stale_strategy_is_refused(self) -> None:
+    def test_partial_next_day_converges_instead_of_deciding_from_stale_strategy(self) -> None:
         """反例 B：D1 买回 P_OLD 后卖新腿失败 → partial（strategy 仍含 P_OLD）。
-        D2 若照旧 strategy 决策，会把已买回的 P_OLD 当作仍在、重新卖出。"""
+        D2 若照旧 strategy 决策，会把已买回的 P_OLD 当作仍在、重新卖出。
+        F4 曾在这里整体拒绝（审查 P1-1：次日起永久拒绝、紧急减仓一起停摆）；现在先按
+        交易所仓位自动收敛，决策基于收敛后的账本——P_OLD 不在其中。"""
         self._store(status="partial", day="2026-07-09", actual={},
                     strategy=_strategy_with(_P_OLD, "20260717"))
-        with self.assertRaises(RuntimeError) as ctx:
-            self._resolve(actual={}, day="2026-07-10")
-        self.assertIn("--adopt-state", str(ctx.exception))
-        self.assertIn(_P_OLD, str(ctx.exception))
+        mock_resolve = self._resolve(actual={}, day="2026-07-10")
+        mock_resolve.assert_called_once()
+        basis = mock_resolve.call_args.kwargs["live_state"].strategy
+        self.assertEqual(strategy_from_dict(basis)[0].shorts, [])
+        saved = LiveExecutionState.load()
+        self.assertEqual(saved.strategy, basis, "收敛结果须先落盘再决策")
+        self.assertEqual(saved.audit_log[-1]["kind"], "auto_converge")
 
     def test_same_day_partial_redo_is_allowed(self) -> None:
         """同日 partial 重跑：strategy 为当日起点账本，同日重新 propose 收敛（C3）。"""
@@ -886,17 +891,34 @@ class StaleStrategyBasisTest(unittest.TestCase):
         self._resolve(actual={}, day="2026-07-10").assert_called_once()
 
     def test_plan_mode_only_warns(self) -> None:
-        self._store(status="partial", day="2026-07-09", actual={},
+        """非 partial 的不一致（confirmed 但 strategy 陈旧）：plan 只告警，不收敛。"""
+        self._store(status="confirmed", day="2026-07-09", actual={},
                     strategy=_strategy_with(_P_OLD, "20260717"))
-        with self.assertLogs("run_trade.executor", level="WARNING"):
+        with self.assertLogs("run_trade.executor", level="WARNING") as logs:
             self._resolve(actual={}, day="2026-07-10", execute=False).assert_called_once()
+        self.assertTrue(any("不一致" in line for line in logs.output))
 
-    def _adopt(self, actual: dict) -> int:
+    def test_plan_mode_partial_convergence_is_not_persisted(self) -> None:
+        """plan 只在内存里收敛，不写状态文件。"""
+        stale = _strategy_with(_P_OLD, "20260717")
+        self._store(status="partial", day="2026-07-09", actual={}, strategy=stale)
+        mock_resolve = self._resolve(actual={}, day="2026-07-10", execute=False)
+        self.assertEqual(strategy_from_dict(mock_resolve.call_args.kwargs["live_state"].strategy)[0].shorts, [])
+        saved = LiveExecutionState.load()
+        self.assertEqual(saved.strategy, stale)
+        self.assertEqual(saved.audit_log, [])
+
+    def _adopt(self, actual: dict, *, index_price: float | None = 100_000.0) -> int:
         from run_trade.session import adopt_live_state
 
         class Rest:
             def private_get(self, method, params):
                 return []
+
+            def public_get(self, method, params):
+                if index_price is None:
+                    raise RuntimeError(method)
+                return {"index_price": index_price}
 
         class Rebalancer:
             rest = Rest()
@@ -913,17 +935,51 @@ class StaleStrategyBasisTest(unittest.TestCase):
         ):
             return adopt_live_state(copy.deepcopy(_STALE_CFG))
 
-    def test_adopt_after_crash_drops_inconsistent_strategy(self) -> None:
+    def test_adopt_after_crash_does_not_redo_settlement(self) -> None:
         """反例 A：D1 strategy={P_EXPIRING}；D2 进程在建空 perp 后被杀，操作员 adopt。
-        旧实现保留 {P_EXPIRING}@D1，D3 会把 D2 的结算再做一遍。"""
+        旧实现保留 {P_EXPIRING}@D1，D3 会把 D2 的结算再做一遍。F4 改为清空 strategy；
+        审查 P1-1 改为按腿收敛：perp 自记录以来变过 → P_EXPIRING 不再结算，lots 按 perp 补齐。"""
         self._store(status="confirmed", day="2026-07-09", actual={_P_EXPIRING: -1.0},
                     strategy=_strategy_with(_P_EXPIRING, "20260710"))
         with patch("run_trade.session.pd.Timestamp.utcnow",
                    return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")):
             self.assertEqual(self._adopt({PERP_COL: -9000.0}), 0)
         state = LiveExecutionState.load()
-        self.assertIsNone(state.strategy, "不一致的 strategy 必须清空，下次由实际仓位重建")
+        st, _wings = strategy_from_dict(state.strategy)
+        self.assertEqual(st.shorts, [], "已由崩溃那一轮结算过的 P_EXPIRING 不得再结算")
+        self.assertEqual(st.perp_contracts, -9000.0)
+        self.assertAlmostEqual(sum(lot.remaining_usd for lot in st.lots), 90_000.0)
         self.assertEqual(state.actual_positions, {PERP_COL: -9000.0})
+        self.assertEqual(state.audit_log[-1]["kind"], "adopt_converge")
+        self.assertTrue(any(_P_EXPIRING in note for note in state.audit_log[-1]["notes"]))
+
+    def test_adopt_falls_back_to_dropping_when_convergence_impossible(self) -> None:
+        """无法收敛（perp 多出的 USD 无从计价：取不到指数价、也没有实盘 cache）→ 照旧清空。"""
+        self._store(status="confirmed", day="2026-07-09", actual={_P_EXPIRING: -1.0},
+                    strategy=_strategy_with(_P_EXPIRING, "20260710"))
+        with patch("run_trade.session.pd.Timestamp.utcnow",
+                   return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")), \
+                patch("run_trade.convergence.load_cache", return_value=None):
+            self.assertEqual(self._adopt({PERP_COL: -9000.0}, index_price=None), 0)
+        state = LiveExecutionState.load()
+        self.assertIsNone(state.strategy, "收敛不了的不一致 strategy 必须清空，下次由实际仓位重建")
+        self.assertEqual(state.audit_log, [])
+
+    def test_adopt_keeps_policy_of_legs_still_held(self) -> None:
+        """不一致时仍持有的腿保留 tenor / exit policy / 止盈 / entry_mark（此前随 strategy 一起清空）。"""
+        held = ShortLeg(_q(_P_OLD, "20260717", 90_000, "P"), 0.031, "daily", "P", 1.0,
+                        exit_policy_id="daily_take_profit", take_profit_pct=0.5)
+        gone = ShortLeg(_q("BTC-260717-80000-P", "20260717", 80_000, "P"), 0.02, "weekly", "P", 1.0)
+        strategy = strategy_to_dict(WheelState(phase=WheelPhase.SHORT_PUT, shorts=[held, gone]), {})
+        self._store(status="confirmed", day="2026-07-09",
+                    actual={_P_OLD: -1.0, "BTC-260717-80000-P": -1.0}, strategy=strategy)
+        with patch("run_trade.session.pd.Timestamp.utcnow",
+                   return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")):
+            self.assertEqual(self._adopt({_P_OLD: -1.0}), 0)
+        legs = strategy_from_dict(LiveExecutionState.load().strategy)[0].shorts
+        self.assertEqual([(leg.quote.raw_symbol, leg.tenor, leg.exit_policy_id, leg.take_profit_pct,
+                           leg.entry_mark) for leg in legs],
+                         [(_P_OLD, "daily", "daily_take_profit", 0.5, 0.031)])
 
     def test_adopt_keeps_consistent_strategy(self) -> None:
         """一致时保留 strategy：lots / basis / entry_mark 无法从仓位恢复。"""

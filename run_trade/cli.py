@@ -44,6 +44,18 @@ def show_status(cfg: dict | None = None) -> None:
         logger.info(f"实盘状态: {live_state.status} ({live_state.updated_at})")
         logger.info(f"阶段: {live_state.phase}")
         logger.info(f"regime: {live_state.regime}")
+        if live_state.status == "partial":
+            logger.info(
+                f"partial 决策日 {live_state.decision_date}："
+                + ("已保存本轮策略状态，次日 --execute 自动收敛" if live_state.pending_strategy
+                   else "无本轮策略状态，次日 --execute 按两份账本 / 快照收敛")
+            )
+        for record in live_state.audit_log[-3:]:
+            logger.info(
+                f"审计 {record.get('at', '?')} {record.get('kind', '?')}："
+                + ", ".join(f"{key}={record[key]}" for key in ("base", "lots", "redo_settlement",
+                                                               "buybacks", "outcome") if record.get(key))
+            )
         actual = live_state.actual_positions
         if actual:
             logger.info("实盘持仓:")

@@ -38,7 +38,7 @@
 
 | # | 级别 | 主题 | 主要位置 | 证据 |
 |---|------|------|----------|------|
-| P1-1 | 高 | partial 之后次日起整体拒绝执行（含紧急减仓），没有自动收敛路径 | `run_trade/executor.py:227-262` | 复现 A.3 |
+| P1-1 | 高 | partial 之后次日起整体拒绝执行（含紧急减仓），没有自动收敛路径（**已修复**，分支 `fix-partial-convergence`，见 §2 P1-1 修复状态） | `run_trade/executor.py:227-262` | 复现 A.3 |
 | P2-1 | 中 | 净减仓豁免把「减空 perp」一律当降风险，超限目标被放行 | `run_trade/margin_gate.py:76-96,157` | 复现 A.1 |
 | P2-2 | 中 | 交易所 MM 不可用时连纯减仓也被拦；闸门不通过时整单拒绝 | `run_trade/margin_gate.py:127-133` | 复现 A.1 |
 | P2-3 | 中 | 闸门对新增风险只按紧急线兜底，不按 new_risk 校验 | `run_trade/margin_gate.py:141` | 代码 |
@@ -78,6 +78,11 @@
   1. 调度层：`--execute` 退出码非 0 且状态为 partial 时，同日隔几分钟自动重跑 1–2 次。同日重跑是已经验证过的收敛路径（TLA `RunProtocol` 覆盖）。
   2. 次日遇到 partial 不一致时不直接拒绝，改走「自动 adopt-lite」：用 `strategy_from_positions` 按实际仓位重建，同时保留能确定的字段（权利金池本来就从 fills 重建；perp 没变时保留 lots；仍持有的短腿保留原 entry_mark / exit policy），并写审计日志。要同步更新 `specs/tla/RunProtocol.tla` 里 SoundBasis 的论证。
   3. 至少提供降风险专用通道：拒绝按 strategy 决策时，仍按实际仓位（`stress_legs_from_positions`）计算压力损失；超过 `emergency_reduce_limit` 时只允许生成「买回短腿」的 reduce-only 目标。
+- **修复状态（2026-12-15，分支 `fix-partial-convergence`，未合入 master）**：三条建议都已实现。
+  1. `scripts/run_testnet_daily.sh`：`--execute` 非零退出时同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒）。
+  2. partial 时把本轮 proposed strategy 存为 `pending_strategy`；次日在 `_check_strategy_basis` 之前自动收敛（`execution/strategy_state.py::converge_partial_strategy`、`run_trade/convergence.py`），保留仍持有腿的 entry_mark / exit policy / take_profit 与 lots，结果写回 committed strategy 并记 `audit_log`。`--adopt-state` 在 strategy 不一致时也先尝试收敛，失败才清空。
+  3. `run_trade/emergency.py`：任何原因拒绝决策时，按实际仓位算压力损失，超过 `emergency_reduce_limit` 只买回空头期权（reduce-only，Phase A），不动 perp、不改 strategy。
+  - A.3 原场景回归：`tests/test_partial_convergence.py::ReviewA3RegressionTest`。TLA `RunProtocol` 增加 `CONVERGE` 与 `NoStaleRefusal`（见 `specs/tla/README.md` F4 一节），sim_exchange 增加「partial 次日自动收敛（P1-1）」场景。
   4. 修正上线清单 §1.5 的表述。
 - **证据**：附录 A.3。同日重跑放行；次日同一状态报「committed strategy 与交易所仓位不一致」并拒绝。
 
