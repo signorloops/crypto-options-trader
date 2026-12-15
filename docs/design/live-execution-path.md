@@ -124,10 +124,32 @@ Perp 流动性最好、成交最快。但攻击者只问一句：**如果保护�
 取 max」合成一个数，再与 `new_risk_limit` 比较。两个数字量纲不同——本地是持有期
 崩盘压力损失，交易所是维持保证金——前者常是后者数倍，分歧恒超容差，交易所
 数字从未参与决策；合成值与 new_risk 比较语义也错。现 `PortfolioRisk` 分别给出
-`stress_btc` 与 `exchange_mm_btc`：前者对 `max(new_risk, emergency)` × 权益（与
-`size_short_leg` 的 cap 一致——策略自身负责 new_risk 门控，闸门是对模型/状态
-漂移的兜底），后者对 `exchange_mm_limit` × 权益（保证金可行性）。任一不过仅净减仓
-放行；D5 的 `<=0` fail-closed 保留。
+`stress_btc` 与 `exchange_mm_btc`：前者对压力上限 × 权益，后者对 `exchange_mm_limit`
+× 权益（保证金可行性）。D5 的 `<=0` fail-closed 保留。
+
+**2026-12-15 修订（opus 深审 P2-1 / P2-2 / P2-3，HANDOFF §0.29）**：
+
+- **压力上限按风险方向取值，与 `size_short_leg` 逐字对齐（P2-3）**：目标压力高于
+  当前压力（新增风险）→ `new_risk_limit`（`max_mm_pct_for(regime)`）；不增加压力 →
+  `max(new_risk, emergency)`（`effective_mm_cap_for`）。旧闸门一律取后者，空仓新开或
+  加仓到 20%–75% 之间也能通过，volatile 下兜底比策略宽 3.75 倍。当前仓位未知
+  （`current=None`）按新增风险处理。
+- **超限放行按风险度量判定，不再逐腿看符号（P2-1）**：只有「目标压力 ≤ 当前压力、
+  目标交易所 MM ≤ 当前交易所 MM」才算降风险。旧的逐腿规则（无新合约、不加仓、不
+  反手、不拆多头保护翼、至少一腿在减）降为**必要条件**（`_structurally_reduces`）。
+  旧实现把「减空 perp」一律当降风险，而 BTC 本位下空 perp 是短 Put 的 USD 覆盖：
+  {短 Put −1，空 perp 覆盖} → {短 Put −1，perp 0} 压力 44% → 80% 仍被放行。
+- **方向判断的口径**：当前、目标两侧都由仓位构造腿（`stress_legs_from_positions`），
+  同一合约共用目标 strategy 里的行情，只出现在一侧的合约回落到 BS 合成估值。
+  与上限比较的绝对值仍按原口径（有 strategy 用其腿）。
+- **度量缺失（P2-2 第 1 点）**：缺 spot 不比压力，当前组合 MM 取不到不比 MM，但至少
+  要实际比过一项。目标组合 MM 取不到（含非空组合 `<=0`）时仍 fail-closed，唯一例外
+  是目标已按压力与结构前提判定为纯降风险——放行并告警，避免 fail-closed 变成
+  「无法减仓」。`simulate_portfolio_mm` 对 `TransientError` 有限重试（3 次，线性退避），
+  业务错误不重试（P2-2 第 3 点）。
+- **未做**：闸门拒绝整体目标时「只执行降风险子目标」的回退（P2-2 第 2 点）——涉及
+  执行器与 partial 状态推进，留作后续。加 perp 对冲、新买保护翼这类「加仓式降风险」
+  仍不享受豁免（结构前提拦下），与修订前一致。
 
 ### D-6（2026-12 硬伤审查 #6）：运行时刻守卫 + 逐腿交易所交割价
 

@@ -83,6 +83,8 @@
 
 ### P2-1 净减仓豁免把「减空 perp」一律当降风险，超限目标被放行
 
+> **修复状态（2026-12-15）**：已修，见交接文档 §0.29、ADR `live-execution-path.md` D-5 修订。超限放行改为「目标压力 ≤ 当前、目标 MM ≤ 当前」，逐腿规则降为必要条件并更名 `_structurally_reduces`。
+
 - **位置**：`run_trade/margin_gate.py:76-96`（`_only_reduces_risk`：第 92 行只把多头期权的减少排除在外，Perp 不论方向，减仓都算降风险）；第 157-159 行超限后据此放行。
 - **触发条件**：目标组合的压力损失或交易所 MM 超限，而目标相对当前「只减不加」，其中包括减少空 perp、短 Put 保留。这条规则写于 2026-10（交接文档 §0.21），早于 BTC 本位 Wheel 改造（§0.23）。改造之后，空 perp 就是短 Put 的 USD 覆盖。
 - **影响**：按模块 docstring 的说法，这道闸门是策略层之外的兜底，用来防「模型 / 状态漂移」。本地复现：当前持仓为 {短 Put −1，空 perp 8500 张作覆盖}，目标为 {短 Put −1，perp 0}，压力损失从 44.0% 权益升到 80.0%，超过 75% 紧急线，但 `_only_reduces_risk` 仍返回 True，闸门放行。也就是说，策略层一旦出错（或 `_buy_back_uncovered_puts` 只买回了一部分），兜底恰好在最该拦的情形下放行，有覆盖的 Put 会变成裸 Put；BTC 本位下裸 Put 的亏损 (K−S)/S 没有上界。
@@ -90,6 +92,8 @@
 - **证据**：附录 A.1 的 [1]。
 
 ### P2-2 交易所 MM 不可用时连纯减仓也被拦；闸门不通过时整单拒绝
+
+> **修复状态（2026-12-15）**：第 1、3 点已修（MM 取不到时纯降风险目标放行并告警；`simulate_portfolio` 瞬时错误有限重试）。第 2 点（降风险子目标回退）未做，见交接文档 §0.29 遗留。
 
 - **位置**
   - `run_trade/margin_gate.py:127-133`：`exchange_mm_btc is None`，或组合非空但 MM ≤ 0 时直接 `_fail_closed`，在第 157 行的净减仓判断之前就返回。
@@ -107,6 +111,8 @@
 - **证据**：附录 A.1 的 [2]。
 
 ### P2-3 闸门对新增风险只按紧急线兜底，不按 new_risk 校验
+
+> **修复状态（2026-12-15）**：已修，目标压力高于当前压力时上限取 new_risk，否则取 max(new_risk, emergency)，见交接文档 §0.29。
 
 - **位置**：`run_trade/margin_gate.py:141`（`stress_limit = mc.effective_mm_cap_for(regime)`）；`models/margin.py:118-125`（取 max(new_risk, emergency)，默认即 0.75）。
 - **触发条件**：策略层定仓出错或状态漂移（例如 strategy 里腿的 quote / IV 过期，lots 与 perp 不一致），目标压力比当前高，并落在 new_risk（calm 0.35 / volatile 0.20）和 0.75 之间。
@@ -285,6 +291,8 @@ unset DERIBIT_API_KEY DERIBIT_API_SECRET
 ```
 
 ### A.1 闸门：净减仓豁免与交易所 MM 不可用（P2-1、P2-2）
+
+> 本段针对修复前的代码（`83f3cba` 及更早）。修复后 `_only_reduces_risk` 已更名为 `_structurally_reduces`，且不再单独决定放行；同一场景的回归用例见 `tests/test_margin_gate_divergence.py` 的 `RiskMeasureReductionGateTest`、`ExchangeMMUnavailableGateTest`。
 
 ```python
 import sys; sys.path.insert(0, ".")

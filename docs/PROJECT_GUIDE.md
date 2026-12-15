@@ -707,7 +707,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 3. 将真实 `equity` 注入配置，再执行 Step1(deribit，写独立的 `output/live/option_chain.pkl`，并回填交割价 + DVOL 历史) → Step2
 4. 运行时刻守卫：早于「决策日 + `wheel.decision_hour_utc`」（默认 09:00 UTC，08:00 交割之后）`--execute` 拒绝执行
 5. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`。有 committed strategy → 单日 propose；无 → 以交易所实际仓位重建策略状态（`strategy_from_positions`）后单日 propose（不做历史重放）。已到期腿按其自身到期日的 Deribit 交割价结算，缺价时 `--execute` fail-closed
-6. 下单前双闸门（`run_trade/margin_gate.py`）：目标压力损失 ≤ max(new_risk, emergency) × 权益，且 `simulate_portfolio(add_positions=false)` 维持保证金 ≤ `exchange_mm_limit` × 权益；任一不过仅净减仓放行
+6. 下单前双闸门（`run_trade/margin_gate.py`）：目标压力损失 ≤ 上限 × 权益（目标压力高于当前压力时上限为 new_risk，否则为 max(new_risk, emergency)，与 `size_short_leg` 一致），且 `simulate_portfolio(add_positions=false)` 维持保证金 ≤ `exchange_mm_limit` × 权益；任一不过，仅当目标压力 ≤ 当前、交易所 MM ≤ 当前、且结构上只减不加（无新合约）时放行；目标 MM 取不到时只放行纯降风险目标（ADR live-execution-path D-5 2026-12-15 修订）
 7. 按降风险屏障顺序成交：A 买回短腿 → Perp 减仓 → B 买保护腿 → Perp 加仓 → C 卖旧长腿 → D 开新短腿（F3，`specs/tla/RebalanceOrdering.tla`）。A、B 或 Perp 任一未足额确认即拉下屏障，之后只继续 A/B；Perp 反转拆成「平到 0」与「开新仓」两段
 8. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；撤单失败先复查订单状态（成交竞态按成交入账），仍挂着才判定为未完成
 9. 最后重新查询完整仓位，保存 confirmed/partial 状态、成交明细与累计期权成交现金流；默认同一 UTC 日期不重复生成目标

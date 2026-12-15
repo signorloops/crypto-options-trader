@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from deribit.rest import TransientError
 from models.instruments import PERP_COL
 from models.margin import MarginConfig, ShortLegRef, estimate_portfolio_mm
 from models.perp import PERP_INSTRUMENT, InversePerpSpec, get_perp_spec, usd_size_from_contracts
@@ -12,6 +16,14 @@ from models.symbols import OptionQuote
 
 if TYPE_CHECKING:
     from deribit.rest import DeribitRest
+
+logger = logging.getLogger(__name__)
+
+# simulate_portfolio 是只读查询，瞬时错误（超时 / 5xx / 限流业务码）重试安全。
+# 传输层只对 429 与连接错误重试，读超时与 5xx 会直接抛 TransientError；闸门在
+# 行情剧烈、接口退化时最需要这个数字（opus 深审 P2-2 第 3 点），故在此有限重试。
+SIMULATE_ATTEMPTS = 3
+SIMULATE_BACKOFF_S = 0.5
 
 
 def positions_to_deribit(
@@ -32,42 +44,63 @@ def positions_to_deribit(
     return out
 
 
+def _mm_from_simulation(result: Any) -> float | None:
+    if not isinstance(result, dict):
+        return None
+    # Deribit 语义：projected_maintenance_margin 剔除最近到期合约，
+    # maintenance_margin 是全组合当前 MM。日权/到期前夜的组合用 projected
+    # 会系统性低估保证金（审计 P1-12），必须优先取全组合字段。
+    for key in ("maintenance_margin", "projected_maintenance_margin"):
+        if result.get(key) is not None:
+            return float(result[key])
+    portfolio = result.get("portfolio")
+    if isinstance(portfolio, dict):
+        for key in ("maintenance_margin", "projected_maintenance_margin"):
+            if portfolio.get(key) is not None:
+                return float(portfolio[key])
+    return None
+
+
 def simulate_portfolio_mm(
     rest: DeribitRest,
     currency: str,
     positions: dict[str, float],
     *,
     spec: InversePerpSpec | None = None,
+    attempts: int = SIMULATE_ATTEMPTS,
+    backoff_s: float = SIMULATE_BACKOFF_S,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> float | None:
-    """Return projected maintenance margin for a target portfolio."""
+    """Return projected maintenance margin for a target portfolio.
+
+    None = 取不到（API 错误 / 返回结构不认识）。只对 TransientError 有限重试
+    （共 ``attempts`` 次，线性退避）；业务错误（ApiError / AuthError）与其它
+    RuntimeError 重试无益，直接返回 None。
+    """
     simulated_positions = positions_to_deribit(positions, spec=spec)
     if not simulated_positions:
         return 0.0
-    try:
-        result = rest.private_get(
-            "private/simulate_portfolio",
-            {
-                "currency": currency,
-                # add_positions=False：模拟目标组合自身的 MM，而非叠加到当前实际持仓。
-                # 默认 true 会把 simulated_positions 加到现有仓位上算 MM，导致实盘 MM 高估、误拦合法调仓。
-                "add_positions": False,
-                "simulated_positions": simulated_positions,
-            },
-        )
-        if isinstance(result, dict):
-            # Deribit 语义：projected_maintenance_margin 剔除最近到期合约，
-            # maintenance_margin 是全组合当前 MM。日权/到期前夜的组合用 projected
-            # 会系统性低估保证金（审计 P1-12），必须优先取全组合字段。
-            for key in ("maintenance_margin", "projected_maintenance_margin"):
-                if result.get(key) is not None:
-                    return float(result[key])
-            portfolio = result.get("portfolio")
-            if isinstance(portfolio, dict):
-                for key in ("maintenance_margin", "projected_maintenance_margin"):
-                    if portfolio.get(key) is not None:
-                        return float(portfolio[key])
-    except RuntimeError:
-        return None
+    params = {
+        "currency": currency,
+        # add_positions=False：模拟目标组合自身的 MM，而非叠加到当前实际持仓。
+        # 默认 true 会把 simulated_positions 加到现有仓位上算 MM，导致实盘 MM 高估、误拦合法调仓。
+        "add_positions": False,
+        "simulated_positions": simulated_positions,
+    }
+    total = max(int(attempts), 1)
+    for attempt in range(1, total + 1):
+        try:
+            result = rest.private_get("private/simulate_portfolio", params)
+        except TransientError as exc:
+            if attempt >= total:
+                logger.warning(f"simulate_portfolio 连续 {total} 次瞬时错误，放弃: {exc}")
+                return None
+            logger.warning(f"simulate_portfolio 瞬时错误（第 {attempt}/{total} 次），重试: {exc}")
+            sleep(backoff_s * attempt)
+            continue
+        except RuntimeError:
+            return None
+        return _mm_from_simulation(result)
     return None
 
 
