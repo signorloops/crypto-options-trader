@@ -40,6 +40,7 @@ from run_trade.session import (
     persist_converged_strategy,
     strategy_book_matches,
 )
+from run_trade.state_errors import MarketDataUnavailable, StateConsistencyError
 from step1_data import run_step1
 from step2_factor import run_step2
 from strategy.tail_engine.orchestrator import (
@@ -264,7 +265,7 @@ def _check_strategy_basis(
         + "。请人工核对后运行 --adopt-state（将由实际仓位重建策略）"
     )
     if execute:
-        raise RuntimeError(message)
+        raise StateConsistencyError(message)
     logger.warning(message)
 
 
@@ -292,16 +293,27 @@ def _converge_partial_basis(
     strategy_book_matches（不一致即 RuntimeError，交给降风险通道）；execute 下先落盘
     （审计记录进 audit_log）再决策，plan 只在内存里用。无交易所仓位（plan 无凭据）时
     以 partial 记录的仓位为准。
+
+    异常分类（复审 B1）：收敛失败包成 ``StateConsistencyError``（仓位无法表示 /
+    收敛结果仍与交易所不一致）——只有这一类进降风险通道；行情取不到
+    （``MarketDataUnavailable``）与落盘失败照旧上抛，不进通道。
     """
     current = dict(actual) if actual is not None else dict(live_state.actual_positions)
-    blob, audit = converge_live_state(
-        cfg,
-        live_state,
-        actual=current,
-        decision_date=decision_date,
-        decision_ts=decision_ts_for(cfg, decision_date),
-        market=LazyMarket(cfg, decision_date, cache_loader=lambda: load_cache(cache_path_for(cfg))),
-    )
+    try:
+        blob, audit = converge_live_state(
+            cfg,
+            live_state,
+            actual=current,
+            decision_date=decision_date,
+            decision_ts=decision_ts_for(cfg, decision_date),
+            market=LazyMarket(cfg, decision_date, cache_loader=lambda: load_cache(cache_path_for(cfg))),
+        )
+    except MarketDataUnavailable:
+        raise  # 行情不可用不是状态不一致：拒绝但不触发真实买回
+    except Exception as exc:
+        raise StateConsistencyError(
+            f"partial 次日自动收敛失败: {type(exc).__name__}: {exc}"
+        ) from exc
     logger.warning(
         f"上一轮 {live_state.decision_date} 停在 partial：已按交易所仓位自动收敛 committed strategy"
         f"（{describe(audit)}）"
@@ -321,7 +333,7 @@ def _resolve_strategy_target(
     live_state = LiveExecutionState.load()
     if execute and actual is not None:
         if live_state is None and actual:
-            raise RuntimeError("账户已有仓位但无本地实盘状态；请先运行 --adopt-state")
+            raise StateConsistencyError("账户已有仓位但无本地实盘状态；请先运行 --adopt-state")
         if live_state is not None:
             matched, mismatches = positions_match(
                 live_state.actual_positions,
@@ -330,7 +342,7 @@ def _resolve_strategy_target(
                 option_tolerance=float(cfg["execution"].get("rebalance_threshold", 0.1)),
             )
             if not matched:
-                raise RuntimeError("本地状态与交易所仓位不一致: " + "; ".join(mismatches))
+                raise StateConsistencyError("本地状态与交易所仓位不一致: " + "; ".join(mismatches))
 
     reuse_daily_target = (
         live_state is not None
@@ -630,14 +642,14 @@ def run_strategy(cfg: dict, execute: bool) -> int:
             actual=actual,
             decision_date=decision_date,
         )
-    except Exception as exc:
-        # 只捕获 Exception（KeyboardInterrupt / SystemExit 照常上抛）。拒绝按策略决策
-        # 时策略内的 force-reduce 也一起停摆（审查 P1-1）：按交易所实际仓位单独评估
-        # 压力损失，超紧急线只买回短腿（reduce-only），不依赖任何本地状态。
-        # 非 RuntimeError 是意料之外的失败（以前会直接抛出），保留 traceback 便于排查。
+    except StateConsistencyError as exc:
+        # 只有「状态一致性 / 自动收敛」类失败进降风险通道（复审 B1）：本地状态或
+        # committed strategy 与交易所仓位对不上、或 partial 次日收敛不出一个与交易所
+        # 一致的账本。此时策略内的 force-reduce 也一起停摆（审查 P1-1），按交易所实际
+        # 仓位单独评估压力损失，超紧急线只买回短腿（reduce-only），不依赖任何本地状态。
         logger.error(
             f"状态核对失败，拒绝按策略决策: {type(exc).__name__}: {exc}",
-            exc_info=not isinstance(exc, RuntimeError),
+            exc_info=exc.__cause__ is not None,
         )
         try:
             emergency_reduce_on_refusal(
@@ -653,6 +665,15 @@ def run_strategy(cfg: dict, execute: bool) -> int:
             )
         except Exception as emergency_exc:
             logger.error(f"降风险通道失败: {type(emergency_exc).__name__}: {emergency_exc}")
+        return 1
+    except Exception as exc:
+        # propose 阶段（行情 / 快照 / 交割价 / 策略内部）与落盘异常：照旧拒绝按策略决策，
+        # 但不进降风险通道——一次瞬时 API 或数据故障不得变成真实买回（复审 B1）。
+        # 只捕获 Exception（KeyboardInterrupt / SystemExit 照常上抛）。
+        logger.error(
+            f"策略决策阶段异常，拒绝执行（不进降风险通道）: {type(exc).__name__}: {exc}",
+            exc_info=True,
+        )
         return 1
 
     opt_target = {k: float(v) for k, v in target_dict.items() if k != PERP_COL}

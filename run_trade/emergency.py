@@ -5,6 +5,11 @@
 之前，策略内唯一的自动去风险机制（strict 下 ``_apply_margin_controls`` 的
 force-reduce）也一起停摆，账户停在当时的仓位上，``--monitor`` 只告警。
 
+入口范围（复审 B1）：只有 ``run_trade.state_errors.StateConsistencyError``
+（状态不一致 / 自动收敛失败）会进本通道。propose 阶段的行情、快照、交割价、策略内部
+异常，以及行情不可用（``MarketDataUnavailable``）都不进——一次瞬时 API 或数据故障
+不得变成真实买回。
+
 本通道不读任何本地策略状态，只用交易所实时仓位：
 
 1. 压力损失与 ``--monitor`` 同口径（``stress_legs_from_positions`` +

@@ -24,7 +24,9 @@ from unittest.mock import patch
 
 import pandas as pd
 
+from deribit.executor import OptionsRebalancer
 from deribit.orders_common import OrderPlan, RebalanceResult
+from deribit.perp import PerpExecutor
 from execution.live_state import LiveExecutionState
 from execution.strategy_state import (
     converge_partial_strategy,
@@ -33,10 +35,14 @@ from execution.strategy_state import (
 )
 from models.instruments import PERP_COL
 from models.margin import MarginConfig
+from models.option_math import parse_option_symbol
 from models.perp import get_perp_spec
 from models.symbols import OptionChainSnapshot, OptionQuote
 from run_trade.emergency import emergency_reduce_on_refusal, plan_emergency_buybacks
 from run_trade.executor import _execute_live_target, _resolve_strategy_target, run_strategy
+from run_trade.state_errors import MarketDataUnavailable, StateConsistencyError
+from scripts.sim_exchange.exchange import SimExchange, rest_class
+from scripts.sim_exchange.market import StaticMarket
 from strategy.lots import UsdLot
 from strategy.tail_engine.orchestrator import propose_live_day
 from strategy.wheel import ShortLeg, WheelPhase, WheelState
@@ -520,7 +526,7 @@ class EmergencyChannelTest(_StateFileMixin, unittest.TestCase):
 
 
 class RunStrategyRefusalTest(unittest.TestCase):
-    """run_strategy：状态核对拒绝 → 仍跑降风险通道，退出码 1；正常路径不跑。"""
+    """run_strategy：状态 / 收敛类拒绝 → 仍跑降风险通道，退出码 1；propose 异常与正常路径不跑。"""
 
     def _run(self, resolve_side_effect):
         cache = {"underlying_close": pd.DataFrame({"BTC": [100_000.0]}, index=pd.DatetimeIndex([pd.Timestamp(D2)]))}
@@ -539,22 +545,177 @@ class RunStrategyRefusalTest(unittest.TestCase):
             rc = run_strategy(cfg, execute=True)
         return rc, emergency
 
-    def test_refusal_runs_emergency_channel(self) -> None:
-        rc, emergency = self._run(RuntimeError("本地状态与交易所仓位不一致: x"))
+    def test_state_consistency_error_runs_emergency_channel(self) -> None:
+        rc, emergency = self._run(StateConsistencyError("本地状态与交易所仓位不一致: x"))
         self.assertEqual(rc, 1)
         emergency.assert_called_once()
         kwargs = emergency.call_args.kwargs
         self.assertEqual((kwargs["execute"], kwargs["actual"]), (True, {SHORT_PUT: -1.0}))
+        self.assertIn("StateConsistencyError", kwargs["reason"])
 
-    def test_unexpected_error_also_runs_emergency_channel(self) -> None:
-        rc, emergency = self._run(KeyError("factor"))
+    def test_propose_error_does_not_run_emergency_channel(self) -> None:
+        """复审 B1（原 test_unexpected_error_also_runs_emergency_channel 钉的是旧行为）。
+
+        propose 阶段的行情 / 快照 / 交割价 / 策略内部异常不得触发真实买回：
+        一次瞬时 API 或数据故障只应让本轮失败。
+        """
+        for exc in (KeyError("factor"), RuntimeError("已到期合约缺少 Deribit 交割价: x")):
+            with self.subTest(exc=type(exc).__name__):
+                rc, emergency = self._run(exc)
+                self.assertEqual(rc, 1)
+                emergency.assert_not_called()
+
+    def test_market_data_unavailable_does_not_run_emergency_channel(self) -> None:
+        """收敛所需的行情取不到：照旧拒绝，但不进降风险通道（复审 B1）。"""
+        rc, emergency = self._run(MarketDataUnavailable("实盘 cache 不可用（收敛需要快照 / spot）"))
         self.assertEqual(rc, 1)
-        emergency.assert_called_once()
+        emergency.assert_not_called()
 
     def test_normal_resolution_does_not_run_emergency_channel(self) -> None:
         rc, emergency = self._run(lambda *a, **k: ({}, "cash", "normal", None))
         self.assertEqual(rc, 1)  # 闸门桩返回 False
         emergency.assert_not_called()
+
+
+class ResolveTargetErrorScopeTest(_StateFileMixin, unittest.TestCase):
+    """复审 B1：真实 _resolve_strategy_target 的失败分类——只有状态 / 收敛类进降风险通道。"""
+
+    def _resolve(self, actual: dict, *, cache=None):
+        with patch("run_trade.executor.load_cache", return_value=cache):
+            return _resolve_strategy_target(
+                copy.deepcopy(_CFG), execute=True, actual=actual, decision_date=D2,
+            )
+
+    def test_positions_mismatch_is_state_consistency_error(self) -> None:
+        LiveExecutionState(decision_date=D, status="confirmed", actual_positions={SHORT_PUT: -1.0}).save()
+        with self.assertRaises(StateConsistencyError) as ctx:
+            self._resolve({SHORT_PUT: -2.0})
+        self.assertIn("本地状态与交易所仓位不一致", str(ctx.exception))
+
+    def test_missing_state_with_positions_is_state_consistency_error(self) -> None:
+        with self.assertRaises(StateConsistencyError) as ctx:
+            self._resolve({SHORT_PUT: -1.0})
+        self.assertIn("--adopt-state", str(ctx.exception))
+
+    def test_convergence_failure_is_state_consistency_error(self) -> None:
+        """收敛不出与交易所一致的账本（多头 perp：BTC 本位策略无法表示）→ 状态类失败。"""
+        LiveExecutionState(
+            decision_date=D, status="partial", actual_positions={PERP_COL: 1_000.0},
+            strategy=_blob([_leg(A_OLD, 1.0)]),
+        ).save()
+        with self.assertRaises(StateConsistencyError) as ctx:
+            self._resolve({PERP_COL: 1_000.0})
+        self.assertIn("自动收敛失败", str(ctx.exception))
+
+    def test_convergence_market_data_failure_is_not_state_consistency_error(self) -> None:
+        """收敛需要行情而实盘 cache 不可用：拒绝，但不进降风险通道（不得变成真实买回）。"""
+        LiveExecutionState(
+            decision_date=D, status="partial", actual_positions={N_DAILY: -0.5},
+            strategy=_blob([_leg(A_OLD, 1.0)]),
+        ).save()
+        with self.assertRaises(MarketDataUnavailable) as ctx:
+            self._resolve({N_DAILY: -0.5}, cache=None)
+        self.assertNotIsInstance(ctx.exception, StateConsistencyError)
+
+
+class EmergencyChannelRealPlannerTest(_StateFileMixin, unittest.TestCase):
+    """复审 B4：紧急通道走真实 OptionsRebalancer / planner（scripts/sim_exchange 离线撮合）。
+
+    _FakeRebalancer 只证明通道自己的结构闸门；这里用真实 deribit/planner.py 与
+    deribit/executor.py，证明：
+    - 目标里含未选中的多头期权时，计划不产出 C/D 订单（多头原样保留，不被卖出）；
+    - 平短买回是 reduce_only 的 Phase A 买单，结构闸门放行并真实成交。
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.market = StaticMarket()
+        self.exchange = SimExchange(Path(tmp.name) / "ex.json", self.market)
+        self.rest = rest_class(self.exchange)()
+        names = sorted(self.market.options)
+        self.short, self.long = names[0], names[-1]
+        state = self.exchange.load()
+        state["positions"] = {self.short: -1.0, self.long: 1.0}
+        self.exchange.save(state)
+        self.cfg = {
+            "deribit": {"host": "https://test.invalid", "testnet": True, "currency": "BTC",
+                        "perp_symbol": "BTC-PERPETUAL"},
+            "execution": {
+                "dry_run": False, "order_type": "limit", "limit_offset_pct": 0.02,
+                "min_order_value": 0.0, "rebalance_threshold": 0.1,
+                "fill_timeout_seconds": 1.0, "fill_poll_interval_seconds": 0.02,
+                "order_label_prefix": "emg",
+            },
+            "backtest": {},
+            "margin": {"emergency_reduce_limit": 0.75},
+            "wheel": {"decision_hour_utc": 9, "daily_max_dte": 3},
+        }
+        self.rebalancer = OptionsRebalancer(self.cfg, rest=self.rest)
+        self.perp = PerpExecutor(self.rest, "BTC-PERPETUAL", self.cfg)
+        self.now = datetime.now(UTC)
+        self.decision_date = self.now.date().isoformat()
+
+    def _cache(self) -> dict:
+        quotes = []
+        for sym in (self.short, self.long):
+            parsed = parse_option_symbol(sym)
+            quotes.append(OptionQuote(
+                sym, "BTC", parsed.expiry_str, parsed.strike, parsed.option_type,
+                mark_price=self.market.options[sym], mark_iv=0.6,
+                delta=-0.3 if parsed.option_type == "P" else 0.3,
+                index_price=self.market.spot, timestamp=self.now,
+            ))
+        snap = OptionChainSnapshot("sim", "BTC", self.now, quotes)
+        uc = pd.DataFrame({"BTC": [self.market.spot]},
+                          index=pd.DatetimeIndex([pd.Timestamp(self.decision_date)]))
+        return {"snapshots": [snap], "underlying_close": uc}
+
+    def _run_channel(self):
+        plans = []
+        real_plan = self.rebalancer.plan_rebalance
+
+        def spy(target, **kwargs):
+            result = real_plan(target, **kwargs)
+            plans.append(result)
+            return result
+
+        self.rebalancer.plan_rebalance = spy
+        plan = emergency_reduce_on_refusal(
+            self.cfg, execute=True, rebalancer=self.rebalancer, perp=self.perp,
+            summary={"equity": 0.001}, actual={self.short: -1.0, self.long: 1.0},
+            cache=self._cache(), decision_date=self.decision_date,
+            reason="StateConsistencyError: 本地状态与交易所仓位不一致",
+            now=pd.Timestamp(self.now),
+        )
+        return plan, plans
+
+    def test_real_planner_would_sell_the_long_if_the_target_dropped_it(self) -> None:
+        """反向对照：目标若把多头也清掉，真实 planner 会产出 C 腿——结构闸门不是空转。"""
+        control = self.rebalancer.plan_rebalance({self.short: 0.0, self.long: 0.0})
+        legs = {(o.instrument, o.phase, o.action, o.reduce_only) for o in control.orders}
+        self.assertIn((self.short, "A", "buy", True), legs)
+        self.assertIn((self.long, "C", "sell", True), legs)
+
+    def test_channel_plan_is_phase_a_reduce_only_and_keeps_unselected_long(self) -> None:
+        plan, plans = self._run_channel()
+        self.assertTrue(plan.breached)
+        self.assertEqual(plan.buybacks, {self.short: 1.0})
+        self.assertEqual(plan.option_target, {self.short: 0.0, self.long: 1.0})
+        self.assertEqual(len(plans), 1, "通道必须用真实 planner 的计划下单")
+        orders = [(o.instrument, o.phase, o.action, o.reduce_only) for o in plans[0].orders]
+        self.assertEqual(orders, [(self.short, "A", "buy", True)], "只允许 Phase A 的 reduce-only 买回")
+        self.assertEqual({o.phase for o in plans[0].orders} & {"C", "D"}, set())
+
+    def test_channel_executes_buyback_and_leaves_long_untouched(self) -> None:
+        self._run_channel()
+        self.assertEqual(self.exchange.positions(), {self.long: 1.0}, "只买回短腿，多头与 perp 都不动")
+        saved = LiveExecutionState.load()
+        self.assertEqual(saved.audit_log[-1]["kind"], "emergency_reduce")
+        self.assertEqual(saved.audit_log[-1]["outcome"], "executed")
+        self.assertEqual([(f["instrument"], f["action"]) for f in saved.fills], [(self.short, "buy")])
+        self.assertEqual(saved.actual_positions, {}, "本地记录不动：下次仍因仓位不一致拒绝")
 
 
 if __name__ == "__main__":
