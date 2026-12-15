@@ -29,6 +29,16 @@ from strategy.wheel import ShortLeg, WheelPhase, WheelState, sync_phase
 logger = logging.getLogger(__name__)
 
 
+class UnrepresentablePositionsError(RuntimeError):
+    """交易所仓位无法由策略状态表示（``strategy_from_positions`` 拒绝重建）。
+
+    多头 perp、同向多条多头期权、当前期权链快照里找不到的合约。单列一个类型，
+    让调用方只把「仓位无法表示」归为状态类失败（复审 B-1），而不是捕获整个
+    ``RuntimeError``——后者还会吞掉 ``NotImplementedError`` 等与状态无关的异常。
+    仍是 ``RuntimeError`` 子类，旧的 ``except RuntimeError`` 调用方行为不变。
+    """
+
+
 def _dt_to_iso(value: datetime | None) -> str | None:
     if value is None:
         return None
@@ -387,7 +397,8 @@ def strategy_from_positions(
     - 空头 perp → perp_contracts（= 持有的 USD）+ 一个以当前 spot 为卖出价的 USD lot；
     - premium 池从零开始。
     无法表示的仓位（同向多条多头期权、多头 perp——BTC 本位策略从不持有——、快照里
-    找不到的合约）直接拒绝，否则策略不认识的仓位会在 diff 里被静默平掉。
+    找不到的合约）直接拒绝（``UnrepresentablePositionsError``），否则策略不认识的
+    仓位会在 diff 里被静默平掉。
     """
     from models.option_math import dte_at
     from models.perp import PERP_INSTRUMENT, get_perp_spec
@@ -431,7 +442,7 @@ def strategy_from_positions(
             continue
         wings[side] = (quote, qty)
     if problems:
-        raise RuntimeError("无法由实际仓位重建策略状态: " + "; ".join(problems))
+        raise UnrepresentablePositionsError("无法由实际仓位重建策略状态: " + "; ".join(problems))
     sync_phase(st)
     return st, wings
 

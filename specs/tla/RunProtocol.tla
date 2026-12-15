@@ -258,12 +258,14 @@ SoundBasis ==
 (* never refused on a later day -- otherwise the strategy (and its strict  *)
 (* force-reduce) stays off until an operator runs --adopt-state.           *)
 (* Precondition (review B2, documented in specs/tla/README.md): this      *)
-(* assumes automatic convergence always succeeds. The implementation is    *)
+(* assumes automatic convergence always succeeds. The implementation is   *)
 (* weaker: convergence can fail (long perp, two same-side long options,   *)
-(* an unknown live contract, market data unavailable, a redo leg without  *)
-(* its delivery price, or a converged book that still mismatches) and     *)
-(* then the run is refused as before. The model has no such branch; the   *)
-(* assertion below is unchanged.                                          *)
+(* an unknown live contract, market data unavailable, or a converged book *)
+(* that still mismatches) and then the run is refused as before. A redo   *)
+(* leg without its delivery price is NOT a convergence failure (review    *)
+(* B-3): convergence succeeds and the run fails later, in propose, which  *)
+(* Refuse does not model. The model has neither branch; the assertion     *)
+(* below is unchanged.                                                    *)
 NoStaleRefusal ==
     (pc = "idle" /\ st.status = "partial" /\ st.day < day /\ Match(st)) => ~Refuse
 
