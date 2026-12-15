@@ -143,6 +143,14 @@ D3  决策基于 {put}@D1：它不知道 D2 的 perp 和 lots，会重新做一�
 
 > 验证说明：修改模型的那台机器没有 Java，TLC 没有在本地跑，结果以 CI `tla` job 为准。本地用逐 action 对照的 Python 广度优先复刻做了穷举：复刻在去掉 `pend` 字段时精确复现上面的 78,768 / 20,736 个状态；新模型 `FIX = CONVERGE = TRUE` 下 `SoundBasis + NoStaleRefusal` 通过（112,360 个状态），`PARTIALS = FALSE` 通过（24,488），`FIX = TRUE, CONVERGE = FALSE` 下 `SoundBasis` 通过（83,160）、`NoStaleRefusal` 失败，`current` 照旧失败。
 
+**`NoStaleRefusal` 的前提（复审 B2，2026-12-15 标注）。** 模型把自动收敛当作总能成功：只要空闲、partial、跨日、本地记录的仓位与交易所一致，就不得拒绝。**实现比模型弱**——收敛是一个可能失败的操作，失败时照旧拒绝（fail-closed），模型里没有这个分支。因此读这条不变式时必须带上前提：
+
+- **前提**：自动收敛成功（`converge_partial_strategy` 能由交易所仓位与两份账本重建出一个账本，且重建结果通过 `strategy_book_matches`）。
+- **前提不成立时仍会拒绝**（这是有意的，不是回归）：多头 perp（BTC 本位策略只持空 perp）；同向两条多头期权；两份账本都不认识、也不在当日快照里的实时合约；收敛所需的行情取不到（实盘 cache / 当日快照 / spot 不可用）；重做结算的腿缺其到期日的交割价；收敛结果与交易所仍不一致。
+- 拒绝时的行为：`run_trade/executor.py::run_strategy` 抛 `StateConsistencyError`（状态 / 收敛类）→ 按交易所实际仓位跑降风险通道（`run_trade/emergency.py`，只买回短腿、reduce-only、须超紧急线）；行情不可用（`MarketDataUnavailable`）与 propose 阶段异常不进该通道（复审 B1）。两种情况都拒绝按策略决策、退出码 1，直到人工 `--adopt-state`。
+
+模型未改（`NoStaleRefusal` 与 `run_tlc.sh` 的断言保持原样）；若后续要在模型里补「收敛失败」分支，须同步 `run_tlc.sh` 的期望并以 CI `tla` job 实跑为准。
+
 布尔账本模型无法表达「perp 数量」，所以「双重结算」只能在模型里以「到期腿是否保留」近似；数量层面由 `tests/test_partial_convergence.py::RedoSettlementEndToEndTest` 用真实 `propose_live_day` 覆盖（漏掉的接管次日补做、已执行的接管不重做）。
 
 **F5 + F6：** 引入显式的 `UNKNOWN` 结果，它与 ABORTED 同样中止本轮并拉下屏障：

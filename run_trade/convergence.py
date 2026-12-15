@@ -24,6 +24,7 @@ from execution.strategy_state import converge_partial_strategy, strategy_to_dict
 from models.option_math import DEFAULT_DECISION_HOUR_UTC
 from models.symbols import OptionQuote
 from run_trade.session import strategy_book_matches
+from run_trade.state_errors import MarketDataUnavailable
 from strategy.tail_engine.orchestrator import resolve_decision_snapshot
 
 logger = logging.getLogger(__name__)
@@ -53,18 +54,31 @@ class LazyMarket:
 
     def _load(self) -> dict:
         if self._cache is None:
-            cache = self._cache_loader()
+            try:
+                cache = self._cache_loader()
+            except Exception as exc:
+                # 行情取不到 ≠ 状态不一致（复审 B1）：调用方据此拒绝，但不进降风险通道。
+                raise MarketDataUnavailable(
+                    f"实盘 cache 读取失败（收敛需要快照 / spot）: {type(exc).__name__}: {exc}"
+                ) from exc
             if not cache:
-                raise RuntimeError("实盘 cache 不可用（收敛需要快照 / spot）")
+                raise MarketDataUnavailable("实盘 cache 不可用（收敛需要快照 / spot）")
             self._cache = cache
         return self._cache
 
     def quote_for(self, symbol: str) -> OptionQuote | None:
         if self._quotes is None:
             hour = int(self.cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
-            snap, _ts = resolve_decision_snapshot(
-                self._load()["snapshots"], self.decision_date, hour, on_missing="raise",
-            )
+            try:
+                snap, _ts = resolve_decision_snapshot(
+                    self._load()["snapshots"], self.decision_date, hour, on_missing="raise",
+                )
+            except MarketDataUnavailable:
+                raise
+            except Exception as exc:
+                raise MarketDataUnavailable(
+                    f"取不到 {self.decision_date} 的期权链快照（收敛需要）: {type(exc).__name__}: {exc}"
+                ) from exc
             self._quotes = {quote.raw_symbol: quote for quote in snap.quotes}
         return self._quotes.get(symbol)
 
@@ -77,7 +91,14 @@ class LazyMarket:
                 value = None
             if value and float(value) > 0:
                 return float(value)
-        return float(self._load()["underlying_close"].iloc[-1, 0])
+        try:
+            return float(self._load()["underlying_close"].iloc[-1, 0])
+        except MarketDataUnavailable:
+            raise
+        except Exception as exc:
+            raise MarketDataUnavailable(
+                f"实盘 cache 里没有可用的 spot（收敛需要）: {type(exc).__name__}: {exc}"
+            ) from exc
 
 
 def converge_live_state(
