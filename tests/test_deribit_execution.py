@@ -158,6 +158,52 @@ class DeribitExecutionTest(unittest.TestCase):
         # 当前实际持仓上算 MM，导致实盘保证金系统性高估、误拦合法调仓。
         self.assertIs(rest.params["add_positions"], False)
 
+    def test_simulate_portfolio_retries_transient_errors(self) -> None:
+        """opus 深审 P2-2 第 3 点：simulate_portfolio 只读，瞬时错误有限重试后取到 MM。"""
+        from deribit.rest import TransientError
+
+        class FlakyRest:
+            def __init__(self, failures: int):
+                self.failures = failures
+                self.calls = 0
+
+            def private_get(self, method, params):
+                self.calls += 1
+                if self.calls <= self.failures:
+                    raise TransientError("Deribit 请求超时")
+                return {"maintenance_margin": 0.04}
+
+        positions = {"BTC-260731-90000-P": -1.0}
+        sleeps: list[float] = []
+        rest = FlakyRest(failures=2)
+        self.assertEqual(simulate_portfolio_mm(rest, "BTC", positions, sleep=sleeps.append), 0.04)
+        self.assertEqual(rest.calls, 3)
+        self.assertEqual(sleeps, [0.5, 1.0])
+
+        # 次数用尽仍失败 → None（闸门按「取不到」处理），不会无限重试
+        sleeps.clear()
+        rest = FlakyRest(failures=10)
+        self.assertIsNone(simulate_portfolio_mm(rest, "BTC", positions, sleep=sleeps.append))
+        self.assertEqual(rest.calls, 3)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_simulate_portfolio_does_not_retry_api_errors(self) -> None:
+        """业务错误（合约不认识 / 鉴权）重试无益：一次即返回 None，不退避。"""
+        from deribit.rest import ApiError
+
+        class RejectingRest:
+            calls = 0
+
+            def private_get(self, method, params):
+                RejectingRest.calls += 1
+                raise ApiError("invalid instrument")
+
+        sleeps: list[float] = []
+        mm = simulate_portfolio_mm(RejectingRest(), "BTC", {"BTC-260731-90000-P": -1.0}, sleep=sleeps.append)
+        self.assertIsNone(mm)
+        self.assertEqual(RejectingRest.calls, 1)
+        self.assertEqual(sleeps, [])
+
     def test_options_rebalancer_does_not_treat_open_order_as_filled(self) -> None:
         class FillThenOpenRest(FakeDeribitRest):
             def __init__(self):
