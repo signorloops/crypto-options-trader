@@ -16,8 +16,11 @@
 from __future__ import annotations
 
 import copy
+import json
+import math
 import tempfile
 import unittest
+from dataclasses import asdict, fields
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -27,8 +30,9 @@ import pandas as pd
 from deribit.executor import OptionsRebalancer
 from deribit.orders_common import OrderPlan, RebalanceResult
 from deribit.perp import PerpExecutor
-from execution.live_state import LiveExecutionState
+from execution.live_state import _FIELD_SHAPES, LiveExecutionState, StateContentError, StateReadError
 from execution.strategy_state import (
+    UnrepresentablePositionsError,
     converge_partial_strategy,
     strategy_from_dict,
     strategy_to_dict,
@@ -40,6 +44,7 @@ from models.perp import get_perp_spec
 from models.symbols import OptionChainSnapshot, OptionQuote
 from run_trade.emergency import emergency_reduce_on_refusal, plan_emergency_buybacks
 from run_trade.executor import _execute_live_target, _resolve_strategy_target, run_strategy
+from run_trade.session import _persist_live_state, persist_emergency_fills
 from run_trade.state_errors import MarketDataUnavailable, StateConsistencyError
 from scripts.sim_exchange.exchange import SimExchange, rest_class
 from scripts.sim_exchange.market import StaticMarket
@@ -719,6 +724,355 @@ class EmergencyChannelRealPlannerTest(_StateFileMixin, unittest.TestCase):
         self.assertEqual(saved.audit_log[-1]["outcome"], "executed")
         self.assertEqual([(f["instrument"], f["action"]) for f in saved.fills], [(self.short, "buy")])
         self.assertEqual(saved.actual_positions, {}, "本地记录不动：下次仍因仓位不一致拒绝")
+
+
+
+# ---------------------------------------------------------------------------
+# 复审 B-1 / B-2：冷启动与本地状态内容损坏的失败分类（进 / 不进降风险通道的边界）
+# ---------------------------------------------------------------------------
+
+LONG_P1 = "BTC-260717-80000-P"     # 快照内的多头 Put
+LONG_P2 = "BTC-260717-70000-P"     # 快照内的第二条同向多头 Put
+OFF_CHAIN = "BTC-261225-50000-P"   # 不在当日快照里的合约
+
+
+def _d2_cache(*, with_snapshot: bool = True) -> dict:
+    snap = OptionChainSnapshot(
+        "t", "BTC", datetime(2026, 7, 10, 9, tzinfo=UTC),
+        [_quote(SHORT_PUT), _quote(LONG_P1, mark=0.005), _quote(LONG_P2, mark=0.003)],
+    )
+    uc = pd.DataFrame({"BTC": [100_000.0]}, index=pd.DatetimeIndex([pd.Timestamp(D2)]))
+    return {"snapshots": [snap] if with_snapshot else [], "underlying_close": uc}
+
+
+def _d2_factor() -> pd.DataFrame:
+    index = pd.DatetimeIndex([pd.Timestamp(D2)])
+    return pd.DataFrame({"iv_rank": [0.1], "atm_iv": [0.5], "regime": ["normal"]}, index=index)
+
+
+def _adopted_state(positions: dict) -> None:
+    """adopt_live_state 收敛不了时写出的形状：actual_positions = 交易所仓位、strategy = None。"""
+    LiveExecutionState(decision_date=D, status="confirmed", desired_positions=dict(positions),
+                       actual_positions=dict(positions), phase="adopted").save()
+
+
+_UNREPRESENTABLE = {
+    "多头 perp": ({PERP_COL: 1_000.0}, "多头 perp"),
+    "快照外合约": ({OFF_CHAIN: -1.0}, "不在当前期权链快照中"),
+    "同向两条多头期权": ({LONG_P1: 0.5, LONG_P2: 0.5}, "同向多头期权不止一条"),
+}
+
+
+class ColdStartErrorScopeTest(_StateFileMixin, unittest.TestCase):
+    """复审 B-1：冷启动（--adopt-state 清空 strategy 之后）与收敛路径同口径分类。
+
+    修复前 strategy_from_positions 的「仓位无法表示」是裸 RuntimeError，落到 run_strategy
+    的 except Exception → 不进降风险通道；收敛路径上同一根因却是 StateConsistencyError。
+    """
+
+    def _resolve(self, actual: dict, *, cache: dict | None = None, step2=None):
+        with (
+            patch("run_trade.executor.load_cache", return_value=cache or _d2_cache()),
+            patch("run_trade.executor.run_step2", side_effect=step2 or KeyError("propose 不应被调用")),
+        ):
+            return _resolve_strategy_target(copy.deepcopy(_CFG), execute=True, actual=actual, decision_date=D2)
+
+    def test_unrepresentable_positions_are_state_consistency_error(self) -> None:
+        for name, (positions, detail) in _UNREPRESENTABLE.items():
+            with self.subTest(name):
+                _adopted_state(positions)
+                with self.assertRaises(StateConsistencyError) as ctx:
+                    self._resolve(dict(positions))
+                self.assertIn("冷启动", str(ctx.exception))
+                self.assertIn(detail, str(ctx.exception))
+                self.assertIsInstance(ctx.exception.__cause__, UnrepresentablePositionsError)
+                saved = LiveExecutionState.load()
+                self.assertEqual((saved.strategy, saved.audit_log), (None, []), "分类失败不得改动本地状态")
+
+    def test_representable_positions_still_resolve(self) -> None:
+        """对照：可表示的仓位照常冷启动重建并单日决策（包装不误伤正常路径）。"""
+        _adopted_state({SHORT_PUT: -1.0})
+        target, _phase, _regime, proposed = self._resolve({SHORT_PUT: -1.0}, step2=lambda _cfg, **_kw: _d2_factor())
+        self.assertAlmostEqual(target[SHORT_PUT], -1.0)
+        self.assertEqual([leg.quote.raw_symbol for leg in strategy_from_dict(proposed)[0].shorts], [SHORT_PUT])
+
+    def test_snapshot_unavailable_is_not_state_consistency_error(self) -> None:
+        """冷启动取不到当日快照（行情类）：拒绝，但不进降风险通道。"""
+        _adopted_state({SHORT_PUT: -1.0})
+        with self.assertRaises(RuntimeError) as ctx:
+            self._resolve({SHORT_PUT: -1.0}, cache=_d2_cache(with_snapshot=False))
+        self.assertNotIsInstance(ctx.exception, StateConsistencyError)
+
+    def test_propose_failure_after_reconstruction_is_not_state_consistency_error(self) -> None:
+        _adopted_state({SHORT_PUT: -1.0})
+        with self.assertRaises(KeyError):
+            self._resolve({SHORT_PUT: -1.0}, step2=KeyError("iv_rank"))
+
+    def test_only_unrepresentable_error_is_wrapped(self) -> None:
+        """重建过程中的其他异常（代码缺陷 / 数据形状）不包装：包装范围不重蹈 C-1 的宽口径。"""
+        _adopted_state({SHORT_PUT: -1.0})
+        with (
+            patch("run_trade.executor.strategy_from_positions", side_effect=TypeError("bug")),
+            self.assertRaises(TypeError),
+        ):
+            self._resolve({SHORT_PUT: -1.0})
+
+
+def _valid_state_payload(**overrides) -> dict:
+    """save() 会写出的合法状态：committed strategy = 交易所仓位 = 一条空头 Put。"""
+    payload = asdict(LiveExecutionState(
+        decision_date=D, status="confirmed", desired_positions={SHORT_PUT: -1.0},
+        actual_positions={SHORT_PUT: -1.0}, order_ids=["o1"], phase="cash",
+        fills=[_fill(SHORT_PUT, "sell", 1.0, 0.02, "o1")], gross_option_cashflow_btc=0.02,
+        strategy=_blob([_leg(SHORT_PUT, 1.0)]), strategy_committed_at="2026-07-09T09:05:00+00:00",
+        audit_log=[{"kind": "auto_converge"}],
+    ))
+    payload.update(overrides)
+    return payload
+
+
+def _strategy_without_quote() -> dict:
+    blob = _blob([_leg(SHORT_PUT, 1.0)])
+    del blob["shorts"][0]["quote"]
+    return blob
+
+
+# 合法 JSON、字段非法（复审 B-2）。前两条是复审报告 §2.3 的原例。
+_CORRUPT_FIELDS = {
+    "strategy 短腿缺 quote": dict(strategy=_strategy_without_quote()),
+    "actual_positions 是 list": dict(actual_positions=[[SHORT_PUT, -1.0]]),
+    "actual_positions 张数非数字": dict(actual_positions={SHORT_PUT: "abc"}),
+    "actual_positions 张数是字符串数字": dict(actual_positions={SHORT_PUT: "-1"}),
+    "strategy 是 list": dict(strategy=[1, 2]),
+    "decision_date 是整数": dict(decision_date=20260709, status="partial"),
+    "partial 的 pending_strategy 损坏": dict(status="partial", pending_strategy={"shorts": [{"tenor": "weekly"}]}),
+    "fills 混入非 dict": dict(fills=["garbage"]),
+    "gross_option_cashflow_btc 是字符串": dict(gross_option_cashflow_btc="0.02"),
+    "audit_log 不是 list": dict(audit_log=5),
+    # 合并 P3-5 后新增登记的字段与取值约束（原 _valid_payload 的 status 枚举）
+    "status 不是 confirmed / partial": dict(status="done"),
+    "config_hash 不是字符串": dict(config_hash=123),
+}
+
+# 文件本身不可用（P3-5 范围）：不可读 / JSON 损坏 / 不是状态文件 / 仅剩 .bak → StateReadError，
+# 拒绝执行、不进降风险通道、不冷启动。值为 (主文件内容或 None=不存在, .bak 内容或 None)。
+_UNREADABLE_FILES = {
+    "JSON 截断": ('{"decision_date": "2026-07-09", "sta', None),
+    "不是状态文件": ('{"phase": "cash"}', None),
+    "不是 JSON 对象": ("[1, 2]", None),
+    "仅剩 .bak": (None, "valid"),
+    "主文件损坏、.bak 合法": ("not json", "valid"),
+}
+
+
+def _write_state_files(path: Path, main: str | None, bak: str | None) -> dict[Path, str]:
+    """按 _UNREADABLE_FILES 的取值写主文件与 .bak（"valid" = 合法状态），返回写后的文件内容。"""
+    written = {}
+    for target, content in ((path, main), (Path(str(path) + ".bak"), bak)):
+        if content is None:
+            target.unlink(missing_ok=True)
+            continue
+        target.write_text(json.dumps(_valid_state_payload()) if content == "valid" else content, encoding="utf-8")
+        written[target] = target.read_text(encoding="utf-8")
+    return written
+
+
+class LocalStateContentScopeTest(_StateFileMixin, unittest.TestCase):
+    """复审 B-2：本地状态「合法 JSON、字段非法」归状态类（进降风险通道）。
+
+    修复前：字段非法 → load() 照样返回对象，随后在 positions_match / strategy_from_dict /
+    保证金闸门 / 落盘处抛 KeyError / AttributeError / TypeError → 不进通道（落盘那条还发生
+    在下单之后）。
+
+    与 P3-5 合并后的边界：文件本身不可用（不可读 / JSON 损坏 / 不是状态文件 / 仅剩 .bak）
+    是 StateReadError——拒绝、不进通道；load() 对字段非法抛 StateContentError，executor
+    取出原对象核对后归为 StateConsistencyError。
+    """
+
+    def _write(self, payload: dict) -> None:
+        self.path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def _resolve(self, *, execute: bool = True, actual: dict | None = None):
+        with (
+            patch("run_trade.executor.load_cache", return_value=_d2_cache()),
+            patch("run_trade.executor.run_step2", side_effect=KeyError("iv_rank")),
+        ):
+            return _resolve_strategy_target(
+                copy.deepcopy(_CFG), execute=execute,
+                actual={SHORT_PUT: -1.0} if actual is None else actual, decision_date=D2,
+            )
+
+    def test_corrupt_fields_are_state_consistency_error(self) -> None:
+        for name, overrides in _CORRUPT_FIELDS.items():
+            with self.subTest(name):
+                self._write(_valid_state_payload(**copy.deepcopy(overrides)))
+                with self.assertRaises(StateConsistencyError) as ctx:
+                    self._resolve()
+                self.assertIn("本地状态内容非法", str(ctx.exception))
+
+    def test_reported_problem_names_the_field(self) -> None:
+        self._write(_valid_state_payload(strategy=_strategy_without_quote()))
+        with self.assertRaises(StateConsistencyError) as ctx:
+            self._resolve()
+        self.assertIn("strategy 无法反序列化: KeyError", str(ctx.exception))
+        self._write(_valid_state_payload(actual_positions=[[SHORT_PUT, -1.0]]))
+        with self.assertRaises(StateConsistencyError) as ctx:
+            self._resolve()
+        self.assertIn("actual_positions 应为", str(ctx.exception))
+
+    def test_same_day_reuse_with_corrupt_strategy_is_refused_before_reuse(self) -> None:
+        """同日 confirmed 复用：修复前原样返回损坏的 blob，到保证金闸门（try 之外）才 KeyError。"""
+        self._write(_valid_state_payload(decision_date=D2, strategy=_strategy_without_quote()))
+        with self.assertRaises(StateConsistencyError):
+            self._resolve()
+
+    def test_plan_mode_is_classified_the_same(self) -> None:
+        self._write(_valid_state_payload(strategy=_strategy_without_quote()))
+        with self.assertRaises(StateConsistencyError):
+            self._resolve(execute=False, actual={})
+
+    def test_valid_state_with_propose_failure_is_not_state_consistency_error(self) -> None:
+        """对照：内容合法、与交易所一致 → 进入 propose；propose 失败照旧不进通道。"""
+        self._write(_valid_state_payload())
+        with self.assertRaises(KeyError) as ctx:
+            self._resolve()
+        self.assertNotIsInstance(ctx.exception, StateConsistencyError)
+
+    def test_unusable_file_is_state_read_error_not_state_consistency_error(self) -> None:
+        """P3-5 范围：文件不可用不进降风险通道（StateReadError 不是 StateConsistencyError 子类）。"""
+        for name, (main, bak) in _UNREADABLE_FILES.items():
+            for execute in (True, False):
+                with self.subTest(name, execute=execute):
+                    _write_state_files(self.path, main, bak)
+                    with self.assertRaises(StateReadError) as ctx:
+                        self._resolve(execute=execute)
+                    self.assertNotIsInstance(ctx.exception, StateConsistencyError)
+
+    def test_load_reports_content_error_with_the_raw_state(self) -> None:
+        """load() 本身对字段非法抛 StateContentError（不是 StateReadError），其余调用方 fail-closed。"""
+        for name, overrides in _CORRUPT_FIELDS.items():
+            with self.subTest(name):
+                self._write(_valid_state_payload(**copy.deepcopy(overrides)))
+                with self.assertRaises(StateContentError) as ctx:
+                    LiveExecutionState.load()
+                self.assertNotIsInstance(ctx.exception, StateReadError)
+                self.assertTrue(ctx.exception.problems)
+                self.assertEqual(ctx.exception.state.decision_date, overrides.get("decision_date", D))
+
+    def test_emergency_fills_are_booked_on_corrupt_state_without_repairing_it(self) -> None:
+        """降风险通道正是因内容非法而运行：成交照样追加记账，非法字段原样保留，下次仍拒绝。"""
+        self._write(_valid_state_payload(actual_positions=[[SHORT_PUT, -1.0]]))
+        persist_emergency_fills([_fill(SHORT_PUT, "buy", 1.0, 0.03, "em-1")], decision_date=D2,
+                                audit={"kind": "emergency_reduce"})
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual([f["order_id"] for f in raw["fills"]], ["o1", "em-1"])
+        self.assertAlmostEqual(raw["gross_option_cashflow_btc"], 0.02 - 0.03)
+        self.assertEqual(raw["actual_positions"], [[SHORT_PUT, -1.0]], "非法字段不修不改")
+        self.assertEqual(raw["audit_log"][-1]["kind"], "emergency_reduce")
+        with self.assertRaises(StateConsistencyError):
+            self._resolve()
+
+    def test_normal_persist_refuses_corrupt_state(self) -> None:
+        """常规落盘（confirmed / partial / adopt）不吞内容非法：抛 StateContentError，文件不被覆盖。"""
+        self._write(_valid_state_payload(fills=["garbage"]))
+        before = self.path.read_text(encoding="utf-8")
+        with self.assertRaises(StateContentError):
+            _persist_live_state(decision_date=D2, status="confirmed", desired={}, actual={},
+                                order_ids=[], phase="cash", regime="normal")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+
+    def test_every_state_field_has_a_registered_shape(self) -> None:
+        self.assertEqual(set(_FIELD_SHAPES), {item.name for item in fields(LiveExecutionState)})
+
+    def test_states_written_by_real_writers_have_no_content_problems(self) -> None:
+        """误报防线：真实落盘路径写出的状态（含旧版 v1 文件）核对为空。"""
+        _persist_live_state(
+            decision_date=D, status="partial", desired={SHORT_PUT: -1.0}, actual={SHORT_PUT: -0.6},
+            order_ids=["o1", ""], fills=[_fill(SHORT_PUT, "sell", 0.6, 0.02, "o1")], phase="cash",
+            regime="normal", strategy=_blob([_leg(SHORT_PUT, 1.0)]), commit_strategy=True,
+            pending_strategy=_blob([_leg(SHORT_PUT, 0.6)]), audit={"kind": "auto_converge"},
+        )
+        self.assertEqual(LiveExecutionState.load().content_problems(), [])
+        self.path.unlink()
+        persist_emergency_fills([_fill(SHORT_PUT, "buy", 1.0, 0.03, "em-1")], decision_date=D,
+                                audit={"kind": "emergency_reduce"})
+        self.assertEqual(LiveExecutionState.load().content_problems(), [])
+        legacy = _valid_state_payload()
+        legacy["actual_option_cashflow_btc"] = legacy.pop("gross_option_cashflow_btc")
+        del legacy["version"], legacy["pending_strategy"], legacy["audit_log"]
+        self._write(legacy)
+        self.assertEqual(LiveExecutionState.load().content_problems(), [])
+
+    def test_non_finite_quantities_are_rejected(self) -> None:
+        for bad in (math.nan, math.inf, True):
+            with self.subTest(bad=bad):
+                state = LiveExecutionState(actual_positions={SHORT_PUT: bad})
+                self.assertEqual(len(state.content_problems()), 1)
+
+
+class RunStrategyRealResolveScopeTest(_StateFileMixin, unittest.TestCase):
+    """run_strategy + 真实 _resolve_strategy_target：B-1 / B-2 的失败是否进降风险通道（端到端分类）。"""
+
+    def _run(self, actual: dict, *, step2=None):
+        cfg = {**copy.deepcopy(_CFG), "data": {}, "account": {}}
+        with (
+            patch("run_trade.executor._prepare_live_context",
+                  return_value=(object(), type("P", (), {"symbol": "BTC-PERPETUAL"})(),
+                                {"equity": 1.0}, dict(actual))),
+            # P3-8：run_strategy 用 run_step1 返回的内存快照贯穿 resolve / 冷启动 / 收敛，不再回读缓存文件
+            patch("run_trade.executor.run_step1", return_value=_d2_cache()),
+            patch("run_trade.executor.load_cache", side_effect=AssertionError("应复用 run_step1 的内存快照")),
+            patch("run_trade.executor.run_step2", side_effect=step2 or KeyError("iv_rank")),
+            patch("run_trade.executor.decision_time_check", return_value=None),
+            patch("run_trade.executor.emergency_reduce_on_refusal") as emergency,
+            patch("run_trade.executor._projected_margin_allowed", return_value=False),
+        ):
+            rc = run_strategy(cfg, execute=True)
+        return rc, emergency
+
+    def test_cold_start_unrepresentable_runs_emergency_channel(self) -> None:
+        for name, (positions, _detail) in _UNREPRESENTABLE.items():
+            with self.subTest(name):
+                _adopted_state(positions)
+                rc, emergency = self._run(positions)
+                self.assertEqual(rc, 1)
+                emergency.assert_called_once()
+                self.assertEqual(emergency.call_args.kwargs["actual"], positions)
+                self.assertIn("冷启动", emergency.call_args.kwargs["reason"])
+
+    def test_corrupt_local_state_runs_emergency_channel(self) -> None:
+        for name in ("strategy 短腿缺 quote", "actual_positions 是 list"):
+            with self.subTest(name):
+                self.path.write_text(json.dumps(_valid_state_payload(**copy.deepcopy(_CORRUPT_FIELDS[name]))),
+                                     encoding="utf-8")
+                rc, emergency = self._run({SHORT_PUT: -1.0})
+                self.assertEqual(rc, 1)
+                emergency.assert_called_once()
+                self.assertIn("本地状态内容非法", emergency.call_args.kwargs["reason"])
+
+    def test_unusable_state_file_refuses_without_emergency_channel(self) -> None:
+        """P3-5 对照：文件不可用 → 拒绝（退出 1），不进通道、不冷启动、不改写任何文件。"""
+        for name, (main, bak) in _UNREADABLE_FILES.items():
+            with self.subTest(name):
+                before = _write_state_files(self.path, main, bak)
+                with patch("run_trade.executor._resolve_cold_start") as cold_start:
+                    rc, emergency = self._run({SHORT_PUT: -1.0})
+                self.assertEqual(rc, 1)
+                emergency.assert_not_called()
+                cold_start.assert_not_called()
+                self.assertEqual({p: p.read_text(encoding="utf-8") for p in before}, before)
+
+    def test_propose_failure_does_not_run_emergency_channel(self) -> None:
+        """不进通道的对照：冷启动与 committed strategy 两条路径上 propose 失败（数据 / 因子）。"""
+        for name, setup in (
+            ("冷启动", lambda: _adopted_state({SHORT_PUT: -1.0})),
+            ("committed strategy", lambda: self.path.write_text(json.dumps(_valid_state_payload()), encoding="utf-8")),
+        ):
+            with self.subTest(name):
+                setup()
+                rc, emergency = self._run({SHORT_PUT: -1.0})
+                self.assertEqual(rc, 1)
+                emergency.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ import pandas as pd
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from execution.fills import option_fill_cashflow
-from execution.live_state import LiveExecutionState, positions_match
+from execution.live_state import LiveExecutionState, StateContentError, positions_match
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
 from models.perp import get_perp_symbol
@@ -95,14 +95,25 @@ def _option_cashflow(fills: list[dict]) -> float:
 
 def _prepare_fill_state(
     fills: list[dict] | None,
+    *,
+    tolerate_bad_content: bool = False,
 ) -> tuple[LiveExecutionState | None, list[dict], list[dict], float]:
     """状态推进的唯一计算入口：读旧状态 → 去重 → 汇总现金流。
 
     返回 (previous, new_fills, all_fills, option_cashflow)。此前
     run_trade/executor 与本函数各持一份逐行拷贝（二次 load + 重算去重），
     任一侧改动容差/键策略即静默漂移——收口后 executor 只消费返回值。
+
+    tolerate_bad_content：只给降风险通道记账用。通道本来就可能因「本地状态内容非法」
+    （复审 B-2）而运行，此时照原样取出旧对象追加成交，其余字段不动——下一次运行仍因
+    内容非法拒绝，直到人工修复。StateReadError（不可读 / 仅剩 .bak）一律上抛。
     """
-    previous = LiveExecutionState.load()
+    try:
+        previous = LiveExecutionState.load()
+    except StateContentError as exc:
+        if not tolerate_bad_content:
+            raise
+        previous = exc.state
     existing_fills = list(previous.fills) if previous else []
     new_fills = _new_unique_fills(existing_fills, fills or [])
     # 不截断 fills（审计 D1/cluster 1，C4 回归根因）：reconcile 从 all_fills 重建
@@ -194,9 +205,11 @@ def persist_emergency_fills(
     通道只在「状态核对拒绝按策略决策」时运行，本地记录的仓位 / strategy 本来就不
     可信；保持 actual_positions 不变，下一次运行仍因仓位不一致拒绝，直到人工
     --adopt-state（adopt 沿用这里追加的 fills，权利金现金流不丢）。无本地状态时
-    新建一份 actual_positions 为空的 partial 记录，效果相同。
+    新建一份 actual_positions 为空的 partial 记录，效果相同。本地状态内容非法（复审
+    B-2）时照原样追加，字段不修不改；记账字段（fills / audit_log / 现金流）本身损坏时
+    仍会失败（复审 C-R1 遗留）。
     """
-    previous, new_fills, all_fills, option_cashflow = _prepare_fill_state(fills)
+    previous, new_fills, all_fills, option_cashflow = _prepare_fill_state(fills, tolerate_bad_content=True)
     record = {**audit, "at": datetime.now(UTC).isoformat()}
     if previous is None:
         if not new_fills:

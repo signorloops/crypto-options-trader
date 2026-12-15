@@ -220,6 +220,8 @@
 ### P3-5 状态文件「存在但不可读」被当成「无状态」
 
 > **修复状态（fix-p3-cleanup）** 仅主文件和备份都不存在时允许冷启动。不可读或仅余备份时，执行与采纳都拒绝，巡检只读备份并告警。保留两份文件，人工核对仓位、补齐成交后恢复主文件，无自动清空开关。
+>
+> **与复审 B-2 合并后（handoff §0.33）** `StateReadError` 只管文件本身不可用：不可读、JSON 损坏、不是状态文件、仅剩 `.bak`。确是状态文件但字段形状或取值非法时，`load()` 改抛 `StateContentError`，不回退 `.bak`。执行侧把它归为 `StateConsistencyError`，进降风险通道。status、account、adopt 和常规落盘同样拒绝，巡检告警。原 `_valid_payload` 的各项检查都保留在 `content_problems` 中，status 枚举也在其中。
 
 - **位置**：`execution/live_state.py:36-51, 69-77`（`OSError` / `ValueError` → None）；`io_durability.py:68-72, 88-100`；`run_trade/executor.py:272-275, 308-314`。
 - **触发条件**：主文件和 `.bak` 都不可读（磁盘错误、权限被改、手工编辑出错），或只有主文件损坏、`.bak` 是更早的检查点。

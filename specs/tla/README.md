@@ -120,7 +120,7 @@ D3  决策基于 {put}@D1：它不知道 D2 的 perp 和 lots，会重新做一�
 
 ### F7：macOS fsync
 
-在 `FULL_FSYNC = FALSE` 下，`save()` 返回后掉电，主文件和 `.bak`（`copy2` 从未 fsync）可能同时不可读，`load_with_bak` 返回 None。下游是 fail-closed 的（「账户有仓位但无本地状态」→ adopt），但 fills 账本会丢失。只有真正掉电才触发，内核 panic 不影响盘缓存，所以定为低。
+在 `FULL_FSYNC = FALSE` 下，`save()` 返回后掉电，主文件和 `.bak`（`copy2` 从未 fsync）可能同时不可读，`load_with_bak` 返回 None。下游是 fail-closed 的（「账户有仓位但无本地状态」→ adopt），但 fills 账本会丢失。（深审 P3-5 之后 `LiveExecutionState.load` 不再走 `load_with_bak`：双双不可读抛 `StateReadError`，空仓账户也拒绝冷启动、不覆盖文件；fills 账本丢失的结论不变。）只有真正掉电才触发，内核 panic 不影响盘缓存，所以定为低。
 
 ## 3. 修复规则（均已在 `FIX = TRUE` 下验证）
 
@@ -146,8 +146,11 @@ D3  决策基于 {put}@D1：它不知道 D2 的 perp 和 lots，会重新做一�
 **`NoStaleRefusal` 的前提（复审 B2，2026-12-15 标注）。** 模型把自动收敛当作总能成功：只要空闲、partial、跨日、本地记录的仓位与交易所一致，就不得拒绝。**实现比模型弱**——收敛是一个可能失败的操作，失败时照旧拒绝（fail-closed），模型里没有这个分支。因此读这条不变式时必须带上前提：
 
 - **前提**：自动收敛成功（`converge_partial_strategy` 能由交易所仓位与两份账本重建出一个账本，且重建结果通过 `strategy_book_matches`）。
-- **前提不成立时仍会拒绝**（这是有意的，不是回归）：多头 perp（BTC 本位策略只持空 perp）；同向两条多头期权；两份账本都不认识、也不在当日快照里的实时合约；收敛所需的行情取不到（实盘 cache / 当日快照 / spot 不可用）；重做结算的腿缺其到期日的交割价；收敛结果与交易所仍不一致。
-- 拒绝时的行为：`run_trade/executor.py::run_strategy` 抛 `StateConsistencyError`（状态 / 收敛类）→ 按交易所实际仓位跑降风险通道（`run_trade/emergency.py`，只买回短腿、reduce-only、须超紧急线）；行情不可用（`MarketDataUnavailable`）与 propose 阶段异常不进该通道（复审 B1）。两种情况都拒绝按策略决策、退出码 1，直到人工 `--adopt-state`。
+- **前提不成立（收敛失败）时仍会拒绝**（这是有意的，不是回归）：
+  - 状态类（`StateConsistencyError`，进降风险通道）：多头 perp（BTC 本位策略只持空 perp）；同向两条多头期权；两份账本都不认识、也不在当日快照里的实时合约；收敛结果与交易所仍不一致。
+  - 行情类（`MarketDataUnavailable`，不进通道）：收敛所需的行情取不到（实盘 cache / 当日快照 / spot 不可用）。
+- **不属于收敛失败**（复审 B-3 更正，2026-12-15）：重做结算的腿缺其到期日的交割价。此时收敛本身成功（execute 下收敛结果已先落盘），失败发生在其后的 propose 阶段（`run_trade/executor.py::_propose_single_day` → `_missing_settlement_prices`，execute 下拒绝以 spot 近似结算真实仓位），按 B1 属 propose 阶段异常，**不进**降风险通道。它同样让本轮被拒，但模型的 `Refuse` 只刻画状态核对拒绝、不刻画 propose 失败——这类数据缺失在任何一天都可能发生，与 partial 无关，不是 `NoStaleRefusal` 的反例。
+- 拒绝时的行为：`_resolve_strategy_target` 抛 `StateConsistencyError`（状态 / 收敛类）→ `run_strategy` 按交易所实际仓位跑降风险通道（`run_trade/emergency.py`，只买回短腿、reduce-only、须超紧急线）；行情不可用（`MarketDataUnavailable`）与 propose 阶段异常（含上面的缺交割价）不进该通道（复审 B1）。都拒绝按策略决策、退出码 1：状态类直到人工 `--adopt-state`；行情 / propose 类在数据恢复后下一轮自动重试（已落盘的收敛结果可重复收敛）。
 
 模型未改（`NoStaleRefusal` 与 `run_tlc.sh` 的断言保持原样）；若后续要在模型里补「收敛失败」分支，须同步 `run_tlc.sh` 的期望并以 CI `tla` job 实跑为准。
 

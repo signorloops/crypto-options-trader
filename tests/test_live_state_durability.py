@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from execution.live_state import LiveExecutionState
+from execution.live_state import LiveExecutionState, StateContentError, StateReadError
 
 
 class LiveStateDurabilityTest(unittest.TestCase):
@@ -43,14 +43,48 @@ class LiveStateDurabilityTest(unittest.TestCase):
         self.assertEqual(self.path.read_text(), "not json")
 
     def test_invalid_payload_does_not_look_like_empty_account(self) -> None:
-        for data in (
-            '[]', '{}', '{"phase":"cash"}', '{"actual_positions": {}, "fills": null}',
-            '{"actual_positions": [], "fills": []}', '{"actual_positions": {"BTC": NaN}, "fills": []}',
-            '{"actual_positions": {}, "fills": [], "gross_option_cashflow_btc": "bad"}',
+        """根本不是状态文件（P3-5）→ StateReadError：拒绝冷启动，也不进降风险通道。"""
+        for data in ('[]', '{}', '{"phase":"cash"}', '"text"', "null"):
+            with self.subTest(data=data):
+                self.path.write_text(data)
+                with self.assertRaises(StateReadError):
+                    LiveExecutionState.load(self.path)
+
+    def test_state_file_with_illegal_fields_is_content_error_not_read_error(self) -> None:
+        """确是状态文件、字段非法（复审 B-2 范围）→ StateContentError，与 StateReadError 分开。
+
+        合并 B-2 前这几条与上一条同归 StateReadError（P3 的 _valid_payload）；现在归内容
+        非法：run_trade/executor.py 据此进降风险通道，其余调用方照样拿不到对象（不会被当成
+        「无状态 = 空账户」）。
+        """
+        for data, field_name in (
+            ('{"actual_positions": {}, "fills": null}', "fills"),
+            ('{"actual_positions": [], "fills": []}', "actual_positions"),
+            ('{"actual_positions": {"BTC": NaN}, "fills": []}', "actual_positions"),
+            ('{"actual_positions": {}, "fills": [], "gross_option_cashflow_btc": "bad"}', "gross_option_cashflow_btc"),
+            ('{"decision_date": "2026-01-01", "status": "done"}', "status"),
+            ('{"actual_positions": {}, "fills": [], "strategy": [1, 2]}', "strategy"),
         ):
-            self.path.write_text(data)
-            with self.assertRaises(RuntimeError):
-                LiveExecutionState.load(self.path)
+            with self.subTest(data=data):
+                self.path.write_text(data)
+                with self.assertRaises(StateContentError) as ctx:
+                    LiveExecutionState.load(self.path)
+                self.assertNotIsInstance(ctx.exception, StateReadError)
+                self.assertTrue(any(p.startswith(field_name) for p in ctx.exception.problems), ctx.exception.problems)
+                self.assertIsInstance(ctx.exception.state, LiveExecutionState)
+                self.assertEqual(ctx.exception.state.content_problems() + ctx.exception.state.strategy_problems(),
+                                 ctx.exception.problems)
+
+    def test_illegal_fields_do_not_fall_back_to_bak(self) -> None:
+        """主文件字段非法时不回退 .bak（复审 C-R4）：即便有合法 .bak，也报内容非法、主文件原样保留。"""
+        LiveExecutionState(phase="cash", gross_option_cashflow_btc=0.5).save(self.path)
+        LiveExecutionState(phase="short_put", gross_option_cashflow_btc=0.7).save(self.path)
+        self.path.write_text('{"actual_positions": [], "fills": []}', encoding="utf-8")
+        for allow_backup in (False, True):
+            with self.subTest(allow_backup=allow_backup), self.assertRaises(StateContentError) as ctx:
+                LiveExecutionState.load(self.path, allow_backup=allow_backup)
+            self.assertFalse(ctx.exception.state.recovered_from_backup)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), '{"actual_positions": [], "fills": []}')
 
     def test_missing_file_returns_none(self) -> None:
         self.assertIsNone(LiveExecutionState.load(self.path))

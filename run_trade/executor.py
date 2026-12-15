@@ -15,8 +15,9 @@ from config.paths import cache_path_for
 from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
-from execution.live_state import LiveExecutionState, positions_match
+from execution.live_state import LiveExecutionState, StateContentError, positions_match
 from execution.strategy_state import (
+    UnrepresentablePositionsError,
     reconcile_strategy_to_actual,
     strategy_from_dict,
     strategy_from_positions,
@@ -220,10 +221,16 @@ def _resolve_cold_start(
     if positions:
         snap, _day = _snapshot_for_decision(cache, decision_date, cfg)
         spot = float(cache["underlying_close"].iloc[-1, 0])
-        st, wings = strategy_from_positions(
-            positions, snap=snap, spot=spot, decision_date=decision_date,
-            daily_max_dte=int(cfg.get("wheel", {}).get("daily_max_dte", 3)),
-        )
+        try:
+            st, wings = strategy_from_positions(
+                positions, snap=snap, spot=spot, decision_date=decision_date,
+                daily_max_dte=int(cfg.get("wheel", {}).get("daily_max_dte", 3)),
+            )
+        except UnrepresentablePositionsError as exc:
+            # 与 _converge_partial_basis 同口径（复审 B-1）：仓位无法表示（多头 perp / 同向
+            # 多条多头期权 / 快照外合约）是状态类失败，进降风险通道。只包这一种：上面取
+            # cache / 快照 / spot 失败与其后的 propose 异常照旧不进通道。
+            raise StateConsistencyError(f"冷启动重建失败（交易所仓位无法表示）: {exc}") from exc
         logger.warning(f"无 committed strategy：由交易所实际仓位重建策略状态（{len(positions)} 个仓位），单日决策")
     else:
         st, wings = WheelState(), {}
@@ -326,6 +333,30 @@ def _converge_partial_basis(
     return replace(live_state, strategy=blob, pending_strategy=None)
 
 
+def _check_local_state_content(live_state: LiveExecutionState) -> None:
+    """本地状态「合法 JSON、字段非法」→ ``StateConsistencyError``（复审 B-2）。
+
+    修复前字段非法的文件照样构造成对象，随后在 ``positions_match`` / ``strategy_from_dict``
+    / 保证金闸门 / 落盘处抛 KeyError、AttributeError 等普通异常，不进通道。这里在任何决策
+    之前一次核对：逐字段形状（``LiveExecutionState.content_problems``）+ strategy /
+    pending_strategy 用真实反序列化器试解析（``strategy_problems``）——与 ``load()`` 抛
+    ``StateContentError`` 用的是同一套核对。
+
+    与 P3-5 的边界：文件不可读 / JSON 损坏 / 根本不是状态文件 / 仅剩 .bak 是
+    ``StateReadError``（拒绝、不进通道），不经过这里。
+
+    试解析只证明 ``strategy_from_dict`` 能跑通：它对嵌套字段宽松（复审 B-R1，如
+    premium.ledger 元素、quote 数值字段不核对），这类损坏仍可能到 propose 才抛普通异常、
+    不进通道。
+    """
+    problems = live_state.content_problems() + live_state.strategy_problems()
+    if problems:
+        raise StateConsistencyError(
+            "本地状态内容非法（合法 JSON、字段损坏）: " + "; ".join(problems)
+            + "。请人工修复状态文件（可对照 .bak）后再运行 --adopt-state"
+        )
+
+
 def _resolve_strategy_target(
     cfg: dict,
     *,
@@ -334,7 +365,17 @@ def _resolve_strategy_target(
     decision_date: str,
     cache: dict | None = None,
 ) -> tuple[dict[str, float], str, str, dict | None]:
-    live_state = LiveExecutionState.load()
+    """解析本轮目标。失败分类见 run_trade/state_errors.py：只有 ``StateConsistencyError``
+    （本地状态内容非法 / 与交易所不一致 / 收敛失败 / 冷启动仓位无法表示）进降风险通道。"""
+    # load() 的两类失败分开处理：StateReadError（不可读 / JSON 损坏 / 非状态文件 / 仅剩 .bak，
+    # P3-5）原样上抛——拒绝执行、不进降风险通道；StateContentError（合法 JSON、字段非法）
+    # 取出照原样构造的对象，交给下面的内容核对归为 StateConsistencyError（复审 B-2）。
+    try:
+        live_state = LiveExecutionState.load()
+    except StateContentError as exc:
+        live_state = exc.state
+    if live_state is not None:
+        _check_local_state_content(live_state)
     if execute and live_state and live_state.config_hash and live_state.config_hash != live_config_hash(cfg):
         logger.warning("生效配置与上次执行不同，上次 SHA256=%s", live_state.config_hash)
     if execute and actual is not None:

@@ -7,6 +7,7 @@
 - 交易所维持保证金 / 权益 > margin.exchange_mm_limit；
 - 本地压力损失 / 权益 > margin.emergency_reduce_limit（按当前指数价重算）；
 - 本地状态与交易所仓位不一致 / 上次执行停在 partial / 账户有仓位但无本地状态；
+- 本地状态文件不可读 / 只剩 .bak / 字段内容非法（不当作「无状态」，也不崩溃）；
 - 有挂单残留（每轮执行后订单应已成交或撤销）；
 - 已过当日决策时刻但今天还没有成功决策（cron 漏跑）。
 
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from execution.live_state import LiveExecutionState, StateReadError, positions_match
+from execution.live_state import LiveExecutionState, StateContentError, StateReadError, positions_match
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
 from models.margin import (
@@ -280,9 +281,11 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     state_error = ""
     try:
         live_state = LiveExecutionState.load(allow_backup=True)
-    except StateReadError as exc:
+    except (StateReadError, StateContentError) as exc:
+        # 不可读（P3-5）与字段非法（复审 B-2）都告警；压力损失退回只按交易所仓位估算，
+        # 也不把它报成「账户有仓位但无本地状态」。
         live_state = None
-        state_error = str(exc)
+        state_error = f"本地状态不可用: {exc}"
     quotes = (
         _fetch_position_quotes(rebalancer.rest, actual, spot=spot, now=now)
         if actual and math.isfinite(spot) and spot > 0

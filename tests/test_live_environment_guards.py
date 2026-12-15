@@ -10,7 +10,7 @@ import pytest
 from conftest import FakeDeribitRest, make_rebalancer
 
 from config.loader import live_config_hash, live_config_json, load_config
-from execution.live_state import LiveExecutionState, StateReadError
+from execution.live_state import LiveExecutionState, StateContentError, StateReadError
 from run_trade.executor import _resolve_strategy_target, run_strategy
 from run_trade.monitor import run_monitor
 from run_trade.session import _persist_live_state
@@ -191,3 +191,74 @@ def test_bad_state_refuses_empty_account_without_emergency_or_overwrite(tmp_path
     emergency.assert_not_called()
     save.assert_not_called()
     assert path.read_text() == "truncated"
+
+
+# 合法 JSON、字段非法（复审 B-2）：P3-5 之外的其余 load() 调用方不得崩出未分类异常，
+# 也不得把它当成「无本地状态 = 空账户」。
+_SYM = "BTC-18DEC26-90000-P"
+_CORRUPT_STATES = {
+    "actual_positions 是 list": {"decision_date": "2026-12-10", "status": "confirmed",
+                                 "actual_positions": [[_SYM, -1]], "fills": []},
+    "strategy 短腿缺 quote": {"decision_date": "2026-12-10", "status": "confirmed",
+                            "actual_positions": {_SYM: -1}, "fills": [],
+                            "strategy": {"shorts": [{"tenor": "weekly"}]}},
+    "status 非法": {"decision_date": "2026-12-10", "status": "done", "actual_positions": {_SYM: -1}, "fills": []},
+}
+
+
+def _redirect_load(path):
+    load = LiveExecutionState.load
+    return patch.object(LiveExecutionState, "load", side_effect=lambda *_a, **kw: load(path, **kw))
+
+
+@pytest.mark.parametrize("name", list(_CORRUPT_STATES))
+def test_monitor_alerts_on_corrupt_state_without_crash_or_empty_account(tmp_path, name):
+    path = tmp_path / "execution_state.json"
+    path.write_text(json.dumps(_CORRUPT_STATES[name]))
+    reb = MagicMock()
+    reb.get_account_summary.return_value = {"equity": 1, "maintenance_margin": 0.01}
+    reb.get_open_orders.return_value = []
+    reb.rest.private_get.return_value = []
+    reb.rest.public_get.side_effect = lambda method, params: (
+        {"index_price": 100_000} if method == "public/get_index_price" else {}
+    )
+    with (
+        patch("deribit.executor.OptionsRebalancer", return_value=reb),
+        patch("run_trade.session._actual_positions", return_value={_SYM: -1.0}),
+        patch("execution.lock.live_execution_lock_age", return_value=None),
+        _redirect_load(path),
+        patch("run_trade.alerts.send_monitor_alert") as send,
+    ):
+        assert run_monitor(load_config(), now=pd.Timestamp("2026-12-10 12:00", tz="UTC")) == 2
+    report = send.call_args.args[1]
+    assert any("内容非法" in msg for msg in report.alerts), report.alerts
+    assert not any("无本地实盘状态" in msg for msg in report.alerts + report.info)
+    assert any("按交易所仓位估算" in msg for msg in report.info), "压力损失退回按交易所仓位估算"
+    assert json.loads(path.read_text()) == _CORRUPT_STATES[name]
+
+
+@pytest.mark.parametrize("name", list(_CORRUPT_STATES))
+def test_status_and_adopt_refuse_corrupt_state_with_named_fields(tmp_path, name):
+    from run_trade.cli import show_status
+    from run_trade.session import adopt_live_state
+
+    path = tmp_path / "execution_state.json"
+    path.write_text(json.dumps(_CORRUPT_STATES[name]))
+    reb = MagicMock()
+    reb.get_open_orders.return_value = []
+    reb.rest.private_get.return_value = []
+    perp = MagicMock(symbol="BTC-PERPETUAL")
+    field_name = name.split()[0]
+    with (
+        _redirect_load(path),
+        patch.object(LiveExecutionState, "save") as save,
+        patch("run_trade.session._prepare_live_context", return_value=(reb, perp, {}, {_SYM: -1.0})),
+        patch("run_trade.session.pd.Timestamp.utcnow", return_value=pd.Timestamp("2026-12-10 12:00", tz="UTC")),
+    ):
+        for call in (lambda: show_status(load_config()), lambda: adopt_live_state(load_config())):
+            with pytest.raises(StateContentError) as info:
+                call()
+            assert any(problem.startswith(field_name) for problem in info.value.problems), info.value.problems
+            assert not isinstance(info.value, StateReadError)
+    save.assert_not_called()
+    assert json.loads(path.read_text()) == _CORRUPT_STATES[name]

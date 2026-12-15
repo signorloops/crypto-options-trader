@@ -178,7 +178,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 `CRYPTO_OPTIONS_CONFIG_DIR` 指向环境配置目录。加载顺序为仓库或安装包内的 `config/default.yaml`、环境目录的 `overrides.yaml`、`account.yaml`，最后应用凭据和通知环境变量。环境目录中旧的 `default.yaml` 副本会被忽略，请将有意覆盖的键迁到 `overrides.yaml`，核对 `account.yaml` 的网络选择。`--execute` 会记录脱敏后的生效配置及其 SHA256，配置变化时告警。用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指定可写输出目录。安装 wheel 后可用 `cot` 或 `python -m run_trade`。
 
-`--plan` 在内存计算，不写行情缓存或因子文件。执行和采纳状态前会检查所有币种的合约持仓，仅接受配置币种的期权和指定永续。期权或永续残单会阻止调仓。巡检按真实仓位和策略账本分别计算压力损失，取较大值，缺指数价时告警。主状态损坏或仅剩 `.bak` 时，执行和采纳均停止。备份仅供巡检和人工核对，请保留两份文件，核实仓位和缺失成交后再恢复主文件。
+`--plan` 在内存计算，不写行情缓存或因子文件。执行和采纳状态前会检查所有币种的合约持仓，仅接受配置币种的期权和指定永续。期权或永续残单会阻止调仓。巡检按真实仓位和策略账本分别计算压力损失，取较大值，缺指数价时告警。主状态损坏或仅剩 `.bak` 时，执行和采纳均停止。备份仅供巡检和人工核对，请保留两份文件，核实仓位和缺失成交后再恢复主文件。状态文件能解析但字段非法（如 `actual_positions` 是列表、`status` 不是 `confirmed` / `partial`、committed strategy 无法反序列化）则归为状态一致性失败：`--execute` 拒绝按策略下单，只跑 reduce-only 降风险检查；`--status`、`--account`、`--adopt-state` 拒绝并指出字段；`--monitor` 告警。请对照 `.bak` 手工修复。
 
 策略阶段输出 `output/substrat/strategy_ledger.csv`，记录 strategy action、premium cashflow、trade intent、risk decision 和 paper fill；Step3 现金汇总以 `premium_cashflow` 为准，`paper_fill` 只做成交审计。strict 风控下若压力损失超 `emergency_reduce_limit`，先强制买回 short option，仍不够则把 perp 缩减到线内，并买回因此失去 USD 覆盖的 Put。研究定仓跟随模拟 NAV（`NavTracker` 与策略同步记账），亏损之后的仓位会像实盘一样缩小。回测输出包括 `output/backtest/pnl.csv` 和可审计事件账本 `output/backtest/ledger.csv`；账本记录 option trade、option MTM、perp MTM、perp funding、perp rebalance 与 NAV snapshot。
 
