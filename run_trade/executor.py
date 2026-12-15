@@ -16,6 +16,7 @@ from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from execution.live_state import LiveExecutionState, positions_match
 from execution.strategy_state import (
+    UnrepresentablePositionsError,
     reconcile_strategy_to_actual,
     strategy_from_dict,
     strategy_from_positions,
@@ -218,10 +219,16 @@ def _resolve_cold_start(
     if positions:
         snap, _day = _snapshot_for_decision(cache, decision_date, cfg)
         spot = float(cache["underlying_close"].iloc[-1, 0])
-        st, wings = strategy_from_positions(
-            positions, snap=snap, spot=spot, decision_date=decision_date,
-            daily_max_dte=int(cfg.get("wheel", {}).get("daily_max_dte", 3)),
-        )
+        try:
+            st, wings = strategy_from_positions(
+                positions, snap=snap, spot=spot, decision_date=decision_date,
+                daily_max_dte=int(cfg.get("wheel", {}).get("daily_max_dte", 3)),
+            )
+        except UnrepresentablePositionsError as exc:
+            # 与 _converge_partial_basis 同口径（复审 B-1）：仓位无法表示（多头 perp / 同向
+            # 多条多头期权 / 快照外合约）是状态类失败，进降风险通道。只包这一种：上面取
+            # cache / 快照 / spot 失败与其后的 propose 异常照旧不进通道。
+            raise StateConsistencyError(f"冷启动重建失败（交易所仓位无法表示）: {exc}") from exc
         logger.warning(f"无 committed strategy：由交易所实际仓位重建策略状态（{len(positions)} 个仓位），单日决策")
     else:
         st, wings = WheelState(), {}
@@ -323,6 +330,36 @@ def _converge_partial_basis(
     return replace(live_state, strategy=blob, pending_strategy=None)
 
 
+# strategy_from_dict 是纯反序列化器：这些异常只可能来自输入 blob 的形状（复审 B-2）。
+_STRATEGY_BLOB_ERRORS = (LookupError, TypeError, ValueError, AttributeError, ArithmeticError)
+
+
+def _check_local_state_content(live_state: LiveExecutionState) -> None:
+    """本地状态「合法 JSON、字段非法」→ ``StateConsistencyError``（复审 B-2）。
+
+    JSON 本身损坏时 ``load()`` 返回 None，账户有仓位即按「无本地状态」拒绝并进降风险
+    通道；字段非法时 ``load()`` 照样返回对象，修复前随后在 ``positions_match`` /
+    ``strategy_from_dict`` / 保证金闸门 / 落盘处抛 KeyError、AttributeError 等普通异常，
+    不进通道——同一类「本地状态不可用」两种分类。这里在任何决策之前一次核对：
+    逐字段形状（``LiveExecutionState.content_problems``）+ strategy / pending_strategy 用
+    真实反序列化器试解析。通过之后，下游解析本地状态不会再因内容抛错。
+    """
+    problems = live_state.content_problems()
+    for name in ("strategy", "pending_strategy"):
+        blob = getattr(live_state, name)
+        if not isinstance(blob, dict):
+            continue  # None 合法；非 dict 已由 content_problems 报出
+        try:
+            strategy_from_dict(blob)
+        except _STRATEGY_BLOB_ERRORS as exc:
+            problems.append(f"{name} 无法反序列化: {type(exc).__name__}: {exc}")
+    if problems:
+        raise StateConsistencyError(
+            "本地状态内容非法（合法 JSON、字段损坏）: " + "; ".join(problems)
+            + "。请人工修复状态文件（可对照 .bak）后再运行 --adopt-state"
+        )
+
+
 def _resolve_strategy_target(
     cfg: dict,
     *,
@@ -330,7 +367,11 @@ def _resolve_strategy_target(
     actual: dict[str, float] | None,
     decision_date: str,
 ) -> tuple[dict[str, float], str, str, dict | None]:
+    """解析本轮目标。失败分类见 run_trade/state_errors.py：只有 ``StateConsistencyError``
+    （本地状态内容非法 / 与交易所不一致 / 收敛失败 / 冷启动仓位无法表示）进降风险通道。"""
     live_state = LiveExecutionState.load()
+    if live_state is not None:
+        _check_local_state_content(live_state)
     if execute and actual is not None:
         if live_state is None and actual:
             raise StateConsistencyError("账户已有仓位但无本地实盘状态；请先运行 --adopt-state")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,6 +15,60 @@ from models.instruments import PERP_COL
 from models.option_math import parse_option_symbol
 
 logger = logging.getLogger(__name__)
+
+# 每个持久化字段在 save() 写出时的形状（复审 B-2：「合法 JSON、字段非法」逐字段核对）。
+# 新增字段必须在此登记——tests/test_partial_convergence.py::LocalStateContentScopeTest
+# 钉住「每个 dataclass 字段都已登记」；漏登记时 content_problems 抛 KeyError（fail-closed）。
+_FIELD_SHAPES: dict[str, str] = {
+    "decision_date": "str",
+    "status": "str",
+    "desired_positions": "positions",
+    "actual_positions": "positions",
+    "order_ids": "list",
+    "fills": "dict_list",
+    "gross_option_cashflow_btc": "number",
+    "phase": "str",
+    "regime": "str",
+    "updated_at": "str",
+    "strategy": "optional_dict",
+    "strategy_committed_at": "str",
+    "pending_strategy": "optional_dict",
+    "audit_log": "dict_list",
+    "version": "int",
+}
+
+
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:  # 超出 float 范围的 JSON 整数
+        return False
+
+
+def _shape_problem(name: str, value: object, shape: str) -> str | None:
+    kind = type(value).__name__
+    if shape == "positions":
+        if not isinstance(value, dict):
+            return f"{name} 应为 {{合约: 张数}}，实际 {kind}"
+        bad = sorted(str(key) for key, qty in value.items() if not isinstance(key, str) or not _finite_number(qty))
+        return f"{name} 含非法张数: {', '.join(bad)}" if bad else None
+    if shape == "str":
+        ok = isinstance(value, str)
+    elif shape == "int":
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif shape == "number":
+        ok = _finite_number(value)
+    elif shape == "list":
+        ok = isinstance(value, list)
+    elif shape == "dict_list":
+        ok = isinstance(value, list) and all(isinstance(item, dict) for item in value)
+    elif shape == "optional_dict":
+        ok = value is None or isinstance(value, dict)
+    else:  # pragma: no cover - _FIELD_SHAPES 拼写错误
+        raise ValueError(f"未知字段形状 {shape!r}")
+    return None if ok else f"{name} 应为 {shape}，实际 {kind}"
 
 
 @dataclass
@@ -80,6 +135,23 @@ class LiveExecutionState:
             logger.warning("状态文件 %s 无法解析（可能损坏）", path)
             return None
         return payload if isinstance(payload, dict) else None
+
+    def content_problems(self) -> list[str]:
+        """逐字段核对形状（复审 B-2）：返回问题列表，空 = 每个字段都是 save() 会写出的类型。
+
+        ``load()`` 只保证文件是 JSON 对象；字段类型不对（``actual_positions`` 是 list、
+        张数是字符串 / NaN、``fills`` 里混了非 dict……）时 dataclass 照样构造成功，之后
+        在 ``positions_match`` / 落盘等处抛普通异常。调用方（``run_trade/executor.py``
+        ``_check_local_state_content``）据此把「本地状态内容非法」归为状态类失败。
+
+        只核对形状：``strategy`` / ``pending_strategy`` 的内部结构由调用方用真实反序列化器
+        （``strategy_from_dict``）核对；单条 fill 记录内部的字段不在此列。
+        """
+        return [
+            problem
+            for item in fields(self)
+            if (problem := _shape_problem(item.name, getattr(self, item.name), _FIELD_SHAPES[item.name]))
+        ]
 
     def save(self, path: Path = LIVE_STATE_PATH) -> None:
         ensure_output_dirs()
