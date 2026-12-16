@@ -16,7 +16,7 @@ from config.paths import cache_path_for
 from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
-from execution.fills import option_fill_cashflow, validate_fill_record
+from execution.fills import normalize_order_id, option_fill_cashflow, validate_fill_record
 from execution.live_state import (
     LiveExecutionState,
     StateContentError,
@@ -28,6 +28,7 @@ from execution.live_state import (
     resolve_state_path,
     unacknowledged_emergency_events,
 )
+from execution.orders import fill_average_price
 from execution.strategy_state import (
     UnrepresentablePositionsError,
     reconcile_strategy_to_actual,
@@ -513,21 +514,20 @@ def _resolve_strategy_target(
             )
     # 复审 R1 / R6：无论主状态检查点是否存在，均按生效状态路径核查独立降风险事件日志与检查点缺口。
     source_path = resolve_state_path(live_state=live_state)
-    if source_path is not None:
-        pending_emergency = [
-            ev for ev in unacknowledged_emergency_events(source_path)
-            if event_requires_manual_review(ev)
-        ]
-        if pending_emergency:
-            raise StateConsistencyError(
-                f"存在 {len(pending_emergency)} 条未核对的独立降风险事件记录；"
-                "请核对账户持仓与独立事件日志后运行 --adopt-state 明确采纳，方可恢复自动决策"
-            )
-        if live_state is None and emergency_journal_path(source_path).exists():
-            raise StateConsistencyError(
-                "未找到主状态文件与 .bak 检查点，但存在独立降风险事件日志（存在历史检查点缺口）；"
-                "拒绝直接冷启动，请先恢复检查点或核对后运行 --adopt-state"
-            )
+    pending_emergency = [
+        ev for ev in unacknowledged_emergency_events(source_path)
+        if event_requires_manual_review(ev)
+    ]
+    if pending_emergency:
+        raise StateConsistencyError(
+            f"存在 {len(pending_emergency)} 条未核对的独立降风险事件记录；"
+            "请核对账户持仓与独立事件日志后运行 --adopt-state 明确采纳，方可恢复自动决策"
+        )
+    if live_state is None and emergency_journal_path(source_path).exists():
+        raise StateConsistencyError(
+            "未找到主状态文件与 .bak 检查点，但存在独立降风险事件日志（存在历史检查点缺口）；"
+            "拒绝直接冷启动，请先恢复检查点或核对后运行 --adopt-state"
+        )
     if execute and live_state and live_state.config_hash and live_state.config_hash != live_config_hash(cfg):
         logger.warning("生效配置与上次执行不同，上次 SHA256=%s", live_state.config_hash)
     if execute and actual is not None:
@@ -628,10 +628,10 @@ def _perp_fill_records(
             {
                 "instrument": symbol,
                 "action": action,
-                "order_id": str(order.get("order_id", "")),
+                "order_id": normalize_order_id(order.get("order_id")),
                 "order_state": str(order.get("order_state", "filled")),
                 "filled_amount": float(order.get("filled_amount", 0.0) or 0.0),
-                "average_price": float(order.get("average_price", order.get("price", 0.0)) or 0.0),
+                "average_price": fill_average_price(order),
             }
         )
     return records, contradicted
@@ -772,7 +772,7 @@ def _execute_live_target(
                 mapped, bad = _perp_fill_records({"orders": prior_orders}, perp_symbol, sub_plan=sub_plan)
                 fills.extend(mapped)
                 unverified_fills.extend(bad)
-                order_ids.extend(str(order.get("order_id", "")) for order in prior_orders)
+                order_ids.extend(normalize_order_id(order.get("order_id")) for order in prior_orders)
             prior_unverified = getattr(exc, "unverified_orders", None)
             if prior_unverified:
                 unverified_fills.extend(
@@ -781,14 +781,14 @@ def _execute_live_target(
                     if isinstance(order, dict)
                 )
                 order_ids.extend(
-                    str(order.get("order_id", ""))
+                    normalize_order_id(order.get("order_id"))
                     for order in prior_unverified
                     if isinstance(order, dict)
                 )
             perp_errors.append(exc)
             return False
         order_ids.extend(
-            str(order.get("order_id", ""))
+            normalize_order_id(order.get("order_id"))
             for order in (perp_result or {}).get("orders", [])
         )
         mapped, bad = _perp_fill_records(perp_result, perp_symbol, sub_plan=sub_plan)

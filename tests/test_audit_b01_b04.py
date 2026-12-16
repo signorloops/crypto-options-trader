@@ -154,15 +154,9 @@ class _IsolatedStateMixin:
         self.addCleanup(self._tmp.cleanup)
         self.state_path = Path(self._tmp.name) / "execution_state.json"
         self.bak_path = Path(str(self.state_path) + ".bak")
-        real_load, real_save = LiveExecutionState.load, LiveExecutionState.save
-        path = self.state_path
-        for name, fn in (
-            ("load", lambda *_a, **kw: real_load(path, **kw)),
-            ("save", lambda state, *_a, **_k: real_save(state, path)),
-        ):
-            p = patch.object(LiveExecutionState, name, fn)
-            p.start()
-            self.addCleanup(p.stop)
+        state_path_patch = patch("execution.live_state.LIVE_STATE_PATH", self.state_path)
+        state_path_patch.start()
+        self.addCleanup(state_path_patch.stop)
 
 
 class _MutableBuybackRebalancer:
@@ -423,10 +417,6 @@ LOG_FILE = Path({str(counter_file)!r})
 SHORT = {SHORT_PUT_1!r}
 NOW = datetime(2027, 1, 10, 9, 0, tzinfo=UTC)
 
-real_load, real_save = LiveExecutionState.load, LiveExecutionState.save
-def _load(*_a, **kw): return real_load(STATE_PATH, **kw)
-def _save(st, *_a, **_k): return real_save(st, STATE_PATH)
-
 cfg = {{
     "deribit": {{"host": "https://test.invalid", "testnet": True, "currency": "BTC", "perp_symbol": "BTC-PERPETUAL"}},
     "perp": {{"contract_size_usd": 10, "settle_ccy": "BTC"}},
@@ -440,7 +430,7 @@ cfg = {{
 }}
 
 mode = sys.argv[1]
-with patch.object(LiveExecutionState, "load", _load), patch.object(LiveExecutionState, "save", _save):
+with patch("execution.live_state.LIVE_STATE_PATH", STATE_PATH):
     positions = json.loads(EX_FILE.read_text(encoding="utf-8"))
     if mode == "--monitor":
         st = LiveExecutionState.load(allow_backup=True)

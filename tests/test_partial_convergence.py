@@ -259,15 +259,9 @@ class _StateFileMixin:
         self._dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._dir.cleanup)
         self.path = Path(self._dir.name) / "execution_state.json"
-        real_load, real_save = LiveExecutionState.load, LiveExecutionState.save
-        path = self.path
-        for target, fn in (
-            ("load", lambda *_a, **_k: real_load(path)),
-            ("save", lambda state, *_a, **_k: real_save(state, path)),
-        ):
-            patcher = patch.object(LiveExecutionState, target, fn)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        state_path_patch = patch("execution.live_state.LIVE_STATE_PATH", self.path)
+        state_path_patch.start()
+        self.addCleanup(state_path_patch.stop)
 
 
 _CFG = {

@@ -15,6 +15,15 @@ from models.instruments import PERP_COL
 _VALID_FILL_ACTIONS = frozenset({"buy", "sell"})
 
 
+def normalize_order_id(value: object) -> str:
+    """只接受非空字符串或正整数。旧回包误存的 "None" / "null" 与缺号等同。"""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return str(value)
+    if isinstance(value, str) and value.strip().lower() not in {"none", "null"}:
+        return value.strip()
+    return ""
+
+
 def _is_finite_number(value: object) -> bool:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return False
@@ -47,8 +56,9 @@ def validate_fill_record(fill: object, index: int = 0) -> list[str]:
         problems.append(f"{prefix}.average_price 必须为非负有限数值，实际 {fill.get('average_price')!r}")
     if "fee" in fill and fill["fee"] is not None and not _is_finite_number(fill["fee"]):
         problems.append(f"{prefix}.fee 必须为有限数值，实际 {fill['fee']!r}")
-    if "order_id" in fill and fill["order_id"] is not None and not isinstance(fill["order_id"], str):
-        problems.append(f"{prefix}.order_id 必须为字符串，实际 {type(fill['order_id']).__name__}")
+    oid = fill.get("order_id")
+    if oid is not None and not isinstance(oid, str) and not normalize_order_id(oid):
+        problems.append(f"{prefix}.order_id 必须为字符串或正整数，实际 {oid!r}")
     if "order_state" in fill and fill["order_state"] is not None and not isinstance(fill["order_state"], str):
         problems.append(f"{prefix}.order_state 必须为字符串，实际 {type(fill['order_state']).__name__}")
     if "reduce_only" in fill and fill["reduce_only"] is not None and not isinstance(fill["reduce_only"], bool):

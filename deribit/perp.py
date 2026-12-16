@@ -8,9 +8,11 @@ import time
 from deribit.orders_common import make_order_label, slices
 from deribit.pricing import DEFAULT_PERP_TICK, round_to_tick
 from deribit.rest import DeribitRest
+from execution.fills import normalize_order_id
 from execution.orders import (
     LABEL_SWEEP_SKEW_MS,
     OrderStateUnknown,
+    fill_average_price,
     fills_by_label,
     reconcile_after_transient,
     wait_for_order_fill,
@@ -302,9 +304,7 @@ class PerpExecutor:
         raw_qty = fill.get("filled_amount", 0.0)
         if raw_qty is None:
             raw_qty = 0.0
-        raw_px = fill.get("average_price", fill.get("price", 0.0))
-        if raw_px is None:
-            raw_px = 0.0
+        raw_px = fill_average_price(fill)
         if isinstance(raw_qty, bool) or isinstance(raw_px, bool):
             raise PerpFillAttributionError(
                 f"{self.symbol} 回包数量或价格类型非法",
@@ -323,7 +323,7 @@ class PerpExecutor:
                 f"{self.symbol} 回包数量或价格越界: filled_amount={raw_qty!r}, average_price={raw_px!r}",
                 raw_fill=fill,
             )
-        return {**fill, "direction": direction, "filled_amount": qty, "average_price": px}
+        return {**fill, "order_id": normalize_order_id(fill.get("order_id")), "direction": direction, "filled_amount": qty, "average_price": px}
 
     def _landed_fills(
         self,
@@ -340,7 +340,7 @@ class PerpExecutor:
         与期权执行器的 F5 清扫同一机制：label 含步骤序号，since_ms 排除更早运行的
         同名订单；已在 known 里的订单不重复记录。查询失败抛 OrderStateUnknown。
         """
-        seen = {str(order.get("order_id", "")) for order in known}
+        seen = {normalize_order_id(order.get("order_id")) for order in known}
         candidates: list[dict] = []
         partial = getattr(exc, "partial_fill", None)
         if partial:
@@ -351,8 +351,8 @@ class PerpExecutor:
             )
         landed: list[dict] = []
         for fill in candidates:
-            order_id = str(fill.get("order_id", ""))
-            if float(fill.get("filled_amount", 0.0) or 0.0) <= 0.0 or order_id in seen:
+            order_id = normalize_order_id(fill.get("order_id"))
+            if float(fill.get("filled_amount", 0.0) or 0.0) <= 0.0 or (order_id and order_id in seen):
                 continue
             seen.add(order_id)
             try:

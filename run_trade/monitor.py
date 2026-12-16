@@ -36,6 +36,7 @@ from execution.live_state import (
     emergency_journal_path,
     event_requires_manual_review,
     positions_match,
+    require_emergency_results,
     resolve_state_path,
     unacknowledged_emergency_events,
 )
@@ -192,21 +193,21 @@ def evaluate_monitor(
     )
     # 复审 R1 / R6：即使 live_state 为 None（主文件与 .bak 均缺失），也按生效状态路径核查独立降风险日志。
     source_path = resolve_state_path(state_path=state_path, live_state=live_state)
-    if source_path is not None:
-        try:
-            pending_emergency = unacknowledged_emergency_events(source_path)
-        except StateReadError as exc:
-            report.alerts.append(f"独立降风险事件日志不可用: {exc}")
-        else:
-            review_events = [ev for ev in pending_emergency if event_requires_manual_review(ev)]
-            if review_events:
-                report.alerts.append(
-                    f"存在 {len(review_events)} 条未核对的独立降风险事件记录（核对后需运行 --adopt-state）"
-                )
-            elif live_state is None and not state_error and emergency_journal_path(source_path).exists():
-                report.alerts.append(
-                    "主状态文件与 .bak 检查点均缺失，但存在独立降风险事件日志（需核对历史缺口后运行 --adopt-state）"
-                )
+    try:
+        pending_emergency = unacknowledged_emergency_events(source_path)
+        require_emergency_results(pending_emergency)
+    except StateReadError as exc:
+        report.alerts.append(f"独立降风险事件日志不可用或未完成: {exc}")
+    else:
+        review_events = [ev for ev in pending_emergency if event_requires_manual_review(ev)]
+        if review_events:
+            report.alerts.append(
+                f"存在 {len(review_events)} 条未核对的独立降风险事件记录（核对后需运行 --adopt-state）"
+            )
+        elif live_state is None and not state_error and emergency_journal_path(source_path).exists():
+            report.alerts.append(
+                "主状态文件与 .bak 检查点均缺失，但存在独立降风险事件日志（需核对历史缺口后运行 --adopt-state）"
+            )
 
     if live_state is None:
         if actual and not state_error:

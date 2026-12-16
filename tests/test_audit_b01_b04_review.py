@@ -243,15 +243,9 @@ class _IsolatedStateMixin:
         self.bak_path = Path(str(self.state_path) + ".bak")
         self.journal_path = self.state_path.with_suffix(".emergency.jsonl")
         self.wheel_journal_path = Path(self._tmp.name) / "wheel_journal.json"
-        real_load, real_save = LiveExecutionState.load, LiveExecutionState.save
-        path = self.state_path
-        for name, fn in (
-            ("load", lambda *_a, **kw: real_load(path, **kw)),
-            ("save", lambda state, *_a, **_k: real_save(state, path)),
-        ):
-            p = patch.object(LiveExecutionState, name, fn)
-            p.start()
-            self.addCleanup(p.stop)
+        state_path_patch = patch("execution.live_state.LIVE_STATE_PATH", self.state_path)
+        state_path_patch.start()
+        self.addCleanup(state_path_patch.stop)
         p_wj = patch("run_trade.cli.WHEEL_JOURNAL_PATH", self.wheel_journal_path)
         p_wj.start()
         self.addCleanup(p_wj.stop)

@@ -19,11 +19,13 @@ from config.schema import section_default
 from deribit.orders_common import OrderPlan, RebalanceResult
 from deribit.planner import RebalancePlanner, _dedupe
 from deribit.rest import DeribitRest, TransientError
+from execution.fills import normalize_order_id
 from execution.live_state import position_residuals, positions_match
 from execution.orders import (
     LABEL_SWEEP_SKEW_MS,
     OrderNotConfirmed,
     OrderStateUnknown,
+    fill_average_price,
     fills_by_label,
     reconcile_after_transient,
     wait_for_order_fill,
@@ -192,7 +194,7 @@ class OptionsRebalancer(RebalancePlanner):
         查询失败（或非期权腿）回退 FeeSchedule 估算并标注 fee_source="estimated"，
         宁可少精确也不让现金流静默偏高。
         """
-        oid = str(order_id or "")
+        oid = normalize_order_id(order_id)
         if oid:
             try:
                 trades = self.rest.private_get(
@@ -230,7 +232,7 @@ class OptionsRebalancer(RebalancePlanner):
         if not math.isfinite(px_val) or px_val < 0.0:
             px_val = 0.0
         fee, source = self._fill_fee_btc(
-            str(record.get("order_id", "")),
+            normalize_order_id(record.get("order_id")),
             float(record.get("filled_amount", 0.0) or 0.0),
             px_val,
         )
@@ -268,24 +270,14 @@ class OptionsRebalancer(RebalancePlanner):
         fill 为 wait_for_order_fill 的返回（或 OrderNotConfirmed.partial_fill 的字段）；
         order_state / markers（partial_hedge、partial_cancelled）覆盖默认值以区分场景。
         """
-        raw_avg_px = fill.get("average_price", fill.get("price", 0.0))
-        if raw_avg_px is None:
-            avg_px: object = 0.0 if ("average_price" not in fill and "price" not in fill) else None
-        elif isinstance(raw_avg_px, bool):
-            avg_px = raw_avg_px
-        else:
-            try:
-                avg_px = float(raw_avg_px)
-            except (TypeError, ValueError, OverflowError):
-                avg_px = raw_avg_px
         record = {
             "instrument": order.instrument,
             "action": order.action,
             "requested_amount": order.amount,
-            "order_id": str(fill.get("order_id", "")),
+            "order_id": normalize_order_id(fill.get("order_id")),
             "order_state": str(fill.get("order_state", "filled")),
             "filled_amount": _filled_amount_of(fill),
-            "average_price": avg_px,
+            "average_price": fill_average_price(fill),
             "reduce_only": order.reduce_only,
             "reason": order.reason,
         }
@@ -360,8 +352,8 @@ class OptionsRebalancer(RebalancePlanner):
                     self.rest, instrument=order.instrument, label=order.label, since_ms=since,
                 )
                 # 同量反转的 A/B 腿可能同名，不能借用已入账的订单。
-                recorded = set(plan.confirmed_order_ids)
-                swept = [fill for fill in swept if str(fill.get("order_id", "")) not in recorded]
+                recorded = set(plan.confirmed_order_ids) - {""}
+                swept = [fill for fill in swept if normalize_order_id(fill.get("order_id")) not in recorded]
                 swept_amount = sum(_filled_amount_of(fill) for fill in swept)
                 for fill in swept:
                     self._record_fill(plan, order=order, fill=fill, swept_after_transient=True)

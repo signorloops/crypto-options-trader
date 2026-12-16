@@ -20,8 +20,8 @@ force-reduce）也一起停摆，账户停在当时的仓位上，``--monitor`` 
 4. 目标 = 其余仓位不变、选中的短腿归零。下单前再核一遍计划：只允许 Phase A
    （reduce_only 买回短腿）订单，出现任何其他订单即放弃执行。Perp 一律不动
    （缩减空 perp 会让 Put 失去 USD 覆盖，需要策略上下文，留给人工）；
-5. 成交只追加到本地状态的 fills（``persist_emergency_fills``），其余字段不动：
-   下一次运行仍因状态不一致拒绝，直到人工 ``--adopt-state``。
+5. 下单前将带唯一编号的意图写入独立日志，返回后追加同号结果并记账。
+   未完成意图或未核对结果阻止自动决策，须核实补齐后人工 ``--adopt-state``。
 
 不经过 ``_projected_margin_allowed``：目标按构造只减不加（第 4 步校验），而交易所
 simulate_portfolio 不可用时闸门连纯减仓也拦（审查 P2-2），不能让降风险通道被它卡住。
@@ -32,12 +32,15 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from uuid import uuid4
 
 import pandas as pd
 
 from config.loader import live_config_hash
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
+from execution.live_state import EMERGENCY_INTENT_KIND, EMERGENCY_JOURNAL_VERSION, append_emergency_event
 from models.instruments import PERP_COL
 from models.margin import (
     MarginConfig,
@@ -226,6 +229,29 @@ def emergency_reduce_on_refusal(
         logger.error(f"降风险通道放弃下单：{detail}")
         persist_emergency_fills([], decision_date=decision_date, audit={**audit, "outcome": f"aborted: {detail}"})
         return plan
+
+    # 执行前先持久化。即使成交后进程退出或所有写入失败，巡检与下轮决策仍能看到待核对意图。
+    intent_id = uuid4().hex
+    audit["intent_id"] = intent_id
+    intent = {
+        "version": EMERGENCY_JOURNAL_VERSION,
+        "kind": EMERGENCY_INTENT_KIND,
+        "intent_id": intent_id,
+        "at": datetime.now(UTC).isoformat(),
+        "decision_date": decision_date,
+        "audit": {**audit, "orders": [
+            {"instrument": o.instrument, "amount": o.amount, "action": o.action, "reduce_only": o.reduce_only, "label": o.label}
+            for o in order_plan.orders
+        ]},
+        "manual_review_required": True,
+        "fills": [],
+        "option_cashflow_btc": 0.0,
+    }
+    try:
+        append_emergency_event(intent)
+    except Exception:
+        logger.critical("紧急执行意图 %s 落盘失败，未下单！请立即人工检查敞口并处置，暂停自动调度", intent_id, exc_info=True)
+        raise
 
     fills: list[dict] = []
     outcome = "executed"

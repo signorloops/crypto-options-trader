@@ -877,7 +877,7 @@ walk_forward:
 | `output/substrat/wheel_journal.json` | 结构化交易日志 |
 | `output/substrat/strategy_ledger.csv` | 策略事件账本：strategy action、premium cashflow、intent、risk decision、paper fill |
 | `output/live/execution_state.json` | 实盘目标、确认实际仓位、成交明细、累计期权成交现金流、待人工核对标志与 confirmed/partial 状态 |
-| `output/live/execution_state.emergency.jsonl` | 主文件损坏或估值异常时独立追加的降风险事件与核对确认日志（保护 `.bak` 不被坏主文件覆盖） |
+| `output/live/execution_state.emergency.jsonl` | 紧急买回的下单意图、执行结果、持久化失败时的成交证据与核对确认记录 |
 | `output/live/execution.lock` | `--execute` / `--adopt-state` 进程互斥锁文件；锁随进程退出自动释放 |
 | `output/backtest/pnl.csv` | 回测 PnL 序列 |
 | `output/backtest/ledger.csv` | 事件账本：交易、MTM、funding、NAV snapshot |
@@ -939,24 +939,43 @@ cron（UTC）：每日 `5 9 * * *` 跑 `--execute --yes-mainnet`，每 15 分钟
 
 ### 17.6 待人工核对锁与成交证据修复
 
-`manual_review_required=True`，或 `execution_state.emergency.jsonl` 中有未确认事件时，`--execute` 拒绝运行，
-需要人工核对后运行 `--adopt-state` 解除。以下几类“成交证据未入账”的情况，`--adopt-state` 会直接拒绝，
-不会静默清锁。各类情况都要先按交易所成交记录修正成交，再重新采纳：
+主状态 `manual_review_required=True` 或独立日志有待核对事件时，`--execute` 停止正常策略决策，
+`--monitor` 告警。若状态一致性检查失败，系统仍可评估紧急风险，超线时仅允许 `reduce_only` 买回期权短腿。
+修复前暂停自动调度，确认没有执行进程，另存主文件、`.bak` 和 `execution_state.emergency.jsonl` 原件。
 
-1. 独立日志事件带 `valuation_error`，来源包括：紧急买回成交数值非法、现金流估值结果非有限（如数量 × 均价溢出），
-   以及主状态写入失败的兜底事件（`persist_error`，`kind` 为 `emergency_reduce` 或 `execution_persist_failure`）。
-   修复方法：编辑该 JSONL 行，把 `raw_fills` 按交易所记录修正后移入 `fills`，删除 `raw_fills` 和 `valuation_error`，
-   再把 `option_cashflow_btc` 设为修正后 fills 的期权现金流合计。现金流按每笔
-   `±数量×均价−|fee|` 计算，买为负、卖为正，永续不计入，与合计的误差须在 1e-9 以内；否则整个日志按损坏处理（fail-closed）。
-2. 主状态 `audit_log` 中最近一次采纳之后的原始成交证据，即 `kind=unverified_fill_evidence` 或带 `valuation_error`
-   的记录，证据放在 `raw_fills` 中。满足以下任一条件即视为已处理：
-   - 修正后的成交（`order_id` 与证据相同）已并入主状态 `fills`，或已按第 1 类方法并入独立日志的 `fills`；
-     如果并入的是主状态 `fills`，需同步修改 `gross_option_cashflow_btc`。
-   - 证据没有 `order_id`，或核实后确认该单未实际成交：在 `audit_log` 末尾追加
-     `{"kind": "unverified_fill_evidence_resolved", "note": "<核实说明>"}`。`note` 不能为空。
-     该记录只核销它之前的证据。
+**紧急下单与中断恢复**
 
-规则实现见 `run_trade/session.py::unresolved_fill_evidence`，回归测试见 `tests/test_options_n1n2.py`。
+每次紧急执行前先持久化一条 `emergency_reduce_intent`，其中有唯一的 `intent_id`、决策日和
+`audit.orders` 计划。意图写失败会发出 CRITICAL 告警并停止下单，此时敞口可能仍在，须立即人工检查并处置。
+即便执行成功，意图和同号 `emergency_reduce` 结果也会保留到人工采纳。主状态重读或保存失败时，
+系统尝试在结果行记录 `persist_error` 和原始成交。主文件和日志在同一目录，磁盘故障可能同时影响两者。
+
+- 若成交后两处都写失败，系统会发出含意图编号和可用成交证据的 CRITICAL 告警。磁盘上的意图仍会阻止自动开仓。
+  外部告警也可能受磁盘故障影响，不能据此推定成交量。恢复存储后，先核对订单标签、挂单、逐笔成交、费用与持仓。
+- 如果只有意图，保留意图原行，在日志末尾补一条结果。沿用意图的 `version`、`decision_date`、`intent_id`，
+  设 `kind="emergency_reduce"`、`manual_review_required=true`，`at` 填补录时间，`audit.outcome` 写核对依据，
+  `fills` 和 `option_cashflow_btc` 填核实后的完整成交与期权净额。仅在确认零成交后才填空列表和 0。
+  已有结果时修复原结果，避免重复补录。编号缺失、重复、跨决策日或结果早于意图均无法采纳。
+  不要自行添加确认行，也不要仅恢复 `.bak`。
+
+**成交证据与余额核对**
+
+1. 日志有 `valuation_error` 或非空 `raw_fills` 时，逐笔修正后并入该行已有的 `fills`，全部处理后再删除
+   `raw_fills` 和 `valuation_error`。正成交的均价为空或两个价格字段都缺失时须查证价格。
+   `option_cashflow_btc` 按该行全部期权成交的 `±数量×均价−|fee|` 求和，买为负、卖为正，永续不计入。
+2. 主状态最近一次采纳后的 `audit_log` 中若有原始证据，每笔须与主文件或日志中唯一的修正成交匹配。
+   正整数编号与对应字符串相同，空值、空白、`"None"`、`"null"` 均视为缺号。核对合约、正成交量和已知下单方向。
+   同号成交的合约、方向、数量、价格或费用冲突时，先按交易所记录纠正账本与日志。
+3. 缺号、同号冲突或经核实未成交的证据，先确保每笔真实成交已且仅已入账一次，再逐笔在 `audit_log` 末尾追加
+   `{"kind":"unverified_fill_evidence_resolved","audit_index":3,"fill_index":1,"note":"核对依据与处理结果"}`。
+   两个下标均从 0 开始，此例仅核销 `audit_log[3].raw_fills[1]`。说明必须非空，不能提前核销未来记录。
+   旧式无下标说明仅兼容此前共一笔且无同号冲突的证据，多笔须逐笔指定，主状态说明无法代替独立日志修复。
+4. 手工补主文件成交时同步更新 `gross_option_cashflow_btc`。采纳时将旧余额加日志去重增量与全部合并成交重算值比较，
+   绝对差额超过 1e-9 BTC 即拒绝采纳并保留锁。日志各行净额也使用同一容差。
+   确认账户无挂单后运行 `--adopt-state`。有待确认日志时，系统写入主状态、回读核对成交和余额，再确认这批事件。
+   若确认失败，保留日志，核对后重新采纳，避免重复手工入账。
+
+回归见 `tests/test_emergency_intents.py`、`tests/test_options_n1n2.py`。
 
 **旧版本升级**：主状态缺少 `manual_review_required` 键时，如果历史中有紧急执行记录、之后又没有采纳审计，
 升级后会自动加锁（fail-closed）。旧版采纳在仓位一致、策略为空或收敛失败时不写审计，

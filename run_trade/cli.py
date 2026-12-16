@@ -53,13 +53,12 @@ def show_status(cfg: dict | None = None) -> None:
         logger.info(f"regime: {live_state.regime}")
         if live_state.manual_review_required:
             logger.warning("待人工核对: 是（降风险通道已触发紧急买回，核对后需运行 --adopt-state 解除）")
-        if source_path is not None:
-            pending_emergency = [
-                ev for ev in unacknowledged_emergency_events(source_path)
-                if event_requires_manual_review(ev)
-            ]
-            if pending_emergency:
-                logger.warning(f"独立降风险事件待核对: {len(pending_emergency)} 条（核对后需运行 --adopt-state）")
+        pending_emergency = [
+            ev for ev in unacknowledged_emergency_events(source_path)
+            if event_requires_manual_review(ev)
+        ]
+        if pending_emergency:
+            logger.warning(f"独立降风险事件待核对: {len(pending_emergency)} 条（核对后需运行 --adopt-state）")
         if live_state.status == "partial":
             logger.info(
                 f"partial 决策日 {live_state.decision_date}："
@@ -84,7 +83,7 @@ def show_status(cfg: dict | None = None) -> None:
         return
 
     # 复审 R1：无主文件与 .bak 但存在独立降风险日志时显式告警待核对状态与历史检查点缺口。
-    if source_path is not None and emergency_journal_path(source_path).exists():
+    if emergency_journal_path(source_path).exists():
         pending_emergency = [
             ev for ev in unacknowledged_emergency_events(source_path)
             if event_requires_manual_review(ev)
@@ -148,7 +147,7 @@ def show_account(cfg: dict) -> None:
 
     live_state = LiveExecutionState.load()
     account_source_path = resolve_state_path(live_state=live_state)
-    if live_state is None and account_source_path is not None and emergency_journal_path(account_source_path).exists():
+    if live_state is None and emergency_journal_path(account_source_path).exists():
         pending_em = [
             ev for ev in unacknowledged_emergency_events(account_source_path)
             if event_requires_manual_review(ev)

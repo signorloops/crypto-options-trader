@@ -9,7 +9,6 @@ import re
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, date, datetime
 from pathlib import Path
-from unittest.mock import NonCallableMock
 
 import config.paths as _config_paths
 from config.paths import LIVE_STATE_PATH, ensure_output_dirs
@@ -161,6 +160,7 @@ class StateContentError(RuntimeError):
 
 
 EMERGENCY_JOURNAL_VERSION = 1
+EMERGENCY_INTENT_KIND = "emergency_reduce_intent"
 EMERGENCY_ACK_KIND = "emergency_review_acknowledged"
 
 
@@ -171,51 +171,16 @@ def default_state_path() -> Path:
     return Path(_config_paths.LIVE_STATE_PATH)
 
 
-def _closure_path(fn: object) -> Path | None:
-    closure = getattr(fn, "__closure__", None)
-    if not closure:
-        return None
-    for cell in closure:
-        try:
-            val = cell.cell_contents
-        except ValueError:
-            continue
-        if isinstance(val, Path):
-            return val
-    return None
-
-
 def resolve_state_path(
     *,
     state_path: Path | None = None,
     live_state: LiveExecutionState | None = None,
-) -> Path | None:
-    """统一解析实盘状态文件路径（复审 R1）：无主文件与 .bak 时各入口仍能定位独立降风险日志。
-
-    兼容生产默认路径、环境变量重定向、以及测试中对 ``LiveExecutionState.load`` 的闭包重定向；
-    若 ``LiveExecutionState.load`` 被替换为纯内存返回值 Mock（无 side_effect），返回 None 以保持纯内存隔离。
-    """
+) -> Path:
+    """显式路径优先，其次是检查点来源。无检查点时仍须核查默认路径的独立日志。"""
     if state_path is not None:
         return Path(state_path)
-    if live_state is not None:
-        src = getattr(live_state, "_source_path", None)
-        if src is not None:
-            return Path(src)
-    load_attr = LiveExecutionState.load
-    if getattr(load_attr, "__func__", None) is _ORIG_LOAD_FUNC:
-        return default_state_path()
-    if isinstance(load_attr, NonCallableMock):
-        side_effect = getattr(load_attr, "side_effect", None)
-        if callable(side_effect):
-            found = _closure_path(side_effect)
-            if found is not None:
-                return found
-        return None
-    if callable(load_attr):
-        found = _closure_path(load_attr)
-        if found is not None:
-            return found
-    return default_state_path()
+    source = getattr(live_state, "_source_path", None)
+    return Path(source) if source is not None else default_state_path()
 
 
 def json_safe_evidence(value: object) -> object:
@@ -251,6 +216,8 @@ def event_requires_manual_review(event: dict) -> bool:
     仅明确 aborted 且零成交（无 raw_fills / valuation_error）且 manual_review_required=False 免核对；
     其余任何含成交或结果不确定的事件均要求人工核对。
     """
+    if event.get("kind") == EMERGENCY_INTENT_KIND:
+        return True
     audit = event.get("audit")
     outcome = audit.get("outcome", "") if isinstance(audit, dict) else ""
     is_clean_aborted = (
@@ -350,15 +317,55 @@ def _validate_emergency_journal_item(item: dict, *, lineno: int, journal: Path) 
         )
 
 
+def require_emergency_results(events: list[dict]) -> None:
+    """每次下单意图须有唯一、同日、后写的结果。未配对时禁止采纳或确认整批日志。"""
+    pending: dict[str, str] = {}
+    seen: set[str] = set()
+    for event in events:
+        kind = event["kind"]
+        if kind != EMERGENCY_INTENT_KIND and "intent_id" not in event:
+            continue  # 旧版和非紧急执行日志没有意图
+        intent_id = event.get("intent_id")
+        if not isinstance(intent_id, str) or not intent_id.strip():
+            raise StateReadError("紧急执行意图编号缺失或非法")
+        audit = event["audit"]
+        if audit.get("intent_id", intent_id) != intent_id:
+            raise StateReadError(f"紧急执行审计与事件编号不符: {intent_id}")
+        if kind == EMERGENCY_INTENT_KIND:
+            if intent_id in seen:
+                raise StateReadError(f"紧急执行意图编号重复: {intent_id}")
+            seen.add(intent_id)
+            pending[intent_id] = event["decision_date"]
+        elif kind != "emergency_reduce" or pending.pop(intent_id, None) != event["decision_date"]:
+            raise StateReadError(f"紧急执行结果无法匹配唯一同日意图: {intent_id}")
+        elif not (audit.get("outcome") or "").strip():
+            raise StateReadError(f"紧急执行结果缺少 audit.outcome: {intent_id}")
+    if pending:
+        raise StateReadError(f"紧急执行意图缺少结果: {', '.join(pending)}，请先核对交易所订单及成交并补录结果")
+
+
+def require_reviewed_emergency_events(events: list[dict]) -> None:
+    """采纳前与追加确认行前共用同一检查，避免部分修复的原始证据被确认。"""
+    require_emergency_results(events)
+    for event in events:
+        if event.get("valuation_error") or event.get("raw_fills"):
+            raise StateReadError(
+                f"独立降风险日志存在未核对的原始成交（{event.get('valuation_error') or 'raw_fills 非空'}），"
+                "请先逐笔核实、修复成交和现金流后再运行 --adopt-state"
+            )
+
+
 def load_emergency_events(state_path: Path | None = None) -> list[dict]:
     """读取并严格校验独立降风险事件日志；文件不存在返回空列表，内容损坏抛 StateReadError。"""
     journal = emergency_journal_path(state_path)
-    if not journal.exists():
-        return []
     events: list[dict] = []
     try:
         raw_lines = journal.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
+    except FileNotFoundError as exc:
+        if not journal.is_symlink():
+            return []
+        raise StateReadError(f"降风险事件日志链接失效: {journal}") from exc
+    except (OSError, UnicodeError) as exc:
         raise StateReadError(f"无法读取降风险事件日志 {journal}: {exc}") from exc
     pending_count = 0
     for lineno, raw in enumerate(raw_lines, start=1):
@@ -378,6 +385,7 @@ def load_emergency_events(state_path: Path | None = None) -> list[dict]:
                 raise StateReadError(
                     f"降风险事件日志 {journal}:{lineno} 确认条数 {ack_cnt} 与待确认事件数 {pending_count} 不一致"
                 )
+            require_emergency_results(events[-pending_count:])
             pending_count = 0
         else:
             pending_count += 1
@@ -400,11 +408,15 @@ def acknowledge_emergency_events(
     state_path: Path | None = None,
     decision_date: str = "",
     note: str = "",
+    expected_events: list[dict] | None = None,
 ) -> Path | None:
     """追加一条核对确认记录，标记此前的独立降风险事件已被人工采纳/核对（不删历史）。"""
     pending = unacknowledged_emergency_events(state_path)
+    if expected_events is not None and pending != expected_events:
+        raise StateReadError("采纳期间独立降风险日志已变化，拒绝确认，请重新核对")
     if not pending:
         return None
+    require_reviewed_emergency_events(pending)
     record = {
         "version": EMERGENCY_JOURNAL_VERSION,
         "kind": EMERGENCY_ACK_KIND,
@@ -690,9 +702,6 @@ class LiveExecutionState:
             ),
             rotate_backup=rotate_backup,
         )
-
-
-_ORIG_LOAD_FUNC = LiveExecutionState.load.__func__
 
 
 def positions_match(

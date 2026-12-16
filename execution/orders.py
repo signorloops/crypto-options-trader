@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from execution.fills import normalize_order_id
+
 TERMINAL_FAILURE_STATES = {"cancelled", "rejected"}
 
 # 提交响应丢失后按 label 清扫成交时，只认提交前这么久之内创建的订单：覆盖本地与
@@ -43,14 +45,14 @@ class OrderStateUnknown(RuntimeError):
     """
 
 
-def _fill_average_price(order: dict) -> Any:
+def fill_average_price(order: dict) -> Any:
     """成交均价原样保留（复审 C3，与 deribit/executor.py::_record_fill 同口径）。
 
     交易所显式返回 ``average_price: null``（或无法解析的值）时保留 None / 原值，交给
     ``validate_fill_record`` 判为非法成交、走待人工核对；此前 ``float(x or 0.0)`` 把它
-    归零，0 价成交能通过校验，紧急买回成本被低估。两个键都缺失、或零成交时仍按 0.0（旧行为）。
+    归零，0 价成交能通过校验，紧急买回成本被低估。正成交缺少两个价格键也须核对。
     """
-    raw = order.get("average_price", order.get("price", 0.0))
+    raw = order.get("average_price", order.get("price"))
     if raw is None:
         try:
             filled = float(order.get("filled_amount", 0.0) or 0.0)
@@ -77,10 +79,10 @@ def _capture_partial_fill(rest, order_id: Any) -> dict | None:
     except RuntimeError as exc:
         raise OrderStateUnknown(f"订单 {order_id} 已撤单，但成交量查询失败: {exc}") from exc
     return {
-        "order_id": str(order_id),
+        "order_id": normalize_order_id(order_id),
         "order_state": str(st.get("order_state", "")),
         "filled_amount": float(st.get("filled_amount", 0.0) or 0.0),
-        "average_price": _fill_average_price(st),
+        "average_price": fill_average_price(st),
     }
 
 
@@ -103,10 +105,10 @@ def _terminal_failure(order_id: Any, state: str, order: dict) -> Exception:
     return OrderNotConfirmed(
         f"订单 {order_id} 状态为 {state}（已部分成交 {amount:g}）",
         partial_fill={
-            "order_id": str(order_id),
+            "order_id": normalize_order_id(order_id),
             "order_state": str(order.get("order_state", state)),
             "filled_amount": amount,
-            "average_price": _fill_average_price(order),
+            "average_price": fill_average_price(order),
         },
     )
 
@@ -167,8 +169,9 @@ def reconcile_after_transient(
     could not show the order is no longer live (旧实现静默吞掉) — F6.
     """
     targets: list[str] = []
-    if order_id:
-        targets.append(str(order_id))
+    missing_id = False
+    if oid := normalize_order_id(order_id):
+        targets.append(oid)
     if label:
         try:
             open_orders = rest.private_get(
@@ -180,14 +183,18 @@ def reconcile_after_transient(
                 f"{instrument} 挂单查询失败，无法确认 label={label} 的订单是否仍挂着: {exc}"
             ) from exc
         for order in open_orders:
-            if isinstance(order, dict) and order.get("label") == label and order.get("order_id"):
-                oid = str(order["order_id"])
-                if oid not in targets:
+            if isinstance(order, dict) and order.get("label") == label:
+                oid = normalize_order_id(order.get("order_id"))
+                if not oid:
+                    missing_id = True
+                elif oid not in targets:
                     targets.append(oid)
     cancelled: list[str] = []
     for oid in targets:
         _try_cancel(rest, oid)  # 撤单失败且订单仍可能挂着 → OrderStateUnknown
         cancelled.append(oid)
+    if missing_id:
+        raise OrderStateUnknown(f"{instrument} 存在 label={label} 的挂单缺少有效订单号，无法确认撤单")
     return cancelled
 
 
@@ -223,10 +230,10 @@ def fills_by_label(
         if amount <= 0.0:
             continue
         fills.append({
-            "order_id": str(order.get("order_id", "")),
+            "order_id": normalize_order_id(order.get("order_id")),
             "order_state": str(order.get("order_state", "")),
             "filled_amount": amount,
-            "average_price": _fill_average_price(order),
+            "average_price": fill_average_price(order),
         })
     return fills
 
@@ -250,7 +257,7 @@ def wait_for_order_fill(
     """
     order = result.get("order") if isinstance(result, dict) else None
     order_id = order.get("order_id") if isinstance(order, dict) else None
-    if not isinstance(order_id, (str, int)) or isinstance(order_id, bool) or not order_id or not str(order_id).strip():
+    if not normalize_order_id(order_id):
         raise OrderStateUnknown("Deribit 下单响应缺少 order_id 或格式无效")
 
     state = str(order.get("order_state", "")).lower()
