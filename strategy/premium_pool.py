@@ -21,22 +21,29 @@ class PremiumPool:
     overdraft_btc: float = 0.0
     ledger: list[dict] = field(default_factory=list)
 
-    def credit(self, amount: float, reason: str, date: str) -> None:
+    def credit(self, amount: float, reason: str, date: str, *, event_id: str | None = None) -> None:
+        """event_id：非成交现金流（到期结算）的稳定事件编号，供实盘从成交重建池时保留并去重（审计 B-12）。"""
         if amount <= 0:
             return
         self.balance_btc += amount
         self.total_earned_btc += amount
-        self.ledger.append({"date": date, "type": "credit", "amount": amount, "reason": reason})
+        entry = {"date": date, "type": "credit", "amount": amount, "reason": reason}
+        if event_id:
+            entry["event_id"] = event_id
+        self.ledger.append(entry)
 
-    def debit(self, amount: float, reason: str, date: str) -> bool:
+    def debit(self, amount: float, reason: str, date: str, *, event_id: str | None = None) -> bool:
         if amount <= 0 or amount > self.balance_btc:
             return False
         self.balance_btc -= amount
         self.total_spent_btc += amount
-        self.ledger.append({"date": date, "type": "debit", "amount": amount, "reason": reason})
+        entry = {"date": date, "type": "debit", "amount": amount, "reason": reason}
+        if event_id:
+            entry["event_id"] = event_id
+        self.ledger.append(entry)
         return True
 
-    def force_debit(self, amount: float, reason: str, date: str) -> None:
+    def force_debit(self, amount: float, reason: str, date: str, *, event_id: str | None = None) -> None:
         """Debit even when it overdraws the pool.
 
         到期结算 / 趋势平仓 / 日权止盈必须成交，即使溢价池不足。此时直接透支
@@ -45,15 +52,15 @@ class PremiumPool:
         """
         if amount <= 0:
             return
-        if self.debit(amount, reason, date):
+        if self.debit(amount, reason, date, event_id=event_id):
             return
         self.balance_btc -= amount
         self.total_spent_btc += amount
         self.overdraft_btc += amount
-        self.ledger.append({
-            "date": date, "type": "debit", "amount": amount,
-            "reason": reason, "forced": True,
-        })
+        entry = {"date": date, "type": "debit", "amount": amount, "reason": reason, "forced": True}
+        if event_id:
+            entry["event_id"] = event_id
+        self.ledger.append(entry)
 
     def force_debit_capped(
         self, amount: float, reason: str, date: str, *, max_overdraft: float = 0.0,

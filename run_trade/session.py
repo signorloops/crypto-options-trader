@@ -36,10 +36,9 @@ from execution.live_state import (
     resolve_state_path,
     unacknowledged_emergency_events,
 )
-from execution.strategy_state import apply_fills_to_premium, strategy_from_dict, strategy_to_dict
+from execution.strategy_state import rebuild_premium_pool, strategy_from_dict, strategy_to_dict
 from models.instruments import PERP_COL
 from models.perp import get_perp_symbol
-from strategy.premium_pool import PremiumPool
 from strategy.tail_engine.state import _merge_wings
 from strategy.wheel import wheel_positions
 
@@ -582,7 +581,7 @@ def adopt_live_state(cfg: dict) -> int:
     # 不一致（F4）：先按腿收敛（审查 P1-1，规则见 converge_partial_strategy：仍持有的腿
     # 保留策略字段、lots 按 perp 差额调整、perp 自记录以来变过则不重做结算——崩溃后
     # adopt 不会把未落盘运行做过的币/USD 转换再做一遍）；收敛不了才清空，下一次运行
-    # 由 strategy_from_positions 冷启动重建。premium 池在 commit 时从全量 fills 重建。
+    # 由 strategy_from_positions 冷启动重建。premium 池在 commit 时从全量 fills + 账本里的结算现金流重建（审计 B-12）。
     previous = LiveExecutionState.load()
     # 复审 R1：即使主文件与 .bak 均缺失（previous is None），也直接按生效状态路径查找独立降风险日志。
     state_path = resolve_state_path(live_state=previous)
@@ -706,8 +705,8 @@ def adopt_live_state(cfg: dict) -> int:
         else:
             # 复审 R7：仓位一致时也要核对策略权利金池与合并后全量成交是否一致（覆盖紧急买回支出）。
             st_cur, wings_cur = strategy_from_dict(effective_previous.strategy)
-            rebuilt_pool = PremiumPool()
-            apply_fills_to_premium(rebuilt_pool, merged_fills, date=date)
+            # 审计 B-12：与 commit 同口径——成交 + 账本里的结算现金流，否则采纳会把结算借记丢掉
+            rebuilt_pool, _fills_net = rebuild_premium_pool(merged_fills, date=date, carry_from=st_cur.premium)
             pool_drifted = (
                 abs(st_cur.premium.balance_btc - rebuilt_pool.balance_btc) > 1e-9
                 or abs(st_cur.premium.total_earned_btc - rebuilt_pool.total_earned_btc) > 1e-9
