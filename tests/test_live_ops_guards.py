@@ -227,7 +227,11 @@ class MonitorTest(unittest.TestCase):
             strategy=None,
         )
         healthy = self._eval(live_state=adopted_small, actual={SYM: -0.3}, spot=100_000.0)
-        self.assertEqual(healthy.alerts, [], healthy.alerts)
+        # 审计 B-17：12:00 已过决策时刻 + 1h，仅有当日采纳记录 = 尚无策略决策，单独告警；此外不得有告警。
+        self.assertEqual(
+            [a for a in healthy.alerts if "仅有 --adopt-state 采纳记录" not in a], [], healthy.alerts,
+        )
+        self.assertEqual(len(healthy.alerts), 1, healthy.alerts)
         self.assertTrue(
             any("压力损失（按交易所仓位估算）" in line and "0.000000 BTC" not in line for line in healthy.info),
             healthy.info,

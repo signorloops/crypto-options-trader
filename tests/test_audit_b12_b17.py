@@ -6,6 +6,8 @@
 - B-13：策略外持仓让执行拒绝运行时，巡检必须单列同一阻断原因；分项仓位缺 size 不得推断为空。
 - B-15：环境目录旧版 default.yaml 的有效差异未迁移时，--execute / --adopt-state 拒绝并给出脱敏差异。
 - B-16：巡检采集本身失败（账户 / 仓位 / 挂单 / 状态）时发送脱敏「巡检自身失败」webhook，退出码非零。
+- B-17：巡检按 UTC 时刻调用统一交割谓词（07:59 仓差告警、08:00 起忽略已交割腿）；仅有当日采纳不算
+  策略决策；此前跑过实盘却无本地状态时照样检测漏跑，首次部署豁免。
 """
 
 from __future__ import annotations
@@ -401,3 +403,129 @@ class B16MonitorSelfFailureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class B17MonitorBlindSpotTest(unittest.TestCase):
+    """审计 B-17：到期日 08:00 前的仓差、仅采纳的当日记录、无状态漏跑。"""
+
+    TODAY = "2026-12-18"
+    EXPIRING = "BTC-261218-90000-P"   # 今日 08:00 UTC 交割的短 Put（OTM，压力损失远低于告警线）
+
+    def setUp(self) -> None:
+        from config.loader import load_config
+
+        self.cfg = load_config()
+
+    def _state(self, *, decision_date: str = "2026-12-17", phase: str = "short_put", contracts: float = 0.1):
+        from datetime import UTC, datetime
+
+        from execution.live_state import LiveExecutionState
+        from models.symbols import OptionQuote
+        from strategy.wheel import ShortLeg, WheelPhase
+
+        positions = {self.EXPIRING: -contracts} if contracts else {}
+        st = WheelState(phase=WheelPhase.SHORT_PUT if contracts else WheelPhase.CASH)
+        if contracts:
+            quote = OptionQuote(
+                self.EXPIRING, "BTC", "20261218", 90_000, "P", mark_price=0.001, mark_iv=0.6, delta=-0.05,
+                index_price=100_000, timestamp=datetime(2026, 12, 17, 9, 0, tzinfo=UTC),
+            )
+            st.shorts = [ShortLeg(quote, 0.01, "weekly", "P", contracts)]
+        return LiveExecutionState(
+            decision_date=decision_date, status="confirmed", phase=phase,
+            desired_positions=dict(positions), actual_positions=dict(positions),
+            strategy=strategy_to_dict(st, {}),
+        )
+
+    def _eval(self, at: str, **overrides):
+        from run_trade.monitor import evaluate_monitor
+
+        kwargs = dict(
+            summary={"equity": 1.0, "maintenance_margin": 0.01}, actual={}, live_state=self._state(),
+            spot=100_000.0, open_orders=0, now=pd.Timestamp(f"{self.TODAY} {at}", tz="UTC"),
+        )
+        kwargs.update(overrides)
+        return evaluate_monitor(self.cfg, **kwargs)
+
+    def test_expiring_leg_missing_before_settlement_alerts(self) -> None:
+        """07:59：昨日记录今日到期 Put 空 0.1、交易所已无 → 真实仓差（距交割还有 1 分钟）。"""
+        report = self._eval("07:59")
+        self.assertEqual(report.exit_code, 2, report.alerts)
+        self.assertTrue(any("不一致" in a and self.EXPIRING in a for a in report.alerts), report.alerts)
+
+    def test_expiring_leg_ignored_from_settlement(self) -> None:
+        """08:00 起交易所已交割，空仓是正常结果；决策时刻 + 1h 宽限期内也不报漏跑。"""
+        report = self._eval("08:00")
+        self.assertEqual(report.alerts, [], report.alerts)
+
+    def test_ten_oclock_reports_missed_decision_not_settled_leg(self) -> None:
+        report = self._eval("10:00")
+        self.assertFalse(any("不一致" in a for a in report.alerts), report.alerts)
+        self.assertTrue(any("尚无成功决策" in a for a in report.alerts), report.alerts)
+
+    def test_positions_match_uses_settlement_timestamp(self) -> None:
+        from execution.live_state import positions_match
+
+        recorded, actual = {self.EXPIRING: -0.1}, {}
+        self.assertTrue(positions_match(recorded, actual, valuation_date=self.TODAY)[0], "缺省仍按日期（决策时刻恒在交割后）")
+        for at, expected in (("07:59", False), ("08:00", True), ("10:00", True)):
+            with self.subTest(at=at):
+                ts = pd.Timestamp(f"{self.TODAY} {at}", tz="UTC")
+                self.assertIs(positions_match(recorded, actual, valuation_date=self.TODAY, valuation_ts=ts)[0], expected)
+        # 已交割但交易所仍有仓位（未被交割掉）照样是仓差
+        ts = pd.Timestamp(f"{self.TODAY} 10:00", tz="UTC")
+        self.assertFalse(positions_match({}, {self.EXPIRING: -0.1}, valuation_date=self.TODAY, valuation_ts=ts)[0])
+
+    def test_adopt_only_today_is_not_a_decision(self) -> None:
+        adopted = self._state(decision_date=self.TODAY, phase="adopted", contracts=0.0)
+        report = self._eval("10:00", live_state=adopted)
+        self.assertTrue(any("仅有 --adopt-state 采纳记录" in a for a in report.alerts), report.alerts)
+        self.assertEqual(self._eval("09:30", live_state=adopted).alerts, [], "宽限期内不告警")
+        decided = self._state(decision_date=self.TODAY, phase="cash", contracts=0.0)
+        self.assertEqual(self._eval("10:00", live_state=decided).alerts, [], "当日已有策略决策")
+
+    def test_stateless_missed_run_after_live_history(self) -> None:
+        """默认决策时刻后 3 小时、无本地状态、空仓：跑过实盘 → 漏跑告警；首次部署豁免。"""
+        missed = self._eval("12:00", live_state=None, live_history=True)
+        self.assertEqual(missed.exit_code, 2)
+        self.assertTrue(any("尚无成功决策" in a and "本地无实盘状态" in a for a in missed.alerts), missed.alerts)
+        self.assertEqual(self._eval("12:00", live_state=None, live_history=False).alerts, [], "首次部署豁免")
+        self.assertEqual(self._eval("09:30", live_state=None, live_history=True).alerts, [], "宽限期内不告警")
+        unreadable = self._eval("12:00", live_state=None, live_history=True, state_error="本地状态不可用: x")
+        self.assertEqual(unreadable.alerts, ["本地状态不可用: x"], "状态不可读已单独告警，不再叠加漏跑推断")
+
+    def test_live_history_evidence(self) -> None:
+        import config.paths as paths
+        from execution.intent_journal import intent_journal_path
+        from execution.live_state import emergency_journal_path
+        from run_trade.monitor import live_history_exists
+
+        self.assertFalse(live_history_exists(), "conftest 已把锁与状态路径隔离到空临时目录")
+        for path in (paths.LIVE_LOCK_PATH, intent_journal_path(), emergency_journal_path()):
+            with self.subTest(path=path.name):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("")
+                self.assertTrue(live_history_exists())
+                path.unlink()
+
+    def test_run_monitor_detects_stateless_missed_run(self) -> None:
+        """端到端：锁文件存在（此前跑过 --execute）、状态缺失、空仓 → 退出码 2。"""
+        from unittest.mock import patch
+
+        import config.paths as paths
+        from run_trade.monitor import run_monitor
+
+        rest = B13StrategyPositionVisibilityTest._Rest([])
+        reb = B13StrategyPositionVisibilityTest()._rebalancer(rest)
+        now = pd.Timestamp(f"{self.TODAY} 12:00", tz="UTC")
+        with (
+            patch("deribit.executor.OptionsRebalancer", return_value=reb),
+            patch("execution.lock.live_execution_lock_age", return_value=None),
+            patch("run_trade.alerts.send_monitor_alert") as send,
+        ):
+            self.assertEqual(run_monitor(B13StrategyPositionVisibilityTest.CFG, now=now), 0, "首次部署豁免")
+            paths.LIVE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+            paths.LIVE_LOCK_PATH.write_text("")
+            self.assertEqual(run_monitor(B13StrategyPositionVisibilityTest.CFG, now=now), 2)
+        alerts = send.call_args.args[1].alerts
+        self.assertTrue(any("本地无实盘状态" in a for a in alerts), alerts)

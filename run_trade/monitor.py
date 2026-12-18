@@ -11,7 +11,9 @@
 - 有挂单残留（每轮执行后订单应已成交或撤销）；
 - 全账户存在策略外持仓（与执行入口同一判定，执行与降风险通道都会因此拒绝运行）；
 - 未闭合的执行意图（上一轮在下单与落盘之间中断）；
-- 已过当日决策时刻但今天还没有成功决策（cron 漏跑）。
+- 已过当日决策时刻但今天还没有成功决策（cron 漏跑）。审计 B-17：仅有 --adopt-state 采纳记录不算
+  当日决策；本地无状态时，只要此前跑过实盘（锁文件或执行/降风险日志存在）也照样检测，
+  从未运行过实盘的首次部署豁免。
 
 巡检与 --execute 重叠时（执行进程持有 live_execution_lock）：挂单、状态与仓位
 不一致是执行途中的正常过渡态，降为提示；持锁超过 EXECUTION_STALE_SECONDS
@@ -35,7 +37,7 @@ from pathlib import Path
 import pandas as pd
 
 from deribit.portfolio_margin import finite_float
-from execution.intent_journal import describe_intents, unresolved_execution_intents
+from execution.intent_journal import describe_intents, intent_journal_path, unresolved_execution_intents
 from execution.live_state import (
     LiveExecutionState,
     StateContentError,
@@ -157,10 +159,13 @@ def evaluate_monitor(
     state_path: Path | None = None,
     strategy_blockers: list[str] | None = None,
     account_error: str = "",
+    live_history: bool = False,
 ) -> MonitorReport:
     """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。
 
     execution_running_seconds：执行进程已持锁的秒数（None = 无执行在跑）。
+    live_history：此前是否运行过实盘（--execute / --adopt-state 留下的锁文件或执行/降风险日志）。
+    False = 首次部署，本地无状态时豁免漏跑检测（审计 B-17）。
     """
     report = MonitorReport()
     if state_error:
@@ -247,36 +252,72 @@ def evaluate_monitor(
     if live_state is None:
         if actual and not state_error:
             transient("账户有仓位但无本地实盘状态（需 --adopt-state）")
+        # 审计 B-17：无状态不等于首次部署——此前跑过实盘却没有任何状态，过了决策时刻同样是漏跑。
+        if live_history and not state_error:
+            _check_missed_decision(report, cfg, live_state=None, now=now)
         return report
 
     if live_state.manual_review_required:
         report.alerts.append("降风险通道已触发紧急买回，待人工核对（核对后需运行 --adopt-state 解除）")
     if live_state.status != "confirmed":
         report.alerts.append(f"上次执行状态为 {live_state.status}（{live_state.decision_date}），需人工核对后重跑")
+    # 审计 B-17：按巡检时刻调用统一交割谓词（08:00 UTC），不是按日期——到期日 08:00 前
+    # 当日到期腿仍在交易所，记录有而交易所没有就是真实仓差。
     matched, mismatches = positions_match(
         live_state.actual_positions, actual,
         valuation_date=str(now.date()),
         option_tolerance=float(cfg.get("execution", {}).get("rebalance_threshold", 0.1)),
+        valuation_ts=now,
     )
     if not matched:
         transient("本地状态与交易所仓位不一致: " + "; ".join(mismatches))
 
+    _check_missed_decision(report, cfg, live_state=live_state, now=now)
+    return report
+
+
+ADOPTED_PHASE = "adopted"
+"""--adopt-state 写入的 phase；同日 confirmed 复用沿用该 phase，因此它也标记「当日无策略决策」。"""
+
+
+def _check_missed_decision(
+    report: MonitorReport,
+    cfg: dict,
+    *,
+    live_state: LiveExecutionState | None,
+    now: pd.Timestamp,
+) -> None:
+    """已过当日决策时刻 1 小时仍无当日策略决策 → 告警（cron 漏跑）。
+
+    审计 B-17：--adopt-state 也写当日 confirmed，但采纳不是策略决策；仅有当日采纳记录时
+    同样告警，并单独说明，避免把采纳时间当成上次成功决策。
+    """
     hour = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
     today = now.normalize()
     due = today + pd.Timedelta(hours=hour)
+    recorded = live_state.decision_date if live_state is not None else ""
     last = None
-    if live_state.decision_date:
+    if recorded:
         try:
-            last = pd.Timestamp(live_state.decision_date).tz_localize("UTC")
+            last = pd.Timestamp(recorded).tz_localize("UTC")
         except Exception:
-            report.alerts.append(f"本地状态 decision_date 日期格式非法: {live_state.decision_date!r}")
+            report.alerts.append(f"本地状态 decision_date 日期格式非法: {recorded!r}")
             last = None
-    if now >= due + pd.Timedelta(hours=1) and (last is None or last < today):
+    if now < due + pd.Timedelta(hours=1):
+        return
+    if live_state is None:
         report.alerts.append(
-            f"今日（{today.date()}）尚无成功决策：最近一次 {live_state.decision_date or '无'}（cron 漏跑？）"
+            f"今日（{today.date()}）尚无成功决策：本地无实盘状态，但此前运行过实盘（cron 漏跑或状态丢失？）"
         )
-
-    return report
+    elif last is None or last < today:
+        report.alerts.append(
+            f"今日（{today.date()}）尚无成功决策：最近一次 {recorded or '无'}（cron 漏跑？）"
+        )
+    elif last == today and live_state.phase == ADOPTED_PHASE:
+        report.alerts.append(
+            f"今日（{today.date()}）仅有 --adopt-state 采纳记录，尚无策略决策"
+            "（采纳不等于决策；同日 --execute 会复用采纳仓位而不重新决策）"
+        )
 
 
 def _fetch_position_quotes(
@@ -376,6 +417,21 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     return report.exit_code
 
 
+def live_history_exists(state_path: Path | None = None) -> bool:
+    """此前是否运行过实盘（审计 B-17 的首次部署豁免依据）。
+
+    --execute / --adopt-state 持锁运行后锁文件长期保留；执行意图日志与独立降风险日志也只由实盘
+    运行产生。三者都不存在 = 从未运行过实盘（首次部署），本地无状态时不按漏跑告警。
+    路径在调用时读取，便于测试隔离。
+    """
+    import config.paths as paths
+
+    return any(
+        path.exists()
+        for path in (paths.LIVE_LOCK_PATH, intent_journal_path(state_path), emergency_journal_path(state_path))
+    )
+
+
 def _collect_monitor_report(cfg: dict, *, now: pd.Timestamp) -> MonitorReport:
     """采集账户 / 仓位 / 挂单 / 本地状态并评估；任何采集异常原样上抛给 run_monitor。"""
     from data.deribit_history import index_name_for
@@ -427,4 +483,5 @@ def _collect_monitor_report(cfg: dict, *, now: pd.Timestamp) -> MonitorReport:
         spot=spot, open_orders=open_orders, now=now, execution_running_seconds=running,
         quotes=quotes, state_error=state_error,
         strategy_blockers=strategy_blockers, account_error=account_error,
+        live_history=live_history_exists(),
     )

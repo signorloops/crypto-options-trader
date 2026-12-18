@@ -174,7 +174,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 上线前可以先在模拟交易所上演练（`python -m scripts.sim_exchange`，行情取自 testnet、账户本地模拟、可注入故障，见 `scripts/sim_exchange/README.md`）。
 
-`--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策。`--execute` 持有实盘锁期间，挂单与仓位差异视为执行途中的过渡态，只提示不告警；持锁超过 30 分钟本身就告警。巡检自身采集失败（账户、仓位、挂单或状态读取抛异常）时退出码 1，并向已配置的 webhook 发送脱敏的「巡检自身失败」告警；配置都加载不了或进程没启动，须靠外部心跳发现。告警后如何处置留给人。
+`--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策（仅有当日 `--adopt-state` 采纳记录不算决策；此前跑过实盘——锁文件或执行/降风险日志存在——却没有本地状态也按漏跑告警，只有首次部署豁免）。当日到期期权按 08:00 UTC 交割时刻精确比较：08:00 前记录有、交易所没有即为仓差。`--execute` 持有实盘锁期间，挂单与仓位差异视为执行途中的过渡态，只提示不告警；持锁超过 30 分钟本身就告警。巡检自身采集失败（账户、仓位、挂单或状态读取抛异常）时退出码 1，并向已配置的 webhook 发送脱敏的「巡检自身失败」告警；配置都加载不了或进程没启动，须靠外部心跳发现。告警后如何处置留给人。
 
 `CRYPTO_OPTIONS_CONFIG_DIR` 指向环境配置目录。加载顺序为仓库或安装包内的 `config/default.yaml`、环境目录的 `overrides.yaml`、`account.yaml`，最后应用凭据和通知环境变量。环境目录中旧的 `default.yaml` 副本会被忽略，请将有意覆盖的键迁到 `overrides.yaml`，核对 `account.yaml` 的网络选择。旧副本里仍有与生效配置不同的值时，`--execute` 与 `--adopt-state` 拒绝运行并列出差异键（凭据与通知类取值脱敏）；迁移后删除或重命名旧副本。`--execute` 会记录脱敏后的生效配置及其 SHA256，配置变化时告警。用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指定可写输出目录。安装 wheel 后可用 `cot` 或 `python -m run_trade`。
 
