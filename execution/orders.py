@@ -243,6 +243,79 @@ def reconcile_after_transient(
     return cancelled
 
 
+def _history_fills(
+    rest,
+    *,
+    instrument: str,
+    matches,
+    desc: str,
+    since_ms: int,
+    count: int = 20,
+    require_complete: bool = False,
+) -> list[dict]:
+    """订单历史清扫的唯一实现：返回 since_ms 之后、``matches(label)`` 为真且已成交的订单。
+
+    require_complete：历史回包恰好装满 ``count`` 条、且最旧一条仍不早于 since_ms 时，
+    无法证明窗口内的订单已全部列出（更早的可能被截断），抛 OrderStateUnknown（审计 B-07
+    采纳核对；单腿清扫只看本轮刚提交的一条，不需要）。
+    """
+    try:
+        history = rest.private_get(
+            "private/get_order_history_by_instrument",
+            {"instrument_name": instrument, "count": count},
+        )
+    except RuntimeError as exc:
+        raise OrderStateUnknown(f"{instrument} 订单历史查询失败，{desc} 成交未知: {exc}") from exc
+    if not isinstance(history, list):
+        # null / 错误结构不能证明「无成交」（审计 B-06）
+        raise OrderStateUnknown(
+            f"{instrument} 订单历史回包无效（{type(history).__name__}），{desc} 成交未知"
+        )
+    fills: list[dict] = []
+    oldest_ms: int | None = None
+    # 交易所历史从新到旧，按成交账本的追加顺序返回，供后续 FIFO 核销。
+    for order in reversed(history):
+        if not isinstance(order, dict):
+            raise OrderStateUnknown(f"{instrument} 订单历史含非对象条目，{desc} 成交未知")
+        if require_complete:
+            try:
+                row_ms = int(order.get("creation_timestamp"))
+            except (TypeError, ValueError, OverflowError):
+                row_ms = None
+            if row_ms is not None:
+                oldest_ms = row_ms if oldest_ms is None else min(oldest_ms, row_ms)
+        if not matches(order.get("label")):
+            continue
+        raw_ts = order.get("creation_timestamp")
+        try:
+            created_ms = int(raw_ts)
+        except (TypeError, ValueError, OverflowError) as exc:
+            # 同名订单缺创建时间：无法区分本轮与更早运行，宁可未知也不当作旧单丢弃
+            raise OrderStateUnknown(
+                f"{instrument} {desc} 的历史订单缺少有效 creation_timestamp: {raw_ts!r}"
+            ) from exc
+        if created_ms < since_ms:
+            continue
+        amount = strict_filled_amount(order, order_id=order.get("order_id"))
+        if amount <= 0.0:
+            continue
+        fill = {
+            "order_id": normalize_order_id(order.get("order_id")),
+            "order_state": str(order.get("order_state", "")),
+            "filled_amount": amount,
+            "average_price": fill_average_price(order),
+        }
+        if require_complete:
+            # 采纳核对需要原始方向与 label 才能列出缺口；单腿清扫的方向由已知下单步骤给定。
+            fill.update(direction=order.get("direction"), label=order.get("label"))
+        fills.append(fill)
+    if require_complete and len(history) >= count and (oldest_ms is None or oldest_ms >= since_ms):
+        raise OrderStateUnknown(
+            f"{instrument} 订单历史回包已满 {count} 条且未覆盖到 {since_ms}，{desc} 的成交可能被截断"
+        )
+    return fills
+
+
 def fills_by_label(
     rest,
     *,
@@ -257,45 +330,33 @@ def fills_by_label(
     label 是确定性的（同合约 / 方向 / 数量 / 目标），since_ms 排除更早运行的同名订单。
     查询失败抛 OrderStateUnknown。返回字段与 _capture_partial_fill 一致。
     """
-    try:
-        history = rest.private_get(
-            "private/get_order_history_by_instrument",
-            {"instrument_name": instrument, "count": 20},
-        )
-    except RuntimeError as exc:
-        raise OrderStateUnknown(f"{instrument} 订单历史查询失败，label={label} 成交未知: {exc}") from exc
-    if not isinstance(history, list):
-        # null / 错误结构不能证明「无成交」（审计 B-06）
-        raise OrderStateUnknown(
-            f"{instrument} 订单历史回包无效（{type(history).__name__}），label={label} 成交未知"
-        )
-    fills: list[dict] = []
-    # 交易所历史从新到旧，按成交账本的追加顺序返回，供后续 FIFO 核销。
-    for order in reversed(history):
-        if not isinstance(order, dict):
-            raise OrderStateUnknown(f"{instrument} 订单历史含非对象条目，label={label} 成交未知")
-        if order.get("label") != label:
-            continue
-        raw_ts = order.get("creation_timestamp")
-        try:
-            created_ms = int(raw_ts)
-        except (TypeError, ValueError, OverflowError) as exc:
-            # 同名订单缺创建时间：无法区分本轮与更早运行，宁可未知也不当作旧单丢弃
-            raise OrderStateUnknown(
-                f"{instrument} label={label} 的历史订单缺少有效 creation_timestamp: {raw_ts!r}"
-            ) from exc
-        if created_ms < since_ms:
-            continue
-        amount = strict_filled_amount(order, order_id=order.get("order_id"))
-        if amount <= 0.0:
-            continue
-        fills.append({
-            "order_id": normalize_order_id(order.get("order_id")),
-            "order_state": str(order.get("order_state", "")),
-            "filled_amount": amount,
-            "average_price": fill_average_price(order),
-        })
-    return fills
+    return _history_fills(
+        rest, instrument=instrument, matches=lambda value: value == label,
+        desc=f"label={label}", since_ms=since_ms,
+    )
+
+
+def fills_by_label_prefix(
+    rest,
+    *,
+    instrument: str,
+    label_prefix: str,
+    since_ms: int,
+    count: int = 20,
+) -> list[dict]:
+    """本系统（label 以 ``<prefix>-`` 开头）在 since_ms 之后于该合约已成交的全部订单（审计 B-07）。
+
+    供 ``--adopt-state`` 核对未闭合执行意图的成交缺口：覆盖同轮全部步骤（含永续反转补偿单、
+    内部重新规划的期权腿），不依赖逐条重算 label。回包装满且未覆盖到 since_ms 时抛
+    OrderStateUnknown（无法证明窗口内订单已列全）。count 沿用单腿清扫已在用的 20：日频
+    策略每合约每轮至多数笔订单，截断即 fail-closed，由人工核对后手工确认。
+    """
+    head = f"{str(label_prefix)[:24]}-"
+    return _history_fills(
+        rest, instrument=instrument,
+        matches=lambda value: isinstance(value, str) and value.startswith(head),
+        desc=f"label 前缀 {head}", since_ms=since_ms, count=count, require_complete=True,
+    )
 
 
 def wait_for_order_fill(

@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from execution.intent_journal import describe_intents, unresolved_execution_intents
 from execution.live_state import (
     LiveExecutionState,
     StateContentError,
@@ -208,6 +209,17 @@ def evaluate_monitor(
             report.alerts.append(
                 "主状态文件与 .bak 检查点均缺失，但存在独立降风险事件日志（需核对历史缺口后运行 --adopt-state）"
             )
+    # 审计 B-07：只有意图、没有结果行 = 上一轮在下单与状态落盘之间中断，成交可能漏记。
+    try:
+        open_intents = unresolved_execution_intents(source_path)
+    except StateReadError as exc:
+        report.alerts.append(f"执行意图日志不可用: {exc}")
+    else:
+        if open_intents:
+            transient(
+                f"存在 {len(open_intents)} 条未闭合的执行意图（上一轮可能在下单与落盘之间中断，"
+                f"核对交易所成交后需运行 --adopt-state）: {describe_intents(open_intents)}"
+            )
 
     if live_state is None:
         if actual and not state_error:
@@ -313,8 +325,11 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         spot = 0.0
     perp_orders = rebalancer.rest.private_get(
         "private/get_open_orders_by_instrument", {"instrument_name": perp.symbol},
-    ) or []
-    open_orders = len(rebalancer.get_open_orders() or []) + len(perp_orders)
+    )
+    if not isinstance(perp_orders, list):
+        # null / 错误结构不能证明「无挂单」（审计 B-06）
+        raise RuntimeError(f"{perp.symbol} 挂单查询回包无效（{type(perp_orders).__name__}）")
+    open_orders = len(rebalancer.get_open_orders()) + len(perp_orders)
 
     state_error = ""
     try:

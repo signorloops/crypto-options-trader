@@ -977,6 +977,26 @@ cron（UTC）：每日 `5 9 * * *` 跑 `--execute --yes-mainnet`，每 15 分钟
 
 回归见 `tests/test_emergency_intents.py`、`tests/test_options_n1n2.py`。
 
+**常规执行的下单意图日志（审计 B-07）**
+
+常规 `--execute` 的成交先在内存，整轮结束才写主状态。每轮提交任何订单前先向
+`execution_state.intents.jsonl` 追加一条 `execution_intent`（`intent_id`、决策日、逐条订单的合约 / 方向 /
+数量 / 确定性 label、涉及合约、`submitted_after_ms`）；主状态（confirmed 或 partial）保存成功后再追加同号
+`execution_result`。意图写不进去则本轮不下单。进程在下单与落盘之间被强杀时，主文件只剩上一次成功保存的
+旧检查点（可能是旧 confirmed，甚至没有文件），**不会**自动变成 partial；此时意图没有结果行：
+
+- `--execute` 按状态一致性失败拒绝策略决策（降风险通道仍按交易所仓位评估），`--monitor` 告警；
+- `--adopt-state` 按意图涉及的合约与 `execution.order_label_prefix` 前缀清扫 `submitted_after_ms`（减 60 秒偏差）
+  之后的交易所订单历史。本地 fills（含已合并的独立降风险日志）未记录或数量不符的成交逐笔列出并拒绝采纳；
+  清扫失败或历史回包装满却未覆盖到意图时刻同样拒绝。按交易所记录把这些成交（同 `order_id`）补入主状态
+  `fills` 并同步 `gross_option_cashflow_btc` 后重跑；清扫无缺口时采纳落盘并追加 `execution_intent_acknowledged` 行。
+- 清扫无法完成（订单历史查询失败、已到期合约查不到、回包截断）时，人工逐笔核对交易所成交并确认已全部入账后，
+  可在日志末尾手工追加一行确认：`{"version":1,"kind":"execution_intent_acknowledged","at":"<UTC ISO 时间>",
+  "intent_ids":["<intent_id>"],"note":"核对依据"}`，再运行 `--adopt-state`。
+- 日志损坏（JSON、版本、编号重复或无法配对）一律拒绝执行与采纳，须人工修复；不要删除意图行。
+
+回归见 `tests/test_audit_b05_b08.py`。
+
 **旧版本升级**：主状态缺少 `manual_review_required` 键时，如果历史中有紧急执行记录、之后又没有采纳审计，
 升级后会自动加锁（fail-closed）。旧版采纳在仓位一致、策略为空或收敛失败时不写审计，
 因此即使当时已经人工采纳，升级后也可能需要再运行一次 `--adopt-state`。

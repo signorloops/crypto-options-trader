@@ -21,8 +21,21 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import ClassVar
 
+import pytest
+
 from deribit.executor import OptionsRebalancer
 from models.symbols import OptionQuote
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_live_state_path(tmp_path, monkeypatch):
+    """默认实盘状态路径一律指向每个用例自己的临时目录（审计 B-07）。
+
+    执行路径会在下单前追加执行意图日志（``<state>.intents.jsonl``，路径随默认状态路径），
+    部分旧用例只替换 load/save 或 _persist_live_state、未替换默认路径——没有这层兜底，
+    全量测试会把意图日志写进仓库 output/live/。用例自行 patch ``LIVE_STATE_PATH`` 时照常覆盖本值。
+    """
+    monkeypatch.setattr("execution.live_state.LIVE_STATE_PATH", tmp_path / "live" / "execution_state.json")
 
 # 共享时间戳：各 audit 回归文件历史 NOW 的同一值（2026-07-10 09:00 UTC）
 SHARED_NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)

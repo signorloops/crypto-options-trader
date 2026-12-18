@@ -17,6 +17,12 @@ from data.cache import load_cache
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from execution.fills import normalize_order_id, option_fill_cashflow, validate_fill_record
+from execution.intent_journal import (
+    append_execution_intent,
+    append_execution_result,
+    describe_intents,
+    unresolved_execution_intents,
+)
 from execution.live_state import (
     LiveExecutionState,
     StateContentError,
@@ -528,6 +534,15 @@ def _resolve_strategy_target(
             "未找到主状态文件与 .bak 检查点，但存在独立降风险事件日志（存在历史检查点缺口）；"
             "拒绝直接冷启动，请先恢复检查点或核对后运行 --adopt-state"
         )
+    # 审计 B-07：上一轮下单后、主状态保存前中断（只有意图、没有结果行）——本地 fills 可能
+    # 漏记交易所真实成交。日志损坏抛 StateReadError（拒绝、不进降风险通道）。
+    open_intents = unresolved_execution_intents(source_path)
+    if open_intents:
+        raise StateConsistencyError(
+            f"存在 {len(open_intents)} 条未闭合的执行意图（上一轮可能在下单与状态落盘之间中断，成交可能漏记）: "
+            + describe_intents(open_intents)
+            + "。请核对交易所成交与挂单后运行 --adopt-state（将按 label 清扫成交缺口）"
+        )
     if execute and live_state and live_state.config_hash and live_state.config_hash != live_config_hash(cfg):
         logger.warning("生效配置与上次执行不同，上次 SHA256=%s", live_state.config_hash)
     if execute and actual is not None:
@@ -730,6 +745,69 @@ def _persist_partial_or_journal(
         raise
 
 
+def _execution_intent(
+    option_target: dict[str, float],
+    option_plan,
+    perp,
+    perp_sub_plans: list[dict | None],
+) -> tuple[list[dict], list[str], bool]:
+    """本轮可能提交的订单（合约 / 方向 / 数量 / 确定性 label）与涉及合约（审计 B-07）。
+
+    返回 (orders, instruments, may_submit)。option_plan 为 None 时执行器内部重新规划，
+    label 事先未知：只列合约，采纳核对按 label 前缀清扫覆盖。永续补偿单同理。
+    """
+    orders: list[dict] = []
+    instruments: set[str] = set(option_target)
+    for order in getattr(option_plan, "orders", None) or []:
+        instruments.add(order.instrument)
+        if order.label:
+            orders.append({
+                "instrument": order.instrument,
+                "action": order.action,
+                "amount": float(order.amount),
+                "label": order.label,
+                "phase": order.phase,
+                "reduce_only": bool(order.reduce_only),
+            })
+    perp_symbol = getattr(perp, "symbol", PERP_INSTRUMENT)
+    label_of = getattr(perp, "_order_label", None)
+    for sub in perp_sub_plans:
+        if not sub:
+            continue
+        instruments.add(perp_symbol)
+        for index, step in enumerate(sub.get("steps") or [sub]):
+            try:
+                label = label_of(step, sub, index) if callable(label_of) else ""
+            except Exception:
+                label = ""
+            if label and step.get("action") in ("buy", "sell"):
+                orders.append({
+                    "instrument": perp_symbol,
+                    "action": step["action"],
+                    "amount": float(step.get("amount", 0.0)),
+                    "label": label,
+                    "phase": "perp",
+                    "reduce_only": bool(step.get("reduce_only", False)),
+                })
+    may_submit = option_plan is None or bool(getattr(option_plan, "orders", None)) or any(perp_sub_plans)
+    return orders, sorted(instruments), may_submit
+
+
+def _close_execution_intent(intent_id: str | None, *, decision_date: str, status: str, order_ids: list[str]) -> bool:
+    """主状态保存成功后追加结果行；失败只告警（意图保持未闭合 → 下一轮拦截、巡检告警）。"""
+    if not intent_id:
+        return True
+    try:
+        append_execution_result(intent_id, decision_date=decision_date, status=status, order_ids=order_ids)
+    except Exception:
+        logger.critical(
+            "执行意图 %s 结果行写入失败（主状态已保存为 %s）：下一轮将按未闭合意图拦截，"
+            "请核对后运行 --adopt-state", intent_id, status, exc_info=True,
+        )
+        return False
+    return True
+
+
 def _execute_live_target(
     cfg: dict,
     *,
@@ -805,6 +883,21 @@ def _execute_live_target(
     # 备兑 Call 先于 Perp 多头 / BTC 本位下 Put 先于 USD 覆盖，Perp 失败即裸空到下一轮。
     # 保护腿仍先于 Perp 加仓（审计 B2 的约束保留）。
     reduce_plan, increase_plan = _split_perp_plan(perp_plan)
+    # 审计 B-07：成交先落在内存、整轮结束才写主状态。下单前先把本轮意图追加到独立
+    # JSONL；进程在两者之间被强杀时意图没有结果行，下一轮据此拦截、--adopt-state
+    # 按合约 + label 前缀向交易所清扫成交缺口。意图写不进去 → 不下单。
+    intent_orders, intent_instruments, may_submit = _execution_intent(
+        option_target, option_plan, perp, [reduce_plan, increase_plan],
+    )
+    intent_id: str | None = None
+    if may_submit:
+        try:
+            intent_id = append_execution_intent(
+                decision_date=decision_date, orders=intent_orders, instruments=intent_instruments,
+            )
+        except Exception as exc:
+            logger.error(f"下单前无法持久化执行意图日志，拒绝下单（审计 B-07）: {type(exc).__name__}: {exc}")
+            return 1
     phase_hooks = {}
     if reduce_plan:
         phase_hooks["B"] = lambda: perp_hook(reduce_plan)
@@ -880,6 +973,7 @@ def _execute_live_target(
             audit=unverified_audit,
             manual_review_required=True if raw_unverified else None,
         )
+        _close_execution_intent(intent_id, decision_date=decision_date, status="partial", order_ids=order_ids)
         logger.error(f"调仓未完成，已保存 partial 状态: {type(exc).__name__}: {exc}")
         return 1
 
@@ -950,9 +1044,12 @@ def _execute_live_target(
             ),
             manual_review_required=True if raw_unverified else None,
         )
+        _close_execution_intent(intent_id, decision_date=decision_date, status="partial", order_ids=order_ids)
         logger.error(f"成交后状态推进失败，已保存 partial 状态: {type(exc).__name__}: {exc}")
         return 1
 
+    if not _close_execution_intent(intent_id, decision_date=decision_date, status="confirmed", order_ids=order_ids):
+        return 1
     logger.info("所有订单已成交并完成最终仓位核对")
     return 0
 

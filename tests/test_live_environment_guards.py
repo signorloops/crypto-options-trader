@@ -159,6 +159,9 @@ def test_monitor_with_committed_strategy_fetches_actual_quotes():
     reb = MagicMock()
     reb.get_account_summary.return_value = {"equity": 1}
     reb.rest.public_get.return_value = {"index_price": 60000}
+    # 审计 B-06：挂单查询回包必须是 list（MagicMock 不能证明「无挂单」）
+    reb.rest.private_get.return_value = []
+    reb.get_open_orders.return_value = []
     sym = "BTC-18DEC26-90000-P"
     st = LiveExecutionState(decision_date="2026-12-10", strategy={"shorts": []}, actual_positions={sym: -1})
     with (

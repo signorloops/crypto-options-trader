@@ -24,7 +24,9 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from execution.fills import normalize_order_id
 from execution.live_state import StateReadError, default_state_path, json_safe_evidence
+from execution.orders import LABEL_SWEEP_SKEW_MS, fills_by_label_prefix
 from io_durability import durable_append_line
 
 INTENT_JOURNAL_VERSION = 1
@@ -52,15 +54,23 @@ def append_execution_intent(
     *,
     decision_date: str,
     orders: list[dict],
+    instruments: list[str] | None = None,
     state_path: Path | None = None,
 ) -> str:
-    """下单前持久化本轮意图，返回意图编号。写失败直接上抛，调用方不得下单。"""
+    """下单前持久化本轮意图，返回意图编号。写失败直接上抛，调用方不得下单。
+
+    instruments：本轮可能下单的全部合约（含未逐条列出 label 的腿，如执行器内部重新
+    规划的期权腿、永续反转补偿单）。采纳核对按合约 + label 前缀清扫，不依赖逐条 label。
+    """
     for idx, order in enumerate(orders):
         if not isinstance(order, dict):
             raise ValueError(f"意图订单 {idx} 不是对象")
         for key in ("instrument", "action", "label"):
             if not isinstance(order.get(key), str) or not order[key].strip():
                 raise ValueError(f"意图订单 {idx} 缺少 {key}")
+    names = sorted({*(instruments or []), *(order["instrument"] for order in orders)})
+    if not all(isinstance(name, str) and name.strip() for name in names):
+        raise ValueError(f"意图合约列表非法: {names!r}")
     intent_id = uuid.uuid4().hex
     _append(
         {
@@ -71,6 +81,7 @@ def append_execution_intent(
             "at": _now(),
             "submitted_after_ms": int(datetime.now(UTC).timestamp() * 1000),
             "orders": orders,
+            "instruments": names,
         },
         state_path,
     )
@@ -135,6 +146,9 @@ def _validate(item: object, *, lineno: int, journal: Path) -> dict:
         ms = item.get("submitted_after_ms")
         if not isinstance(ms, int) or isinstance(ms, bool) or ms <= 0:
             raise StateReadError(f"{prefix} submitted_after_ms 非法: {ms!r}")
+        names = item.get("instruments", [])
+        if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() for n in names):
+            raise StateReadError(f"{prefix} instruments 必须为非空字符串列表")
     elif not isinstance(item.get("status"), str) or not item["status"].strip():
         raise StateReadError(f"{prefix} 结果行缺少 status")
     return item
@@ -211,6 +225,50 @@ def acknowledge_execution_intents(
         {"version": INTENT_JOURNAL_VERSION, "kind": ACK_KIND, "at": _now(), "intent_ids": ids, "note": note},
         state_path,
     )
+
+
+def intent_instruments(intent: dict) -> list[str]:
+    """意图涉及的全部合约（显式列表 ∪ 逐条订单）。"""
+    return sorted({*intent.get("instruments", []), *(o["instrument"] for o in intent["orders"])})
+
+
+def intent_fill_gaps(rest, intents: list[dict], fills: list[dict], *, label_prefix: str) -> list[str]:
+    """按 label 前缀清扫未闭合意图涉及合约的交易所成交，列出本地 fills 未记录或数量不符的订单。
+
+    返回缺口描述（空列表 = 交易所成交已全部入账）。清扫失败（OrderStateUnknown 等）直接上抛，
+    调用方须拒绝采纳——无法证明没有缺口。
+    """
+    local: dict[str, float] = {}
+    for fill in fills:
+        if isinstance(fill, dict) and (oid := normalize_order_id(fill.get("order_id"))):
+            try:
+                local[oid] = local.get(oid, 0.0) + float(fill.get("filled_amount") or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                local[oid] = float("nan")
+    since_by_instrument: dict[str, int] = {}
+    for intent in intents:
+        since = int(intent["submitted_after_ms"]) - LABEL_SWEEP_SKEW_MS
+        for name in intent_instruments(intent):
+            since_by_instrument[name] = min(since, since_by_instrument.get(name, since))
+    gaps: list[str] = []
+    seen: set[str] = set()
+    for name in sorted(since_by_instrument):
+        swept = fills_by_label_prefix(rest, instrument=name, label_prefix=label_prefix, since_ms=since_by_instrument[name])
+        for fill in swept:
+            oid = fill["order_id"]
+            if oid and oid in seen:
+                continue
+            seen.add(oid)
+            recorded = local.get(oid) if oid else None
+            if recorded is not None and abs(recorded - fill["filled_amount"]) <= 1e-9:
+                continue
+            reason = "本地无记录" if recorded is None else f"本地记录 {recorded!r}"
+            gaps.append(
+                f"{name} {fill.get('direction') or '?'} amount={fill['filled_amount']!r} "
+                f"price={fill.get('average_price')!r} order_id={oid or '<缺失>'} "
+                f"label={fill.get('label') or '?'}（{reason}）"
+            )
+    return gaps
 
 
 def describe_intents(intents: list[dict]) -> str:
