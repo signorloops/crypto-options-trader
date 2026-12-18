@@ -9,6 +9,8 @@
 - 本地状态与交易所仓位不一致 / 上次执行停在 partial / 账户有仓位但无本地状态；
 - 本地状态文件不可读 / 只剩 .bak / 字段内容非法（不当作「无状态」，也不崩溃）；
 - 有挂单残留（每轮执行后订单应已成交或撤销）；
+- 全账户存在策略外持仓（与执行入口同一判定，执行与降风险通道都会因此拒绝运行）；
+- 未闭合的执行意图（上一轮在下单与落盘之间中断）；
 - 已过当日决策时刻但今天还没有成功决策（cron 漏跑）。
 
 巡检与 --execute 重叠时（执行进程持有 live_execution_lock）：挂单、状态与仓位
@@ -150,6 +152,8 @@ def evaluate_monitor(
     quotes: Mapping[str, OptionQuote] | None = None,
     state_error: str = "",
     state_path: Path | None = None,
+    strategy_blockers: list[str] | None = None,
+    account_error: str = "",
 ) -> MonitorReport:
     """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。
 
@@ -173,6 +177,15 @@ def evaluate_monitor(
 
     def transient(msg: str) -> None:
         (report.info if in_flight else report.alerts).append(msg)
+
+    # 审计 B-13：与执行入口同一份全账户判定。策略外持仓会让 --execute 与降风险通道都在
+    # 前置检查处退出，巡检必须单列这一阻断原因，不能因其余指标正常而显示正常。
+    if account_error:
+        report.alerts.append(account_error)
+    if strategy_blockers:
+        report.alerts.append(
+            "存在策略外持仓（--execute 与降风险通道都会在前置检查处拒绝运行）: " + ", ".join(strategy_blockers)
+        )
 
     mc = margin_config_from_dict(cfg)
     # 审计 B-09：缺失 / 非有限的权益与 MM 不得默认成 0（NaN 与上限比较恒为 False）。
@@ -324,6 +337,12 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     perp = PerpExecutor(rebalancer.rest, get_perp_symbol(cfg), cfg)
     summary = rebalancer.get_account_summary()
     actual = _actual_positions(rebalancer, perp)
+    account_error = ""
+    try:
+        strategy_blockers = rebalancer.strategy_position_problems()
+    except RuntimeError as exc:
+        strategy_blockers = []
+        account_error = f"全账户仓位核对失败（执行前置检查同样会拒绝运行）: {exc}"
     currency = cfg.get("deribit", {}).get("currency", "BTC")
     try:
         index = rebalancer.rest.public_get("public/get_index_price", {"index_name": index_name_for(currency)})
@@ -355,6 +374,7 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         cfg, summary=summary, actual=actual, live_state=live_state,
         spot=spot, open_orders=open_orders, now=now, execution_running_seconds=running,
         quotes=quotes, state_error=state_error,
+        strategy_blockers=strategy_blockers, account_error=account_error,
     )
     for line in report.info:
         logger.info(f"[monitor] {line}")

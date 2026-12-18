@@ -125,7 +125,17 @@ class OptionsRebalancer(RebalancePlanner):
         }
 
     def assert_strategy_positions(self) -> None:
-        """全币种查询，省略 kind 才能同时看到期权、期货与组合。"""
+        """全币种查询，省略 kind 才能同时看到期权、期货与组合。存在策略外持仓即抛 RuntimeError。"""
+        unexpected = self.strategy_position_problems()
+        if unexpected:
+            raise RuntimeError("存在策略外持仓，请使用专用子账户: " + ", ".join(unexpected))
+
+    def strategy_position_problems(self) -> list[str]:
+        """全账户策略外持仓（其他币种、非期权、非指定永续），按合约名排序。
+
+        执行入口（assert_strategy_positions）与巡检共用同一份判定（审计 B-13）：执行因此拒绝
+        运行时，巡检必须看到同一阻断原因。回包无效抛 RuntimeError，不得推断为空。
+        """
         rows = self.rest.private_get("private/get_positions", {"currency": "any"})
         if not isinstance(rows, list):
             raise RuntimeError("无法核对全账户仓位")
@@ -146,18 +156,22 @@ class OptionsRebalancer(RebalancePlanner):
                 parsed = None
             if row.get("kind") != "option" or not parsed or parsed.underlying != self.currency:
                 unexpected.append(sym)
-        if unexpected:
-            raise RuntimeError("存在策略外持仓，请使用专用子账户: " + ", ".join(sorted(unexpected)))
+        return sorted(unexpected)
 
     def get_positions(self) -> pd.Series:
         result = self.rest.private_get(
             "private/get_positions",
             {"currency": self.currency, "kind": "option"},
         )
+        if not isinstance(result, list):
+            raise RuntimeError(f"期权仓位响应无效: {type(result).__name__}")
         holdings = {}
         for pos in result:
-            sym = pos["instrument_name"]
-            size = float(pos.get("size", 0))
+            # 审计 B-13：缺 size / 非有限 size 不得推断为 0（空仓）
+            sym = pos.get("instrument_name") if isinstance(pos, dict) else None
+            size = finite_float(pos.get("size")) if isinstance(pos, dict) else None
+            if not isinstance(sym, str) or not sym or size is None:
+                raise RuntimeError(f"期权仓位响应条目无效: {pos!r}")
             if size != 0:
                 holdings[sym] = size
         return pd.Series(holdings, dtype=float)

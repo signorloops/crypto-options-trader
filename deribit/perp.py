@@ -79,10 +79,13 @@ class PerpExecutor:
             )
             if not isinstance(result, dict):
                 raise RuntimeError(f"{self.symbol} 仓位响应格式无效")
-            size_usd = float(result.get("size", 0.0))
-            # 审计 F3：float("nan") 不抛异常，会绕过后置 abs(x)>=1 校验
-            if size_usd != size_usd:  # NaN
-                raise ValueError(f"{self.symbol} size 为 NaN")
+            if result.get("size") is None or isinstance(result.get("size"), bool):
+                # 审计 B-13：缺 size 不得推断为空仓
+                raise ValueError(f"{self.symbol} 仓位响应缺少 size")
+            size_usd = float(result["size"])
+            # 审计 F3：float("nan") 不抛异常，会绕过后置 abs(x)>=1 校验（Inf 同理）
+            if not math.isfinite(size_usd):
+                raise ValueError(f"{self.symbol} size 非有限: {size_usd!r}")
             return contracts_from_usd_size(size_usd, self.spec)
         except (TypeError, ValueError, ZeroDivisionError) as exc:
             if allow_fallback:

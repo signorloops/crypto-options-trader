@@ -3,6 +3,7 @@
 依据 /tmp/codex_options_audit_report.txt：
 - B-12：commit / 跨日收敛 / 采纳从成交重建溢价池时，到期结算现金流必须保留，且到期、partial 重跑、
   次日收敛三段各只计一次。
+- B-13：策略外持仓让执行拒绝运行时，巡检必须单列同一阻断原因；分项仓位缺 size 不得推断为空。
 """
 
 from __future__ import annotations
@@ -157,6 +158,90 @@ class B12ConvergenceTest(unittest.TestCase):
         st, _ = strategy_from_dict(adopted.strategy)
         self.assertAlmostEqual(st.premium.balance_btc, -0.018)
         self.assertEqual(len(settlement_ledger_entries(st.premium)), 1)
+
+
+class B13StrategyPositionVisibilityTest(unittest.TestCase):
+    CFG = {
+        "deribit": {"host": "https://test.invalid", "testnet": True, "currency": "BTC", "perp_symbol": "BTC-PERPETUAL"},
+        "execution": {},
+        "backtest": {},
+        "margin": {"exchange_mm_limit": 0.5, "emergency_reduce_limit": 0.75},
+    }
+
+    class _Rest:
+        def __init__(self, any_rows, *, option_rows=None, perp=None):
+            self.any_rows = any_rows
+            self.option_rows = [] if option_rows is None else option_rows
+            self.perp = {"size": 0.0} if perp is None else perp
+
+        def private_get(self, method, params):
+            if method == "private/get_positions":
+                return self.any_rows if params.get("currency") == "any" else self.option_rows
+            if method == "private/get_position":
+                return self.perp
+            if method == "private/get_account_summary":
+                return {"equity": 1.0, "maintenance_margin": 0.0}
+            if method in ("private/get_open_orders_by_instrument", "private/get_open_orders_by_currency"):
+                return []
+            raise RuntimeError(method)
+
+        def public_get(self, method, params):
+            if method == "public/get_index_price":
+                return {"index_price": 100_000.0}
+            if method == "public/get_instrument":
+                return {"contract_size": 10, "settlement_currency": "BTC"}
+            raise RuntimeError(method)
+
+    def _rebalancer(self, rest):
+        from deribit.executor import OptionsRebalancer
+
+        return OptionsRebalancer(self.CFG, rest=rest)
+
+    def test_monitor_alerts_same_blocker_as_execute(self) -> None:
+        from unittest.mock import patch
+
+        from run_trade.monitor import run_monitor
+
+        rows = [
+            {"instrument_name": "ETH-PERPETUAL", "kind": "future", "size": 100.0},
+            {"instrument_name": "BTC-27DEC26-100000-C", "kind": "option", "size": 0.0},
+        ]
+        rest = self._Rest(rows)
+        reb = self._rebalancer(rest)
+        with self.assertRaisesRegex(RuntimeError, "ETH-PERPETUAL"):
+            reb.assert_strategy_positions()
+        with (
+            patch("deribit.executor.OptionsRebalancer", return_value=reb),
+            patch("execution.lock.live_execution_lock_age", return_value=None),
+            patch("run_trade.alerts.send_monitor_alert") as send,
+        ):
+            self.assertEqual(run_monitor(self.CFG, now=pd.Timestamp("2026-12-15 12:00", tz="UTC")), 2)
+        alerts = send.call_args.args[1].alerts
+        self.assertTrue(any("策略外持仓" in a and "ETH-PERPETUAL" in a for a in alerts), alerts)
+
+    def test_monitor_alerts_when_account_check_fails(self) -> None:
+        from run_trade.monitor import evaluate_monitor
+
+        report = evaluate_monitor(
+            self.CFG, summary={"equity": 1.0, "maintenance_margin": 0.0}, actual={}, live_state=None,
+            spot=100_000.0, open_orders=0, now=pd.Timestamp("2026-12-15 12:00", tz="UTC"),
+            account_error="全账户仓位核对失败: 账户仓位响应无效",
+        )
+        self.assertIn("全账户仓位核对失败: 账户仓位响应无效", report.alerts)
+
+    def test_missing_size_is_not_flat(self) -> None:
+        from deribit.perp import PerpExecutor
+
+        for rows in ([{"instrument_name": "BTC-27DEC26-100000-C"}], [{"size": -1.0}], "bad",
+                     [{"instrument_name": "BTC-27DEC26-100000-C", "size": float("nan")}]):
+            with self.subTest(rows=rows), self.assertRaises(RuntimeError):
+                self._rebalancer(self._Rest([], option_rows=rows)).get_positions()
+        for perp in ({}, {"size": None}, {"size": float("inf")}):
+            with self.subTest(perp=perp):
+                executor = PerpExecutor(self._Rest([], perp=perp), "BTC-PERPETUAL")
+                with self.assertRaises(RuntimeError):
+                    executor.get_position()
+                self.assertEqual(executor.get_position(allow_fallback=True), 0.0, "只读预览仍可回退")
 
 
 if __name__ == "__main__":
