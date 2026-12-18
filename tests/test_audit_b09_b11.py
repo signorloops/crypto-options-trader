@@ -3,6 +3,7 @@
 依据 /tmp/codex_options_audit_report.txt：
 - B-09：非有限保证金 / 权益 / spot / 永续规格不得被按 0 或「未超限」处理；巡检对缺失 MM 显式告警。
 - B-10：只缩空永续、保留短 Put（覆盖下降）不得因压力模型下降而在 MM 缺失时获超限豁免。
+- B-11：闸门整体拒绝含买回的目标时（现行限制，不自动拆出买回），单列告警列出未执行的买回。
 """
 
 from __future__ import annotations
@@ -242,6 +243,50 @@ class B10CoverageReductionExemptionTest(unittest.TestCase):
             "允许裸 Put 时不设覆盖下限，只按压力度量判断（模型压力下降）",
         )
 
+
+class B11RejectedBuybackAlertTest(unittest.TestCase):
+    def test_rejected_buybacks_extracts_short_reductions_only(self) -> None:
+        from run_trade.executor import _rejected_buybacks
+
+        actual = {PUT: -1.0, "BTC-25DEC26-80000-P": -0.5, "BTC-25DEC26-60000-P": 0.3, PERP_COL: -8500.0}
+        target = {PUT: -0.4, "BTC-25DEC26-80000-P": -0.5, "BTC-25DEC26-95000-P": -1.0}
+        self.assertEqual(_rejected_buybacks(actual, target), {PUT: 0.6})
+        self.assertEqual(_rejected_buybacks(actual, {PUT: 0.2}), {PUT: 1.0, "BTC-25DEC26-80000-P": 0.5})
+        self.assertEqual(_rejected_buybacks(None, target), {})
+
+    def test_run_strategy_alerts_when_gate_rejects_target_with_buyback(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from run_trade.executor import run_strategy
+
+        idx = pd.DatetimeIndex([pd.Timestamp("2026-12-15")])
+        cache = {"underlying_close": pd.DataFrame({"BTC": [SPOT]}, index=idx)}
+        actual = {PUT: -1.0}
+        target = {"BTC-25DEC26-95000-P": -2.0}  # 买回旧短腿 + 开更大的新短腿，整体被拒
+        cfg = {"data": {}, "execution": {}, "account": {}, "margin": dict(_CFG["margin"])}
+        for gate in ("pre", "post"):
+            perp = MagicMock(symbol="BTC-PERPETUAL")
+            perp.get_position.return_value = 0.0
+            perp.plan_contracts.return_value = None
+            rebalancer = MagicMock()
+            rebalancer.plan_rebalance.return_value = MagicMock(
+                orders=[], messages=[], current_positions=dict(actual), equity_btc=1.0,
+            )
+            with (
+                self.subTest(gate=gate),
+                patch("run_trade.executor._prepare_live_context", return_value=(rebalancer, perp, {"equity": 1.0}, actual)),
+                patch("run_trade.executor.run_step1", return_value=cache),
+                patch("run_trade.executor.decision_time_check", return_value=None),
+                patch("run_trade.executor._resolve_strategy_target", return_value=(target, "short_put", "normal", None)),
+                patch("run_trade.executor._projected_margin_allowed", return_value=gate == "post"),
+                patch("run_trade.executor._post_plan_risk_allowed", return_value=False),
+                patch("run_trade.executor._warn_if_unreduced_above_emergency"),
+                patch("run_trade.executor._execute_live_target") as execute,
+                self.assertLogs("run_trade.executor", level="ERROR") as logs,
+            ):
+                self.assertEqual(run_strategy(cfg, execute=True), 1)
+                execute.assert_not_called()
+            self.assertTrue(any("可独立执行的旧短腿买回" in line and PUT in line for line in logs.output), logs.output)
 
 if __name__ == "__main__":
     unittest.main()

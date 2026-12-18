@@ -1089,6 +1089,40 @@ def _warn_if_unreduced_above_emergency(
         )
 
 
+def _rejected_buybacks(actual: dict[str, float] | None, target: dict[str, float]) -> dict[str, float]:
+    """目标里相对当前仓位买回（|空头| 减少）的期权短腿：{合约: 买回张数}。"""
+    out: dict[str, float] = {}
+    for sym, cur in (actual or {}).items():
+        if sym == PERP_COL or float(cur) >= -1e-9:
+            continue
+        tgt = float(target.get(sym, 0.0))
+        cut = -float(cur) - max(-tgt, 0.0)
+        if cut > 1e-9:
+            out[sym] = round(cut, 8)
+    return out
+
+
+def _warn_if_rejected_target_contains_buybacks(
+    actual: dict[str, float] | None,
+    target: dict[str, float],
+    *,
+    stage: str,
+) -> None:
+    """闸门整体拒绝时，目标里可独立执行的旧短腿买回也一并未执行（审计 B-11）。
+
+    这是现行保守设计（不把拒绝分支改成自动买回，也不在闸门失败后拆出子集单独执行），
+    这里单列告警，避免与普通「拒绝执行」日志混在一起被忽略。确定性拒绝不会因固定重试消失。
+    """
+    buybacks = _rejected_buybacks(actual, target)
+    if not buybacks:
+        return
+    logger.error(
+        "告警：%s整体拒绝了本轮目标，其中包含可独立执行的旧短腿买回 %s 也未执行"
+        "（现行限制：闸门失败不拆出买回子集、也不进紧急通道；同一输入重试结果相同，请人工评估是否手动买回）",
+        stage, buybacks,
+    )
+
+
 def run_strategy(cfg: dict, execute: bool) -> int:
     cfg = dict(cfg)
     cfg["data"] = dict(cfg["data"])
@@ -1192,6 +1226,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         strategy=proposed_strategy,
         spot=spot,
     ):
+        _warn_if_rejected_target_contains_buybacks(actual, target_dict, stage="下单前保证金/压力闸门")
         _warn_if_unreduced_above_emergency(
             cfg, actual=actual, summary=summary, spot=spot, decision_date=decision_date, reason="下单前保证金/压力闸门拒绝",
         )
@@ -1263,6 +1298,7 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         spot=spot,
         now=decision_ts_for(cfg, decision_date),
     ):
+        _warn_if_rejected_target_contains_buybacks(planning_actual or actual, target_dict, stage="规划量化后覆盖/风险复验")
         _warn_if_unreduced_above_emergency(
             cfg, actual=planning_actual or actual, summary=planning_summary, spot=spot,
             decision_date=decision_date, reason="规划量化后覆盖或风险复验拒绝",
