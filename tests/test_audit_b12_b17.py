@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import unittest
+from typing import ClassVar
 
 import pandas as pd
 from test_partial_convergence import _blob, _converge, _fill, _leg, _quote
@@ -161,7 +162,7 @@ class B12ConvergenceTest(unittest.TestCase):
 
 
 class B13StrategyPositionVisibilityTest(unittest.TestCase):
-    CFG = {
+    CFG: ClassVar[dict] = {
         "deribit": {"host": "https://test.invalid", "testnet": True, "currency": "BTC", "perp_symbol": "BTC-PERPETUAL"},
         "execution": {},
         "backtest": {},
