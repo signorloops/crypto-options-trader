@@ -139,10 +139,12 @@ def show_account(cfg: dict) -> None:
     contracts = perp.get_position()
     logger.info(f"账户币种: {rebalancer.currency}")
     equity = summary.get("equity", 0)
-    mm = summary.get("maintenance_margin", 0)
+    mm = summary.get("maintenance_margin")
     for k, v in summary.items():
-        logger.info(f"  {k}: {v:.6f} BTC")
-    if equity > 0 and mm > 0:
+        logger.info(f"  {k}: {v:.6f} BTC" if v is not None else f"  {k}: 不可用（缺失或非有限）")
+    if mm is None:
+        logger.warning("  交易所维持保证金不可用（缺失或非有限），mm_pct 未评估")
+    elif equity > 0 and mm > 0:
         logger.info(f"  mm_pct: {mm / equity:.2%} (维持保证金 / 权益)")
 
     live_state = LiveExecutionState.load()

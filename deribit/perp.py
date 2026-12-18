@@ -515,7 +515,8 @@ class PerpExecutor:
             settlement_currency = str(info["settlement_currency"])
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError(f"{self.symbol} 合约规格缺少有效字段: {exc}") from exc
-        if contract_size <= 0 or not settlement_currency:
+        # NaN / Inf 不满足 <=0，须显式核对有限性（审计 B-09）
+        if not math.isfinite(contract_size) or contract_size <= 0 or not settlement_currency:
             raise RuntimeError(f"{self.symbol} 合约规格数值无效")
         return InversePerpSpec(
             symbol=self.symbol,

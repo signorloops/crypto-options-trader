@@ -1067,7 +1067,7 @@ def _warn_if_unreduced_above_emergency(
     if not actual or not summary or not math.isfinite(spot) or spot <= 0:
         return
     equity = float(summary.get("equity", 0.0) or 0.0)
-    if equity <= 0:
+    if not math.isfinite(equity) or equity <= 0:
         return
     mc = margin_config_from_dict(cfg)
     spec = get_perp_spec(get_perp_symbol(cfg), cfg)

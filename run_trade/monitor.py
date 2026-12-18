@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from deribit.portfolio_margin import finite_float
 from execution.intent_journal import describe_intents, unresolved_execution_intents
 from execution.live_state import (
     LiveExecutionState,
@@ -174,16 +175,22 @@ def evaluate_monitor(
         (report.info if in_flight else report.alerts).append(msg)
 
     mc = margin_config_from_dict(cfg)
-    equity = float(summary.get("equity", 0.0) or 0.0)
-    exchange_mm = float(summary.get("maintenance_margin", 0.0) or 0.0)
-    if equity <= 0:
-        report.alerts.append(f"账户权益异常: {equity}")
+    # 审计 B-09：缺失 / 非有限的权益与 MM 不得默认成 0（NaN 与上限比较恒为 False）。
+    equity = finite_float(summary.get("equity"))
+    exchange_mm = finite_float(summary.get("maintenance_margin"))
+    if equity is None or equity <= 0:
+        report.alerts.append(f"账户权益异常: {summary.get('equity')!r}")
         return report
 
-    mm_pct = exchange_mm / equity
-    report.info.append(f"交易所 MM {exchange_mm:.6f} BTC = {mm_pct:.1%} 权益（上限 {mc.exchange_mm_limit:.0%}）")
-    if mm_pct > mc.exchange_mm_limit:
-        report.alerts.append(f"交易所维持保证金 {mm_pct:.1%} 超上限 {mc.exchange_mm_limit:.0%}")
+    if exchange_mm is None or exchange_mm < 0:
+        report.alerts.append(
+            f"交易所维持保证金缺失或非法（{summary.get('maintenance_margin')!r}），无法校验 MM 上限"
+        )
+    else:
+        mm_pct = exchange_mm / equity
+        report.info.append(f"交易所 MM {exchange_mm:.6f} BTC = {mm_pct:.1%} 权益（上限 {mc.exchange_mm_limit:.0%}）")
+        if mm_pct > mc.exchange_mm_limit:
+            report.alerts.append(f"交易所维持保证金 {mm_pct:.1%} 超上限 {mc.exchange_mm_limit:.0%}")
 
     if open_orders:
         transient(f"存在 {open_orders} 笔未完成挂单（执行后应已成交或撤销）")

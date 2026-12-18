@@ -18,6 +18,7 @@ import pandas as pd
 from config.schema import section_default
 from deribit.orders_common import OrderPlan, RebalanceResult
 from deribit.planner import RebalancePlanner, _dedupe
+from deribit.portfolio_margin import finite_float
 from deribit.rest import DeribitRest, TransientError
 from execution.fills import normalize_order_id
 from execution.live_state import position_residuals, positions_match
@@ -104,16 +105,23 @@ class OptionsRebalancer(RebalancePlanner):
         self._fee_schedule = FeeSchedule.from_config(cfg)
 
     def get_account_summary(self) -> dict:
+        """账户摘要。equity 必须是有限数值，否则抛 RuntimeError（审计 B-09）；其余字段缺失或
+        非有限时为 None（不可用），由调用方显式处理——不得默认成 0 让保证金检查落空。"""
         result = self.rest.private_get(
             "private/get_account_summary",
             {"currency": self.currency, "extended": True},
         )
+        if not isinstance(result, dict):
+            raise RuntimeError(f"账户摘要回包无效: {type(result).__name__}")
+        equity = finite_float(result.get("equity"))
+        if equity is None:
+            raise RuntimeError(f"账户摘要 equity 缺失或非有限: {result.get('equity')!r}")
         return {
-            "equity": float(result.get("equity", 0)),
-            "balance": float(result.get("balance", 0)),
-            "available_funds": float(result.get("available_funds", 0)),
-            "maintenance_margin": float(result.get("maintenance_margin", 0)),
-            "initial_margin": float(result.get("initial_margin", 0)),
+            "equity": equity,
+            **{
+                key: finite_float(result.get(key))
+                for key in ("balance", "available_funds", "maintenance_margin", "initial_margin")
+            },
         }
 
     def assert_strategy_positions(self) -> None:

@@ -801,8 +801,8 @@ def _prepare_live_context(
         summary = rebalancer.get_account_summary()
         actual = _actual_positions(rebalancer, perp)
         equity = float(summary.get("equity", 0.0))
-        if equity <= 0:
-            raise RuntimeError("Deribit 账户权益必须大于 0")
+        if not math.isfinite(equity) or equity <= 0:
+            raise RuntimeError(f"Deribit 账户权益必须为大于 0 的有限数值（实际 {equity!r}）")
         cfg["account"]["equity_btc"] = equity
         return rebalancer, perp, summary, actual
     except RuntimeError as exc:

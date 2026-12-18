@@ -30,6 +30,7 @@ simulate_portfolio 不可用时闸门连纯减仓也拦（审查 P2-2），不�
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -173,8 +174,9 @@ def emergency_reduce_on_refusal(
         spot = float(cache["underlying_close"].iloc[-1, 0]) if cache else 0.0
     except Exception:
         spot = 0.0
-    if equity <= 0 or spot <= 0:
-        logger.warning("降风险通道：权益或 spot 不可用，无法评估")
+    # 审计 B-09：NaN 不满足 <=0，非有限的权益 / spot 会让压力比例恒不超线
+    if not math.isfinite(equity) or equity <= 0 or not math.isfinite(spot) or spot <= 0:
+        logger.warning(f"降风险通道：权益或 spot 不可用（equity={equity!r}, spot={spot!r}），无法评估")
         return None
     now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
     mc = margin_config_from_dict(cfg)

@@ -1,0 +1,191 @@
+"""审计 B-09 起风控 / 配置项离线回归（内存桩，不联网）。
+
+依据 /tmp/codex_options_audit_report.txt：
+- B-09：非有限保证金 / 权益 / spot / 永续规格不得被按 0 或「未超限」处理；巡检对缺失 MM 显式告警。
+"""
+
+from __future__ import annotations
+
+import unittest
+
+import pandas as pd
+
+from deribit.executor import OptionsRebalancer
+from deribit.perp import PerpExecutor
+from deribit.portfolio_margin import _mm_from_simulation, finite_float
+from models.perp import PERP_INSTRUMENT, get_perp_spec
+from run_trade.emergency import emergency_reduce_on_refusal
+from run_trade.margin_gate import _projected_margin_allowed
+from run_trade.monitor import evaluate_monitor
+
+NOW = pd.Timestamp("2026-12-15 09:00", tz="UTC")
+PUT = "BTC-25DEC26-85000-P"
+SPOT = 90_000.0
+_CFG = {
+    "margin": {
+        "new_risk_limit_calm": 0.35,
+        "new_risk_limit_volatile": 0.20,
+        "emergency_reduce_limit": 0.75,
+        "exchange_mm_limit": 0.50,
+    },
+    "execution": {"rebalance_threshold": 0.1},
+}
+
+
+class _MmRest:
+    currency = "BTC"
+
+    def __init__(self, simulate_reply):
+        self.simulate_reply = simulate_reply
+        self.rest = self
+
+    def private_get(self, method, params):
+        if method == "private/simulate_portfolio":
+            return self.simulate_reply
+        raise RuntimeError(method)
+
+
+class _Perp:
+    def __init__(self):
+        self.spec = get_perp_spec(PERP_INSTRUMENT)
+
+
+def _gate(*, simulate_reply, summary=None, spot=SPOT, target=None, current=None, execute=True) -> bool:
+    return _projected_margin_allowed(
+        _CFG,
+        execute=execute,
+        rebalancer=_MmRest(simulate_reply),
+        perp=_Perp(),
+        summary={"equity": 1.0} if summary is None else summary,
+        target={PUT: -0.1} if target is None else target,
+        current={} if current is None else current,
+        regime="normal",
+        strategy=None,
+        spot=spot,
+        now=NOW,
+    )
+
+
+class B09FiniteParsingTest(unittest.TestCase):
+    def test_finite_float(self) -> None:
+        for bad in (None, True, "x", float("nan"), float("inf"), -float("inf"), [], {}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(finite_float(bad))
+        self.assertEqual(finite_float("0.5"), 0.5)
+        self.assertEqual(finite_float(0), 0.0)
+
+    def test_simulation_mm_non_finite_or_negative_is_unavailable(self) -> None:
+        for bad in (float("nan"), float("inf"), "oops", True, -0.01):
+            with self.subTest(bad=bad):
+                self.assertIsNone(_mm_from_simulation({"maintenance_margin": bad}))
+                # 首个存在的字段非法时不得回落到 projected（剔除最近到期合约，会低估）
+                self.assertIsNone(
+                    _mm_from_simulation({"maintenance_margin": bad, "projected_maintenance_margin": 0.01})
+                )
+                self.assertIsNone(_mm_from_simulation({"portfolio": {"maintenance_margin": bad}}))
+        self.assertEqual(_mm_from_simulation({"maintenance_margin": 0.02}), 0.02)
+        self.assertEqual(_mm_from_simulation({"portfolio": {"projected_maintenance_margin": 0.03}}), 0.03)
+
+    def test_account_summary_requires_finite_equity_and_keeps_bad_fields_unavailable(self) -> None:
+        class _Rest:
+            def __init__(self, reply):
+                self.reply = reply
+
+            def private_get(self, method, params):
+                assert method == "private/get_account_summary"
+                return self.reply
+
+        cfg = {"deribit": {"host": "https://test.invalid", "testnet": True}, "execution": {}, "backtest": {}}
+        for bad_equity in (None, float("nan"), "x", float("inf")):
+            with self.subTest(equity=bad_equity), self.assertRaisesRegex(RuntimeError, "equity"):
+                OptionsRebalancer(cfg, rest=_Rest({"equity": bad_equity, "maintenance_margin": 0.1})).get_account_summary()
+        summary = OptionsRebalancer(cfg, rest=_Rest({"equity": 1.0, "maintenance_margin": float("nan")})).get_account_summary()
+        self.assertEqual(summary["equity"], 1.0)
+        self.assertIsNone(summary["maintenance_margin"], "非有限 MM 不得默认成 0")
+        self.assertIsNone(summary["balance"], "缺失字段为不可用而非 0")
+
+    def test_perp_spec_rejects_non_finite_contract_size(self) -> None:
+        class _Rest:
+            def __init__(self, size):
+                self.size = size
+
+            def public_get(self, method, params):
+                return {"contract_size": self.size, "settlement_currency": "BTC"}
+
+        for bad in (float("nan"), float("inf"), "nan"):
+            with self.subTest(size=bad), self.assertRaisesRegex(RuntimeError, "合约规格"):
+                PerpExecutor(_Rest(bad), "BTC-PERPETUAL").fetch_spec_from_api()
+
+
+class B09GateTest(unittest.TestCase):
+    """审计原样例：空仓新增 0.1 张 Put，权益 1，spot 90000。"""
+
+    def test_nan_mm_rejected_like_unavailable(self) -> None:
+        self.assertFalse(_gate(simulate_reply={"maintenance_margin": float("nan")}))
+        self.assertFalse(_gate(simulate_reply={"maintenance_margin": None}))
+        self.assertFalse(_gate(simulate_reply={"maintenance_margin": 1.0}))
+        self.assertFalse(_gate(simulate_reply={"maintenance_margin": float("inf")}))
+        # 对照：有效且低于上限的 MM 照常放行（0.1 张压力远低于 35%）
+        self.assertTrue(_gate(simulate_reply={"maintenance_margin": 0.01}))
+
+    def test_non_finite_equity_or_spot_fail_closed(self) -> None:
+        ok = {"maintenance_margin": 0.01}
+        for equity in (float("nan"), float("inf"), None, 0.0, -1.0):
+            with self.subTest(equity=equity):
+                self.assertFalse(_gate(simulate_reply=ok, summary={"equity": equity}))
+        self.assertFalse(_gate(simulate_reply=ok, spot=float("nan")))
+        self.assertFalse(_gate(simulate_reply=ok, spot=float("inf")))
+        # plan 模式只告警不拦（与其他 fail-closed 分支一致）
+        self.assertTrue(_gate(simulate_reply=ok, summary={"equity": float("nan")}, execute=False))
+
+    def test_non_finite_stress_does_not_grant_reduction_exemption(self) -> None:
+        from unittest.mock import patch
+
+        current = {PUT: -1.0}
+        with patch("run_trade.margin_gate._positions_stress_btc", return_value=float("nan")):
+            # 减仓目标 + MM 不可用：压力比较非有限 → 不能当作「压力不增」放行
+            self.assertFalse(_gate(simulate_reply={"maintenance_margin": None}, target={PUT: -0.5}, current=current))
+
+
+class B09MonitorAndEmergencyTest(unittest.TestCase):
+    def _monitor(self, summary):
+        return evaluate_monitor(
+            _CFG, summary=summary, actual={}, live_state=None, spot=SPOT, open_orders=0, now=NOW,
+        )
+
+    def test_missing_or_nan_mm_alerts(self) -> None:
+        for mm in (None, float("nan"), -0.1):
+            with self.subTest(mm=mm):
+                report = self._monitor({"equity": 1.0, "maintenance_margin": mm})
+                self.assertTrue(any("维持保证金缺失或非法" in a for a in report.alerts), report.alerts)
+        report = self._monitor({"equity": 1.0})
+        self.assertTrue(any("维持保证金缺失或非法" in a for a in report.alerts), report.alerts)
+        self.assertEqual(self._monitor({"equity": 1.0, "maintenance_margin": 0.1}).alerts, [])
+
+    def test_nan_equity_alerts(self) -> None:
+        report = self._monitor({"equity": float("nan"), "maintenance_margin": 0.1})
+        self.assertTrue(any("账户权益异常" in a for a in report.alerts), report.alerts)
+
+    def test_emergency_channel_does_not_evaluate_with_nan_equity(self) -> None:
+        idx = pd.DatetimeIndex([pd.Timestamp("2026-12-15")])
+        cache = {"underlying_close": pd.DataFrame({"BTC": [SPOT]}, index=idx), "snapshots": []}
+        for equity, spot in ((float("nan"), SPOT), (1.0, float("nan"))):
+            cache["underlying_close"].iloc[0, 0] = spot
+            with self.subTest(equity=equity, spot=spot):
+                plan = emergency_reduce_on_refusal(
+                    _CFG, execute=False, rebalancer=None, perp=None, summary={"equity": equity},
+                    actual={PUT: -1.0}, cache=cache, decision_date="2026-12-15", reason="test", now=NOW,
+                )
+                self.assertIsNone(plan)
+        # 对照：有效权益 / spot 时照常评估（1 张 Put 压力 83% > 紧急线 75%）
+        cache["underlying_close"].iloc[0, 0] = SPOT
+        plan = emergency_reduce_on_refusal(
+            _CFG, execute=False, rebalancer=None, perp=None, summary={"equity": 1.0},
+            actual={PUT: -1.0}, cache=cache, decision_date="2026-12-15", reason="test", now=NOW,
+        )
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan.breached)
+
+
+if __name__ == "__main__":
+    unittest.main()
