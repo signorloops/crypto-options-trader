@@ -17,6 +17,9 @@
 不一致是执行途中的正常过渡态，降为提示；持锁超过 EXECUTION_STALE_SECONDS
 仍未结束则告警（执行可能卡住）。保证金与压力告警不受影响。
 
+巡检自身采集失败时退出码 1，并发送脱敏的「巡检自身失败」webhook（审计 B-16）；配置加载失败或
+进程未启动由外部心跳覆盖。
+
 告警之后的处置（是否减仓）留给人：自动减仓需要与日频决策共享锁与状态推进，
 误触发代价高，不在巡检里做。
 """
@@ -323,15 +326,64 @@ def _fetch_position_quotes(
     return quotes
 
 
+MONITOR_FAILURE_EXIT_CODE = 1
+_SECRET_CFG_KEYS = (
+    ("deribit", "api_key"), ("deribit", "api_secret"),
+    ("monitor", "webhook_url"), ("monitor", "feishu_secret"), ("monitor", "telegram_chat_id"),
+)
+
+
+def _sanitized_error(cfg: dict, exc: BaseException, *, limit: int = 300) -> str:
+    """巡检失败原因（脱敏、截断）：去掉配置里的凭据 / webhook / 通知标识原文。"""
+    text = f"{type(exc).__name__}: {exc}"
+    for section, key in _SECRET_CFG_KEYS:
+        value = (cfg.get(section) or {}).get(key) if isinstance(cfg.get(section), dict) else None
+        if isinstance(value, str) and len(value) >= 4:
+            text = text.replace(value, "***")
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
-    """读取账户与本地状态，打印巡检结果；有告警返回 2，正常返回 0。"""
+    """读取账户与本地状态，打印巡检结果；有告警返回 2，正常返回 0。
+
+    审计 B-16：账户 / 仓位 / 挂单 / 状态采集本身抛异常时，此前直接逸出由 CLI 返回 1，
+    报告与 webhook 都被跳过——只订阅 webhook 的值守会漏掉「巡检失效」。现对已加载配置的
+    采集异常发送脱敏的「巡检自身失败」告警并返回 1（与风险告警的 2 区分）；配置都加载
+    不了或进程没启动，仍须由外部心跳覆盖。
+    """
+    from run_trade.alerts import send_monitor_alert
+
+    now = pd.Timestamp.now(tz="UTC") if now is None else now
+    try:
+        report = _collect_monitor_report(cfg, now=now)
+    except Exception as exc:
+        reason = _sanitized_error(cfg, exc)
+        logger.error(f"[monitor][ALERT] 巡检自身失败，未完成风险评估: {reason}", exc_info=True)
+        failure = MonitorReport(alerts=[f"巡检自身失败，未完成风险评估（账户风险未知）: {reason}"])
+        try:
+            send_monitor_alert(cfg, failure, now=now)
+        except Exception as send_exc:  # 发送本身已脱敏记录；这里只保证退出码
+            logger.error(f"[monitor] 巡检失败告警发送异常: {type(send_exc).__name__}")
+        return MONITOR_FAILURE_EXIT_CODE
+    for line in report.info:
+        logger.info(f"[monitor] {line}")
+    for line in report.alerts:
+        logger.error(f"[monitor][ALERT] {line}")
+    if report.alerts:
+        send_monitor_alert(cfg, report, now=now)
+    else:
+        logger.info("[monitor] 正常")
+    return report.exit_code
+
+
+def _collect_monitor_report(cfg: dict, *, now: pd.Timestamp) -> MonitorReport:
+    """采集账户 / 仓位 / 挂单 / 本地状态并评估；任何采集异常原样上抛给 run_monitor。"""
     from data.deribit_history import index_name_for
     from deribit.executor import OptionsRebalancer
     from deribit.perp import PerpExecutor
     from execution.lock import live_execution_lock_age
     from run_trade.session import _actual_positions
 
-    now = pd.Timestamp.now(tz="UTC") if now is None else now
     running = live_execution_lock_age()  # 先探测：执行进程若在读取途中结束，至多漏一次豁免
     rebalancer = OptionsRebalancer(cfg)
     perp = PerpExecutor(rebalancer.rest, get_perp_symbol(cfg), cfg)
@@ -370,20 +422,9 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         if actual and math.isfinite(spot) and spot > 0
         else None
     )
-    report = evaluate_monitor(
+    return evaluate_monitor(
         cfg, summary=summary, actual=actual, live_state=live_state,
         spot=spot, open_orders=open_orders, now=now, execution_running_seconds=running,
         quotes=quotes, state_error=state_error,
         strategy_blockers=strategy_blockers, account_error=account_error,
     )
-    for line in report.info:
-        logger.info(f"[monitor] {line}")
-    for line in report.alerts:
-        logger.error(f"[monitor][ALERT] {line}")
-    if report.alerts:
-        from run_trade.alerts import send_monitor_alert
-
-        send_monitor_alert(cfg, report, now=now)
-    else:
-        logger.info("[monitor] 正常")
-    return report.exit_code

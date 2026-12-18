@@ -361,9 +361,11 @@ class B06NullPendingInMonitorAndAdoptTest(_IsolatedStateMixin, unittest.TestCase
         with (
             patch("deribit.executor.OptionsRebalancer", _Reb),
             patch("execution.lock.live_execution_lock_age", return_value=None),
-            self.assertRaisesRegex(RuntimeError, "挂单查询回包无效"),
+            patch("run_trade.alerts.send_monitor_alert") as send,
         ):
-            run_monitor(_review_cfg(), now=pd.Timestamp(NOW_D2))
+            # 审计 B-16 起：采集失败不再逸出，发送「巡检自身失败」告警并返回非零
+            self.assertEqual(run_monitor(_review_cfg(), now=pd.Timestamp(NOW_D2)), 1)
+        self.assertTrue(any("挂单查询回包无效" in a for a in send.call_args.args[1].alerts))
 
 
 # ---------- B-07：下单前持久化意图，强杀后可从意图日志发现成交缺口 ----------

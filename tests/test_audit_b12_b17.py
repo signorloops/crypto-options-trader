@@ -5,6 +5,7 @@
   次日收敛三段各只计一次。
 - B-13：策略外持仓让执行拒绝运行时，巡检必须单列同一阻断原因；分项仓位缺 size 不得推断为空。
 - B-15：环境目录旧版 default.yaml 的有效差异未迁移时，--execute / --adopt-state 拒绝并给出脱敏差异。
+- B-16：巡检采集本身失败（账户 / 仓位 / 挂单 / 状态）时发送脱敏「巡检自身失败」webhook，退出码非零。
 """
 
 from __future__ import annotations
@@ -315,6 +316,87 @@ class B15LegacyDefaultYamlTest(unittest.TestCase):
                 else:
                     self.assertEqual(rc, 1)
                     called.assert_not_called()
+
+
+class B16MonitorSelfFailureTest(unittest.TestCase):
+    SECRET = "super-secret-api-value"
+    HOOK = "https://hooks.example.invalid/T0K3N-private"
+
+    def _cfg(self) -> dict:
+        cfg = dict(B13StrategyPositionVisibilityTest.CFG)
+        cfg["deribit"] = {**cfg["deribit"], "api_secret": self.SECRET}
+        cfg["monitor"] = {"webhook_url": self.HOOK}
+        return cfg
+
+    def _rest(self, failing: str):
+        secret = self.SECRET
+        base = B13StrategyPositionVisibilityTest._Rest([])
+
+        class _Failing:
+            def private_get(self, method, params):
+                if method == failing:
+                    raise RuntimeError(f"Deribit HTTP 503 ({method}) secret={secret}")
+                return base.private_get(method, params)
+
+            def public_get(self, method, params):
+                return base.public_get(method, params)
+
+        return _Failing()
+
+    def test_each_collection_failure_alerts_and_exits_nonzero(self) -> None:
+        from unittest.mock import patch
+
+        from deribit.executor import OptionsRebalancer
+        from run_trade.monitor import run_monitor
+
+        for failing in (
+            "private/get_account_summary", "private/get_positions", "private/get_position",
+            "private/get_open_orders_by_instrument", "private/get_open_orders_by_currency",
+        ):
+            reb = OptionsRebalancer(self._cfg(), rest=self._rest(failing))
+            posted: list[dict] = []
+
+            def _post(url, json, timeout, _posted=posted):
+                _posted.append({"url": url, "json": json})
+
+                class _Resp:
+                    def raise_for_status(self):
+                        return None
+
+                    def json(self):
+                        return {}
+
+                return _Resp()
+
+            with (
+                self.subTest(failing=failing),
+                patch("deribit.executor.OptionsRebalancer", return_value=reb),
+                patch("execution.lock.live_execution_lock_age", return_value=None),
+                patch("run_trade.alerts.requests.post", side_effect=_post),
+            ):
+                rc = run_monitor(self._cfg(), now=pd.Timestamp("2026-12-15 12:00", tz="UTC"))
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(posted), 1, "巡检失败必须走 webhook")
+                body = str(posted[0]["json"])
+                self.assertIn("巡检自身失败", body)
+                self.assertNotIn(self.SECRET, body)
+
+    def test_state_load_crash_alerts(self) -> None:
+        from unittest.mock import patch
+
+        from deribit.executor import OptionsRebalancer
+        from execution.live_state import LiveExecutionState
+        from run_trade.monitor import run_monitor
+
+        reb = OptionsRebalancer(self._cfg(), rest=self._rest("none"))
+        with (
+            patch("deribit.executor.OptionsRebalancer", return_value=reb),
+            patch("execution.lock.live_execution_lock_age", return_value=None),
+            patch.object(LiveExecutionState, "load", side_effect=PermissionError("denied")),
+            patch("run_trade.alerts.send_monitor_alert") as send,
+        ):
+            self.assertEqual(run_monitor(self._cfg(), now=pd.Timestamp("2026-12-15 12:00", tz="UTC")), 1)
+        self.assertIn("PermissionError", send.call_args.args[1].alerts[0])
 
 
 if __name__ == "__main__":
