@@ -12,7 +12,7 @@ import sys
 
 import pandas as pd
 
-from config.loader import load_config
+from config.loader import legacy_config_drift, load_config
 from config.logging_setup import log_setup
 from config.paths import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs
 from deribit.executor import OptionsRebalancer
@@ -272,6 +272,17 @@ def main() -> int:
     )
     args = parser.parse_args()
     cfg = load_config()
+    if args.execute or args.adopt_state:
+        # 审计 B-15：旧环境 default.yaml 被忽略后合并结果改用包内默认值；有效差异未迁移时拒绝
+        # 会下单 / 改写状态的入口（只读命令只告警）。
+        drift = legacy_config_drift(cfg)
+        if drift:
+            logger.error(
+                "环境目录存在旧版 default.yaml，其中 %d 项与生效配置不同且未迁移，拒绝执行: %s。"
+                "请把有意覆盖的键迁到 overrides.yaml / account.yaml，迁移后删除或重命名旧文件",
+                len(drift), "; ".join(drift),
+            )
+            return 1
     try:
         if args.monitor:
             return run_monitor(cfg)

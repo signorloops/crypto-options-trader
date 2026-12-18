@@ -4,6 +4,7 @@
 - B-12：commit / 跨日收敛 / 采纳从成交重建溢价池时，到期结算现金流必须保留，且到期、partial 重跑、
   次日收敛三段各只计一次。
 - B-13：策略外持仓让执行拒绝运行时，巡检必须单列同一阻断原因；分项仓位缺 size 不得推断为空。
+- B-15：环境目录旧版 default.yaml 的有效差异未迁移时，--execute / --adopt-state 拒绝并给出脱敏差异。
 """
 
 from __future__ import annotations
@@ -243,6 +244,77 @@ class B13StrategyPositionVisibilityTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     executor.get_position()
                 self.assertEqual(executor.get_position(allow_fallback=True), 0.0, "只读预览仍可回退")
+
+
+class B15LegacyDefaultYamlTest(unittest.TestCase):
+    def setUp(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        patcher = patch("config.loader.CONFIG_DIR", self.dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _load(self):
+        from config.loader import legacy_config_drift, load_config
+
+        cfg = load_config()
+        return cfg, legacy_config_drift(cfg)
+
+    def test_no_legacy_or_identical_legacy_is_clean(self) -> None:
+        self.assertEqual(self._load()[1], [])
+        (self.dir / "default.yaml").write_text(
+            "deribit: {testnet: false, currency: BTC}\nmargin: {exchange_mm_limit: 0.5}\n", encoding="utf-8",
+        )
+        self.assertEqual(self._load()[1], [])
+
+    def test_unmigrated_difference_reported_with_redaction(self) -> None:
+        (self.dir / "default.yaml").write_text(
+            "deribit: {testnet: true, api_secret: legacy-secret-value}\n"
+            "margin: {emergency_reduce_limit: 0.5}\nwheel: {old_removed_key: 3}\n",
+            encoding="utf-8",
+        )
+        _cfg, drift = self._load()
+        text = "; ".join(drift)
+        self.assertIn("deribit.testnet", text)
+        self.assertIn("margin.emergency_reduce_limit", text)
+        self.assertIn("wheel.old_removed_key", text)
+        self.assertIn("deribit.api_secret", text)
+        self.assertNotIn("legacy-secret-value", text)
+
+    def test_migrated_overrides_clear_drift(self) -> None:
+        (self.dir / "default.yaml").write_text("margin: {emergency_reduce_limit: 0.5}\n", encoding="utf-8")
+        (self.dir / "overrides.yaml").write_text("margin: {emergency_reduce_limit: 0.5}\n", encoding="utf-8")
+        self.assertEqual(self._load()[1], [])
+
+    def test_cli_refuses_execute_and_adopt_but_not_read_only(self) -> None:
+        from unittest.mock import patch
+
+        from run_trade.cli import main
+
+        (self.dir / "default.yaml").write_text("deribit: {testnet: true}\n", encoding="utf-8")
+        for flag, target in (("--execute", "run_trade.cli.run_strategy"), ("--adopt-state", "run_trade.cli.adopt_live_state"),
+                             ("--status", "run_trade.cli.show_status")):
+            with (
+                self.subTest(flag=flag),
+                patch("sys.argv", ["cot", flag]),
+                patch("run_trade.cli.ensure_output_dirs"),
+                patch("run_trade.cli.log_setup"),
+                patch("run_trade.cli.confirm_mainnet", return_value=True),
+                patch("run_trade.cli.live_execution_lock"),
+                patch(target, return_value=0) as called,
+            ):
+                rc = main()
+                if flag == "--status":
+                    self.assertEqual(rc, 0)
+                    called.assert_called_once()
+                else:
+                    self.assertEqual(rc, 1)
+                    called.assert_not_called()
 
 
 if __name__ == "__main__":

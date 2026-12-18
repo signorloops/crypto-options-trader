@@ -176,7 +176,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 `--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策。`--execute` 持有实盘锁期间，挂单与仓位差异视为执行途中的过渡态，只提示不告警；持锁超过 30 分钟本身就告警。告警后如何处置留给人。
 
-`CRYPTO_OPTIONS_CONFIG_DIR` 指向环境配置目录。加载顺序为仓库或安装包内的 `config/default.yaml`、环境目录的 `overrides.yaml`、`account.yaml`，最后应用凭据和通知环境变量。环境目录中旧的 `default.yaml` 副本会被忽略，请将有意覆盖的键迁到 `overrides.yaml`，核对 `account.yaml` 的网络选择。`--execute` 会记录脱敏后的生效配置及其 SHA256，配置变化时告警。用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指定可写输出目录。安装 wheel 后可用 `cot` 或 `python -m run_trade`。
+`CRYPTO_OPTIONS_CONFIG_DIR` 指向环境配置目录。加载顺序为仓库或安装包内的 `config/default.yaml`、环境目录的 `overrides.yaml`、`account.yaml`，最后应用凭据和通知环境变量。环境目录中旧的 `default.yaml` 副本会被忽略，请将有意覆盖的键迁到 `overrides.yaml`，核对 `account.yaml` 的网络选择。旧副本里仍有与生效配置不同的值时，`--execute` 与 `--adopt-state` 拒绝运行并列出差异键（凭据与通知类取值脱敏）；迁移后删除或重命名旧副本。`--execute` 会记录脱敏后的生效配置及其 SHA256，配置变化时告警。用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指定可写输出目录。安装 wheel 后可用 `cot` 或 `python -m run_trade`。
 
 `--plan` 在内存计算，不写行情缓存或因子文件。执行和采纳状态前会检查所有币种的合约持仓，仅接受配置币种的期权和指定永续。期权或永续残单会阻止调仓。巡检按真实仓位和策略账本分别计算压力损失，取较大值，缺指数价时告警。主状态损坏或仅剩 `.bak` 时，执行和采纳均停止。备份仅供巡检和人工核对，请保留两份文件，核实仓位和缺失成交后再恢复主文件。状态文件能解析但字段非法（如 `actual_positions` 是列表、`status` 不是 `confirmed` / `partial`、committed strategy 无法反序列化）则归为状态一致性失败：`--execute` 拒绝按策略下单，只跑 reduce-only 降风险检查；`--status`、`--account`、`--adopt-state` 拒绝并指出字段；`--monitor` 告警。请对照 `.bak` 手工修复。
 
