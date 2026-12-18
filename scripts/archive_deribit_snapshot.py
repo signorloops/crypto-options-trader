@@ -35,6 +35,9 @@ from data.historical import (
     HistoricalMarketBundle,
     load_bundle,
     save_bundle,
+    select_decision_capture,
+    snapshot_day,
+    snapshot_max_delay_from_cfg,
     validate_spot_alignment,
 )
 from deribit.option_chain import fetch_deribit_option_chain
@@ -46,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_HOST = "https://www.deribit.com"
 DEFAULT_ARCHIVE_DIR = OUTPUT_DIR / "historical" / "deribit_archive"
+TARGET_HOUR_UTC = 9  # 归档目标时刻 = 默认决策时刻（wheel.decision_hour_utc 默认值）
 
 
 def _strip_raw(snap: OptionChainSnapshot) -> OptionChainSnapshot:
@@ -133,7 +137,7 @@ def archive_public_snapshot(
     snap = raw_snap if keep_raw else _strip_raw(raw_snap)
     ts_utc = pd.Timestamp(snap.timestamp)
     ts_utc = ts_utc.tz_localize("UTC") if ts_utc.tzinfo is None else ts_utc.tz_convert("UTC")
-    if ts_utc.hour != 9:
+    if ts_utc.hour != TARGET_HOUR_UTC:
         logger.info("当前抓取时刻为 %s UTC（推荐每日 09:00 UTC 窗口），仍正常归档", ts_utc.strftime("%H:%M"))
 
     spot = _fetch_spot_price(client, currency, snap)
@@ -143,8 +147,25 @@ def archive_public_snapshot(
     if (root / "underlying_close.csv").exists() and (root / "snapshots.pkl").exists():
         existing = load_bundle(root)
 
-    underlying_close = _merge_close(existing.underlying_close if existing else None, day, currency, spot)
-    snapshots = _merge_snapshots(existing.snapshots if existing else [], snap)
+    # 审计 B-19：同日重试晚抓不得覆盖已有的准点快照（否则按日覆盖后研究会用晚间行情做 09:00 决策）。
+    # 与研究解析同一选取规则：目标时刻 + 容许延迟之内取最晚，全部过晚取最早。
+    existing_same_day = [s for s in (existing.snapshots if existing else []) if snapshot_day(s) == day]
+    chosen, _qualified = select_decision_capture(
+        [*existing_same_day, snap],
+        day.tz_localize("UTC") + pd.Timedelta(hours=TARGET_HOUR_UTC),
+        snapshot_max_delay_from_cfg({}),
+    )
+    kept_existing = chosen is not snap and existing is not None
+    if kept_existing:
+        logger.warning(
+            "本次抓取 %s UTC 晚于当日已有快照 %s UTC 的选取优先级，保留已有快照与收盘价（只更新辅助数据）",
+            ts_utc.strftime("%H:%M"), pd.Timestamp(chosen.timestamp).strftime("%H:%M"),
+        )
+        underlying_close = existing.underlying_close
+        snapshots = list(existing.snapshots)
+    else:
+        underlying_close = _merge_close(existing.underlying_close if existing else None, day, currency, spot)
+        snapshots = _merge_snapshots(existing.snapshots if existing else [], snap)
 
     delivery = existing.delivery_prices if existing else pd.Series(dtype=float)
     funding = existing.funding_8h if existing else pd.Series(dtype=float)
@@ -183,7 +204,7 @@ def archive_public_snapshot(
             "host": host,
             "perp_symbol": perp_symbol,
             "read_only": True,
-            "target_hour_utc": 9,
+            "target_hour_utc": TARGET_HOUR_UTC,
             "last_captured_utc": datetime.now(tz=UTC).isoformat(),
             "latest_quote_count": len(snap.quotes),
         },
@@ -193,7 +214,8 @@ def archive_public_snapshot(
     daily_dir = root / "daily"
     daily_dir.mkdir(parents=True, exist_ok=True)
     daily_path = daily_dir / f"{day.strftime('%Y-%m-%d')}.pkl"
-    atomic_replace(daily_path, lambda fh: pickle.dump(snap, fh))
+    if not kept_existing:
+        atomic_replace(daily_path, lambda fh: pickle.dump(snap, fh))
     save_bundle(bundle, root)
 
     result = {
@@ -201,6 +223,7 @@ def archive_public_snapshot(
         "daily_path": str(daily_path),
         "date": str(day.date()),
         "captured_utc": ts_utc.isoformat(),
+        "kept_existing_snapshot": kept_existing,
         "spot": spot,
         "quote_count": len(snap.quotes),
         "total_days": len(bundle.snapshots),

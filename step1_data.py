@@ -365,13 +365,14 @@ def _backfill_deribit_history(
 
 
 def _load_historical_bundle(cfg: dict):
-    from data.historical import load_bundle, validate_spot_alignment_from_cfg
+    from data.historical import load_bundle, validate_snapshot_timing_from_cfg, validate_spot_alignment_from_cfg
 
     path = cfg["data"].get("historical_path")
     if not path:
         raise ValueError("data.source=historical 时必须设置 data.historical_path")
     bundle = load_bundle(path)
     validate_spot_alignment_from_cfg(bundle, cfg)
+    validate_snapshot_timing_from_cfg(bundle, cfg)  # 审计 B-19：晚抓快照不得进入名义更早的决策
     return (
         bundle.underlying_close,
         bundle.snapshots,

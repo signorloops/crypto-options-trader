@@ -171,6 +171,8 @@ SCHEMA: dict[str, dict[str, str]] = {
         # historical 包：underlying_close 与快照 index_price 的相对偏差容差（防前视，理论审查 #6）
         "spot_alignment_median_tol": "nonnegative",
         "spot_alignment_max_tol": "nonnegative",
+        # 研究口径：决策日快照最晚可在决策时刻后多少分钟采集（防晚抓前视，审计 B-19）
+        "snapshot_max_delay_minutes": "nonnegative",
     },
     "walk_forward": {
         "train_days": "positive_int",
@@ -315,6 +317,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "history_backfill_days": 120,
         "spot_alignment_median_tol": 0.01,
         "spot_alignment_max_tol": 0.08,
+        "snapshot_max_delay_minutes": 60,
     },
     "walk_forward": {
         "train_days": 60,

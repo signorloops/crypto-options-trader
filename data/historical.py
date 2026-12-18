@@ -137,6 +137,106 @@ def validate_spot_alignment(
     return stats
 
 
+class SnapshotTimingError(ValueError):
+    """决策日选用的快照晚于决策时刻 + 容许延迟采集（潜在前视，审计 B-19）。"""
+
+
+def snapshot_capture_ts(snap: OptionChainSnapshot) -> pd.Timestamp:
+    """快照实际采集时刻（UTC，tz-aware；naive 时间戳按 UTC 解释）。"""
+    ts = pd.Timestamp(snap.timestamp)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def snapshot_day(snap: OptionChainSnapshot) -> pd.Timestamp:
+    """快照所属自然日（UTC，naive，零点）。"""
+    return snapshot_capture_ts(snap).tz_localize(None).normalize()
+
+
+def select_decision_capture(
+    candidates: list[OptionChainSnapshot],
+    decision_ts: Any,
+    max_delay: pd.Timedelta | None,
+) -> tuple[OptionChainSnapshot | None, bool]:
+    """同日多份快照选取——研究解析、入口校验与公开归档合并共用（审计 B-19）。
+
+    与列表顺序无关：
+    - max_delay 为 None（实盘口径）：取采集最晚的一份（最新行情），恒视为合格；
+    - 否则取「采集时刻 <= 决策时刻 + max_delay」中最晚的一份；全部晚于该界限时返回
+      采集最早的一份，并以 qualified=False 标出（调用方须当作无合格快照处理）。
+    返回 (snapshot 或 None, qualified)。
+    """
+    if not candidates:
+        return None, False
+    ordered = sorted(candidates, key=snapshot_capture_ts)
+    if max_delay is None:
+        return ordered[-1], True
+    cutoff = pd.Timestamp(decision_ts)
+    cutoff = (cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")) + max_delay
+    qualified = [snap for snap in ordered if snapshot_capture_ts(snap) <= cutoff]
+    if qualified:
+        return qualified[-1], True
+    return ordered[0], False
+
+
+def validate_snapshot_timing(
+    bundle: HistoricalMarketBundle,
+    *,
+    decision_hour_utc: int,
+    max_delay_minutes: float,
+) -> dict[str, float]:
+    """研究入口校验快照实际采集时刻（审计 B-19）。
+
+    决策按「决策日 + decision_hour_utc」解读；若某日只有晚于决策时刻 + max_delay_minutes
+    采集的快照（如 09:00 决策只有 17:00 重试晚抓），研究会用晚间行情（且同一晚间时点的 spot
+    能通过 spot 对齐校验）在名义上的 09:00 决策——拒绝加载并列出这些日子。同日多份快照按
+    ``select_decision_capture`` 选取（与列表顺序无关）。只校验 underlying_close 覆盖的日子。
+    返回 {"days", "late_days", "max_delay_minutes"}（max_delay_minutes 为选中快照相对决策时刻的最大延迟）。
+    """
+    delay = pd.Timedelta(minutes=float(max_delay_minutes))
+    close_days = set(pd.DatetimeIndex(bundle.underlying_close.index).tz_localize(None).normalize())
+    by_day: dict[pd.Timestamp, list[OptionChainSnapshot]] = {}
+    for snap in bundle.snapshots:
+        day = snapshot_day(snap)
+        if not close_days or day in close_days:
+            by_day.setdefault(day, []).append(snap)
+    late: dict[pd.Timestamp, float] = {}
+    worst = 0.0
+    for day, snaps in sorted(by_day.items()):
+        decision_ts = day.tz_localize("UTC") + pd.Timedelta(hours=int(decision_hour_utc))
+        chosen, qualified = select_decision_capture(snaps, decision_ts, delay)
+        lag = (snapshot_capture_ts(chosen) - decision_ts).total_seconds() / 60.0
+        worst = max(worst, lag)
+        if not qualified:
+            late[day] = lag
+    stats = {"days": len(by_day), "late_days": len(late), "max_delay_minutes": worst}
+    if late:
+        detail = ", ".join(f"{d.date()} +{v:.0f}min" for d, v in list(late.items())[:5])
+        raise SnapshotTimingError(
+            f"{len(late)} 个决策日只有晚于决策时刻 {int(decision_hour_utc):02d}:00 UTC + {float(max_delay_minutes):g} 分钟"
+            f"采集的快照（{detail}{' …' if len(late) > 5 else ''}）：按决策时刻解读存在前视。"
+            "请补齐准点快照、剔除这些日子，或在确认可接受时调大 data.snapshot_max_delay_minutes"
+        )
+    return stats
+
+
+def snapshot_max_delay_from_cfg(cfg: dict) -> pd.Timedelta:
+    """data.snapshot_max_delay_minutes → Timedelta（研究解析与入口校验共用）。"""
+    from config.schema import section_default
+
+    return pd.Timedelta(minutes=float(section_default("data", "snapshot_max_delay_minutes", cfg.get("data", {}))))
+
+
+def validate_snapshot_timing_from_cfg(bundle: HistoricalMarketBundle, cfg: dict) -> dict[str, float]:
+    """按 wheel.decision_hour_utc 与 data.snapshot_max_delay_minutes 校验（step1 historical / walk-forward 入口共用）。"""
+    from models.option_math import DEFAULT_DECISION_HOUR_UTC
+
+    return validate_snapshot_timing(
+        bundle,
+        decision_hour_utc=int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC)),
+        max_delay_minutes=snapshot_max_delay_from_cfg(cfg).total_seconds() / 60.0,
+    )
+
+
 def validate_spot_alignment_from_cfg(bundle: HistoricalMarketBundle, cfg: dict) -> dict[str, float]:
     """按 data.spot_alignment_* 配置校验（step1 historical / walk-forward 入口共用）。"""
     from config.schema import section_default
