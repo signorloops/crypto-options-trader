@@ -507,7 +507,7 @@ class TestC3NullAveragePricePreserved(unittest.TestCase):
         self.assertIsNone(swept[0]["average_price"])
 
     def test_label_sweep_null_and_integer_ids(self):
-        rows = [{"label": "L", "filled_amount": 0.3, "order_id": oid} for oid in (100, None)]
+        rows = [{"label": "L", "filled_amount": 0.3, "order_id": oid, "creation_timestamp": 1} for oid in (100, None)]
         swept = fills_by_label(_StaticRest(rows), instrument=SHORT_PUT_1, label="L", since_ms=0)
         self.assertEqual([o["order_id"] for o in swept], ["", "100"])
         self.assertTrue(all(o["average_price"] is None for o in swept))

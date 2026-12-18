@@ -166,6 +166,9 @@ class PerpExecutor:
             "private/get_open_orders_by_instrument",
             {"instrument_name": self.symbol},
         )
+        if not isinstance(pending, list):
+            # null / 错误结构不能证明「无挂单」（审计 B-06）
+            raise RuntimeError(f"{self.symbol} 挂单查询回包无效（{type(pending).__name__}），拒绝下单")
         if pending:
             ids = ", ".join(str(order.get("order_id", "?")) for order in pending)
             raise RuntimeError(f"{self.symbol} 存在未完成挂单 {ids}")
