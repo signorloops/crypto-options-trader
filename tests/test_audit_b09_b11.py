@@ -2,17 +2,23 @@
 
 依据 /tmp/codex_options_audit_report.txt：
 - B-09：非有限保证金 / 权益 / spot / 永续规格不得被按 0 或「未超限」处理；巡检对缺失 MM 显式告警。
+- B-10：只缩空永续、保留短 Put（覆盖下降）不得因压力模型下降而在 MM 缺失时获超限豁免。
 """
 
 from __future__ import annotations
 
 import unittest
+from typing import ClassVar
 
 import pandas as pd
+from test_margin_gate_divergence import _COVER, _LIMITS, _stress
+from test_margin_gate_divergence import _PUT as _DIV_PUT
+from test_margin_gate_divergence import _gate as _div_gate
 
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import _mm_from_simulation, finite_float
+from models.instruments import PERP_COL
 from models.perp import PERP_INSTRUMENT, get_perp_spec
 from run_trade.emergency import emergency_reduce_on_refusal
 from run_trade.margin_gate import _projected_margin_allowed
@@ -185,6 +191,56 @@ class B09MonitorAndEmergencyTest(unittest.TestCase):
         )
         self.assertIsNotNone(plan)
         self.assertTrue(plan.breached)
+
+
+class B10CoverageReductionExemptionTest(unittest.TestCase):
+    """审计样例：短 Put 1 张 + 空永续 -8500（满覆盖），权益 0.25，模拟 MM 不可得。"""
+
+    CURRENT: ClassVar[dict[str, float]] = {_DIV_PUT: -1.0, PERP_COL: _COVER}
+
+    @staticmethod
+    def _unavailable(positions):
+        return None
+
+    def _target(self, ratio: float) -> dict[str, float]:
+        target = {_DIV_PUT: -1.0}
+        if ratio > 0:
+            target[PERP_COL] = round(_COVER * ratio)
+        return target
+
+    def test_premise_stress_falls_when_cover_cut_to_60pct(self) -> None:
+        cfg = {"margin": dict(_LIMITS)}
+        cur, tgt = _stress(cfg, self.CURRENT), _stress(cfg, self._target(0.6))
+        self.assertAlmostEqual(cur, 0.457324, places=5)
+        self.assertAlmostEqual(tgt, 0.299114, places=5)
+        self.assertGreater(tgt / 0.25, 0.75, "目标压力仍超紧急线（审计 119.65%）")
+
+    def test_cover_reduction_never_exempt_at_four_points(self) -> None:
+        for ratio in (1.0, 0.8, 0.6, 0.0):
+            with self.subTest(cover=ratio):
+                self.assertFalse(
+                    _div_gate(current=self.CURRENT, target=self._target(ratio), equity=0.25, mm_fn=self._unavailable),
+                    "覆盖下降的目标不得按纯降风险越限放行",
+                )
+                # MM 可得且不升也不豁免：覆盖约束独立于风险度量
+                self.assertFalse(
+                    _div_gate(current=self.CURRENT, target=self._target(ratio), equity=0.25, mm_fn=lambda pos: 0.01),
+                )
+
+    def test_coverage_preserving_reductions_still_exempt(self) -> None:
+        # 买回一半短 Put、同比例减覆盖：未覆盖量不增，仍按降风险越限放行
+        target = {_DIV_PUT: -0.5, PERP_COL: _COVER / 2}
+        self.assertTrue(_div_gate(current=self.CURRENT, target=target, equity=0.25 / 4, mm_fn=self._unavailable))
+        # 多余覆盖的削减（半张 Put 持整张覆盖 → 半张覆盖）
+        current = {_DIV_PUT: -0.5, PERP_COL: _COVER}
+        self.assertTrue(_div_gate(current=current, target=target, equity=0.25 / 4, mm_fn=self._unavailable))
+
+    def test_allow_naked_puts_has_no_cover_floor(self) -> None:
+        cfg = {"margin": dict(_LIMITS), "wheel": {"allow_naked_puts": True}}
+        self.assertTrue(
+            _div_gate(current=self.CURRENT, target=self._target(0.6), equity=0.25, mm_fn=self._unavailable, cfg=cfg),
+            "允许裸 Put 时不设覆盖下限，只按压力度量判断（模型压力下降）",
+        )
 
 
 if __name__ == "__main__":

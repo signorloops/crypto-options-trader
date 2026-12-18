@@ -304,19 +304,51 @@ def _current_exchange_mm(
     return mm
 
 
+def _coverage_reduction_problem(
+    cfg: dict,
+    *,
+    current: Mapping[str, float] | None,
+    target: Mapping[str, float],
+    spec: InversePerpSpec,
+    now: pd.Timestamp,
+) -> str | None:
+    """降风险豁免的独立覆盖约束（审计 B-10）：短 Put 的 USD 覆盖不得减少，除非目标仍满足配置下限。
+
+    BTC 本位压力损失对覆盖比例不单调：满覆盖时上涨情景（空 perp 的 BTC 亏损）占主导，缩减空
+    perp、保留短 Put 反而让「压力」下降（审计样例 100% → 60% 覆盖，0.457 → 0.299 BTC），
+    交易所 MM 又不可得时就被当成纯降风险越限放行。配置下限：``wheel.allow_naked_puts``
+    为 false（默认）时须满覆盖；为 true 时不设覆盖下限，只受压力预算约束。
+    """
+    if current is None:
+        return None
+    if bool(cfg.get("wheel", {}).get("allow_naked_puts", False)):
+        return None
+    cur_uncovered = _option_coverage_snapshot(current, spec=spec, now=now)[0]
+    tgt_uncovered = _option_coverage_snapshot(target, spec=spec, now=now)[0]
+    if tgt_uncovered > cur_uncovered + QTY_EPS:
+        return (
+            f"短 Put 的 USD 覆盖减少（未覆盖 {cur_uncovered:g} → {tgt_uncovered:g} 张），"
+            "且目标不满足满覆盖下限（wheel.allow_naked_puts=false）"
+        )
+    return None
+
+
 def _reduction_verdict(
     *,
     structural: bool,
     stress_cmp: _StressComparison | None,
     target_mm: float | None,
     current_mm: float | None,
+    coverage_problem: str | None = None,
 ) -> tuple[bool, str]:
     """按风险度量判定目标是否「确实降风险」，返回 (是否放行, 说明)。
 
-    结构前提必须成立；可得的每项度量都不得增加，且至少有一项实际比过。
+    结构前提必须成立；覆盖约束独立成立（审计 B-10）；可得的每项度量都不得增加，且至少有一项实际比过。
     """
     if not structural:
         return False, "目标有新合约、加仓、反手或拆保护翼，或没有任何腿在减"
+    if coverage_problem:
+        return False, coverage_problem
     notes: list[str] = []
     compared = 0
     if stress_cmp is not None:
@@ -398,6 +430,7 @@ def _projected_margin_allowed(
         quotes=quotes,
     )
     structural = bool(current) and _structurally_reduces(current or {}, target)
+    coverage_problem = _coverage_reduction_problem(cfg, current=current, target=target, spec=spec, now=now_ts)
     opt_tol = float(cfg.get("execution", {}).get("rebalance_threshold", 0.1))
     strategy_drift = _strategy_target_drift(strategy, target, option_tolerance=opt_tol)
 
@@ -414,6 +447,7 @@ def _projected_margin_allowed(
     if mm_problem is not None:
         reduces, detail = _reduction_verdict(
             structural=structural, stress_cmp=stress_cmp, target_mm=None, current_mm=None,
+            coverage_problem=coverage_problem,
         )
         if reduces:
             logger.warning(f"{mm_problem}；目标为纯降风险（{detail}），放行，仅告警")
@@ -428,6 +462,7 @@ def _projected_margin_allowed(
             stress_cmp=stress_cmp,
             target_mm=target_mm,
             current_mm=current_mm,
+            coverage_problem=coverage_problem,
         )
         if not reduces:
             logger.warning(
@@ -471,6 +506,7 @@ def _projected_margin_allowed(
         current_mm = _current_exchange_mm(rebalancer, perp, current or {})
         reduces, detail = _reduction_verdict(
             structural=True, stress_cmp=stress_cmp, target_mm=target_mm, current_mm=current_mm,
+            coverage_problem=coverage_problem,
         )
         if reduces:
             log = logger.warning if current_mm is None else logger.info
