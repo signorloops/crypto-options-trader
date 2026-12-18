@@ -407,7 +407,7 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 ### 8.1 PnL 计算
 
 - **期权**：`models/fees.py` 按生效日计 trade fee（`MIN(flat, cap×price)×amount`）与滑点（冲击 = max(`option_slippage_pct` × mark, `option_slippage_ticks` × Deribit tick)，便宜期权的价差由 tick 主导，理论审查 #5）；到期走独立 settlement 账本，非 daily 另扣 delivery fee
-- **Perp**：variation PnL + trade fee（bps×名义）+ funding（`rate_8h/8 × hours` 连续计提；旧 `perp_funding_rate_daily` 按 `/3` 换算）
+- **Perp**：variation PnL + trade fee（bps×名义）+ funding（`rate_8h/8 × hours` 连续计提；旧 `perp_funding_rate_daily` 按 `/3` 换算）。快照缺口日（两行收盘间隔多日）按 (prev, current] 逐日用各日自己的费率计提，`HistoricalMarketBundle.slice` 按起止日期保留缺口日费率；确实缺费率的日子回退到区间末日费率（无序列时用配置档位），并在 ledger 元数据 `funding_fallback_days` / `funding_rate_source` 中标出（审计 B-18）
 - **策略收益率**：`daily_pnl / 昨日账户权益`
 - **双计价 NAV**：BTC NAV = 现金 + 期权 mark；USD NAV = BTC NAV × spot（见 `backtest/metrics.py`）
 

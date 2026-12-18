@@ -204,6 +204,7 @@ class BacktestEngine:
             day.spot,
             elapsed_days=self._elapsed_days(day.date, state.prev_date),
             rate_8h=self._funding_rate_for(funding_series, day.date),
+            segments=self._funding_segments(funding_series, day.date, state.prev_date),
         )
         return _MTMResult(opt_pnl=opt_pnl, perp_pnl=perp_pnl, perp_funding=perp_funding)
 
@@ -332,6 +333,44 @@ class BacktestEngine:
         if day in funding_series.index and pd.notna(funding_series.loc[day]):
             return float(funding_series.loc[day])
         return None
+
+    @classmethod
+    def _funding_segments(
+        cls,
+        funding_series: pd.Series | None,
+        current: pd.Timestamp,
+        prev_date: pd.Timestamp | None,
+    ) -> list[tuple[pd.Timestamp, float, float | None, str]]:
+        """把 (prev_date, current] 拆成逐日 funding 计提段（审计 B-18）。
+
+        快照缺口日（如只有 12/1、12/3 两行）的 funding 不能被删、也不能由区间末日的单一费率
+        覆盖整个间隔：每个日历日 d 覆盖 (d-1, d]，用当日费率计提。返回
+        ``[(日期, 天数, rate_8h 或 None, 来源)]``，来源：
+        - ``series``：该日自己的费率；
+        - ``series_interval_end``：该日费率确实缺失，回退到区间末日费率（旧口径，显式标出）；
+        - ``config``：区间末日也无费率，回退到费率档位配置。
+        """
+        elapsed = cls._elapsed_days(current, prev_date)
+        if elapsed <= 0 or prev_date is None:
+            return []
+        end_rate = cls._funding_rate_for(funding_series, current)
+        if funding_series is None:
+            return [(current.normalize(), elapsed, None, "config")]
+        days = pd.date_range(prev_date.normalize() + pd.Timedelta(days=1), current.normalize(), freq="D")
+        if len(days) == 0:  # 同日内两行（带时刻的行索引）
+            return [(current.normalize(), elapsed, end_rate, "series" if end_rate is not None else "config")]
+        # 日历日 d 覆盖 (d-1, d]；带时刻的行索引时首尾不足一日的部分并入最后一段（elapsed > n-1 恒成立）。
+        weights = [1.0] * (len(days) - 1) + [elapsed - (len(days) - 1)]
+        segments: list[tuple[pd.Timestamp, float, float | None, str]] = []
+        for day, weight in zip(days, weights, strict=True):
+            own = cls._funding_rate_for(funding_series, day)
+            if own is not None:
+                segments.append((day, weight, own, "series"))
+            elif end_rate is not None:
+                segments.append((day, weight, end_rate, "series_interval_end"))
+            else:
+                segments.append((day, weight, None, "config"))
+        return segments
 
     @staticmethod
     def _advance_state(state: _RunState, day: _DayContext, nav: float) -> None:
@@ -522,21 +561,41 @@ class BacktestEngine:
         *,
         elapsed_days: float = 1.0,
         rate_8h: float | None = None,
+        segments: list[tuple[pd.Timestamp, float, float | None, str]] | None = None,
     ) -> float:
+        """按 segments 逐日计提（审计 B-18）；未给 segments 时整段按 rate_8h 一次计提（旧接口）。
+
+        名义按当日 spot 计（缺口日没有价格，沿用区间末日名义）。
+        """
         contracts = book.get(self.perp_col)
         if contracts == 0 or curr_spot <= 0 or elapsed_days <= 0:
             return 0.0
+        if segments is None:
+            segments = [(pd.Timestamp(date), elapsed_days, rate_8h, "series" if rate_8h is not None else "config")]
+        if not segments:
+            return 0.0
         signed_notional_btc = btc_exposure_from_contracts(contracts, curr_spot, self.spec)
-        funding = self.fees.perp_funding_btc(
-            signed_notional_btc,
-            elapsed_days=elapsed_days,
-            as_of=date,
-            rate_8h=rate_8h,
-        )
+        funding = 0.0
+        effective: list[tuple[str, float, float, str]] = []
+        for day, days, seg_rate, source in segments:
+            as_of = str(pd.Timestamp(day).date())
+            funding += self.fees.perp_funding_btc(
+                signed_notional_btc, elapsed_days=days, as_of=as_of, rate_8h=seg_rate,
+            )
+            rate = self.fees.tier_for(as_of).perp_funding_rate_8h if seg_rate is None else float(seg_rate)
+            effective.append((as_of, float(days), rate, source))
         if abs(funding) < 1e-12:
             return 0.0
-        tier = self.fees.tier_for(date)
-        effective_rate = tier.perp_funding_rate_8h if rate_8h is None else float(rate_8h)
+        total_days = sum(item[1] for item in effective)
+        effective_rate = sum(item[1] * item[2] for item in effective) / total_days
+        sources = {item[3] for item in effective}
+        overall_source = sources.pop() if len(sources) == 1 else "mixed"
+        extra_metadata: dict[str, Any] = {}
+        if len(effective) > 1:
+            extra_metadata["funding_daily"] = [list(item) for item in effective]
+        fallback_days = [item[0] for item in effective if item[3] != "series"]
+        if fallback_days and overall_source != "config":
+            extra_metadata["funding_fallback_days"] = fallback_days
         ledger.record(LedgerEvent(
             date=date,
             event_type=EventType.PERP_FUNDING,
@@ -549,8 +608,9 @@ class BacktestEngine:
             metadata={
                 "spot": curr_spot,
                 "funding_rate_8h": effective_rate,
-                "elapsed_days": elapsed_days,
-                "funding_rate_source": "series" if rate_8h is not None else "config",
+                "elapsed_days": total_days,
+                "funding_rate_source": overall_source,
+                **extra_metadata,
             },
         ))
         return funding

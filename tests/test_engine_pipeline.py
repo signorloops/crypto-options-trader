@@ -177,7 +177,9 @@ class RecordMtmTest(unittest.TestCase):
         import json
 
         metadata = json.loads(events.iloc[0]["metadata"])
-        self.assertEqual(metadata["funding_rate_source"], "series")
+        # 审计 B-18：逐日计提；序列缺 1/2、1/3 时回退到区间末日费率并显式标出（序列有值时用各日自己的费率）
+        self.assertEqual(metadata["funding_rate_source"], "mixed")
+        self.assertEqual(metadata["funding_fallback_days"], ["2026-01-02", "2026-01-03"])
         self.assertAlmostEqual(metadata["elapsed_days"], 3.0)
 
     def test_first_day_has_zero_mtm(self) -> None:

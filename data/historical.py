@@ -54,10 +54,18 @@ class HistoricalMarketBundle:
             if pd.Timestamp(s.timestamp).tz_localize(None).normalize() in keep
         ]
         funding = self.funding_8h
-        if not funding.empty:
+        if not funding.empty and not close.empty:
             funding = funding.copy()
             funding.index = pd.DatetimeIndex(funding.index).tz_localize(None).normalize()
-            funding = funding.reindex(close.index).dropna(how="all")
+            # 审计 B-18：与交割价同理按起止日期范围切片，不 reindex(close.index)——快照缺口日的
+            # funding 费率必须保留，引擎按区间逐日计提，否则缺口日费率被删、由区间末日费率覆盖。
+            if start is not None:
+                funding = funding.loc[funding.index >= pd.Timestamp(start).normalize()]
+            if end is not None:
+                funding = funding.loc[funding.index <= pd.Timestamp(end).normalize()]
+            funding = funding.dropna(how="all")
+        elif not funding.empty:
+            funding = pd.Series(dtype=float)
         delivery = self.delivery_prices
         if not delivery.empty and not close.empty:
             delivery = delivery.copy()
