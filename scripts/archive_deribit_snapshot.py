@@ -140,24 +140,74 @@ def rebuild_bundle_from_daily(
         snapshots.append(snap)
         closes[day] = spot
 
-    # 审计 N-01：保留残留辅助 CSV 前，若旧 manifest.yaml 可读且 files 含该文件名，须核对
-    # sha256 一致才保留，避免把已检出截断/混源的坏 CSV 重新签名洗白进新聚合包。
+    # 审计 N-01 / R-04：保留残留辅助 CSV 前，区分两类旧目录：
+    # - 无 manifest.yaml 或旧版 format-1 manifest.yaml（合法 dict 且 bundle_format is None / < 2，
+    #   且 files 为空或合法 dict）：未在 files 中登记的辅助 CSV 允许保留（已登记的仍核对 sha256）；
+    # - manifest.yaml 存在但无法解析 / 非 dict / bundle_format 非法或 >= 2 / files 字段非法：
+    #   一律要求在可信的 old_manifest_files 中找到匹配 sha256 才保留，否则告警置空（待下次归档补拉），
+    #   避免旧 manifest 损坏或混入未登记坏 CSV 时被重签洗白进新包。
     old_manifest_files: dict[str, Any] = {}
+    require_aux_checksum = False
     old_manifest_path = root / "manifest.yaml"
     if old_manifest_path.exists():
         try:
             import yaml
 
             parsed_manifest = yaml.safe_load(old_manifest_path.read_text(encoding="utf-8"))
-            if isinstance(parsed_manifest, dict) and isinstance(parsed_manifest.get("files"), dict):
-                old_manifest_files = parsed_manifest["files"]
         except Exception as exc:
-            logger.warning("%s 无法读取（跳过旧辅助文件校验和比对）: %s", old_manifest_path, exc)
+            logger.warning("%s 无法读取，残留辅助 CSV 无法校验，重建后将置空: %s", old_manifest_path, exc)
+            require_aux_checksum = True
+        else:
+            if not isinstance(parsed_manifest, dict):
+                logger.warning(
+                    "%s 顶层非 mapping（%s），残留辅助 CSV 无法校验，重建后将置空",
+                    old_manifest_path,
+                    type(parsed_manifest).__name__,
+                )
+                require_aux_checksum = True
+            else:
+                bundle_format = parsed_manifest.get("bundle_format")
+                raw_files = parsed_manifest.get("files")
+                if bundle_format is not None and (isinstance(bundle_format, bool) or not isinstance(bundle_format, int)):
+                    logger.warning(
+                        "%s 的 bundle_format 非法（%r），残留辅助 CSV 无法校验，重建后将置空",
+                        old_manifest_path,
+                        bundle_format,
+                    )
+                    require_aux_checksum = True
+                elif bundle_format is not None and bundle_format >= 2:
+                    require_aux_checksum = True
+                    if isinstance(raw_files, dict):
+                        old_manifest_files = raw_files
+                    else:
+                        logger.warning(
+                            "%s（bundle_format=%d）缺少合法的 files 校验清单，残留辅助 CSV 将置空",
+                            old_manifest_path,
+                            bundle_format,
+                        )
+                elif raw_files is None:
+                    old_manifest_files = {}
+                elif isinstance(raw_files, dict):
+                    old_manifest_files = raw_files
+                else:
+                    logger.warning(
+                        "%s 的 files 字段非 mapping，残留辅助 CSV 无法校验，重建后将置空",
+                        old_manifest_path,
+                    )
+                    require_aux_checksum = True
 
     aux: dict[str, pd.Series] = {}
     for name, col in (("funding_8h.csv", "rate_8h"), ("delivery_prices.csv", "price")):
         aux_path = root / name
         if not aux_path.exists():
+            aux[name] = pd.Series(dtype=float)
+            continue
+        if require_aux_checksum and name not in old_manifest_files:
+            logger.warning(
+                "%s 未在可信的旧 manifest.files 中登记（旧 manifest 损坏或为未校验文件），"
+                "重建后置空（待下次归档补拉）",
+                aux_path,
+            )
             aux[name] = pd.Series(dtype=float)
             continue
         if name in old_manifest_files:
@@ -170,7 +220,7 @@ def rebuild_bundle_from_daily(
                 logger.warning("%s 无法读取，重建后置空: %s", aux_path, exc)
                 aux[name] = pd.Series(dtype=float)
                 continue
-            if not isinstance(expected, str) or actual_digest != expected:
+            if not isinstance(expected, str) or not expected or actual_digest != expected:
                 logger.warning(
                     "%s 校验和与旧 manifest 不符（疑似截断或混源），重建后置空（待下次归档补拉）",
                     aux_path,

@@ -280,5 +280,148 @@ class TestR03OptionQuoteDteUtc(unittest.TestCase):
         self.assertEqual(q_now.dte, expected_now_dte)
 
 
+class TestR04RebuildBundleAuxManifestVerification(unittest.TestCase):
+    def setUp(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_archive_two_days(self, *, with_funding: bool = True) -> None:
+        from datetime import UTC, datetime
+
+        from models.symbols import OptionChainSnapshot, OptionQuote
+        from scripts.archive_deribit_snapshot import archive_public_snapshot
+
+        def _snap(day: int, spot: float) -> OptionChainSnapshot:
+            ts = datetime(2026, 12, day, 9, 1, tzinfo=UTC)
+            q = OptionQuote(
+                raw_symbol=f"BTC-{day + 1:02d}DEC26-90000-P",
+                underlying="BTC",
+                expiry_str=f"202612{day + 1:02d}",
+                strike=90_000.0,
+                option_type="P",
+                mark_price=0.02,
+                mark_iv=0.5,
+                delta=-0.25,
+                index_price=spot,
+                timestamp=ts,
+            )
+            return OptionChainSnapshot(exchange="Deribit", underlying="BTC", timestamp=ts, quotes=[q])
+
+        class _Rest:
+            def __init__(self, spot: float) -> None:
+                self.spot = spot
+
+            def public_get(self, method: str, _params: dict):
+                if method == "public/get_index_price":
+                    return {"index_price": self.spot}
+                if method == "public/get_delivery_prices":
+                    return {"data": [{"date": "2026-12-11", "delivery_price": 89_500.0}]}
+                if method == "public/get_funding_rate_history":
+                    if not with_funding:
+                        return []
+                    ts_ms = int(datetime(2026, 12, 11, 8, 0, tzinfo=UTC).timestamp() * 1000)
+                    return [{"timestamp": ts_ms, "interest_8h": 0.0001}]
+                raise AssertionError(method)
+
+        for day, spot in ((11, 90_000.0), (12, 91_000.0)):
+            with patch(
+                "scripts.archive_deribit_snapshot.fetch_deribit_option_chain",
+                return_value=_snap(day, spot),
+            ):
+                archive_public_snapshot(self.root, rest=_Rest(spot))
+
+    def test_corrupt_or_nondict_manifest_discards_unverified_aux_csvs(self) -> None:
+        import pandas as pd
+
+        from data.historical import load_bundle
+        from scripts.archive_deribit_snapshot import main as archive_main
+
+        for label, bad_manifest in (
+            ("yaml-syntax-error", ":::not-valid-yaml: [\n"),
+            ("list-top-level", "- item1\n- item2\n"),
+            ("empty-truncated", ""),
+            ("format2-null-files", "bundle_format: 2\nfiles: null\n"),
+        ):
+            with self.subTest(case=label):
+                self._make_archive_two_days()
+                pd.Series([0.9999], index=[pd.Timestamp("2026-12-11")], name="rate_8h").to_csv(
+                    self.root / "funding_8h.csv"
+                )
+                (self.root / "manifest.yaml").write_text(bad_manifest, encoding="utf-8")
+
+                with patch("scripts.archive_deribit_snapshot.log_setup"):
+                    self.assertEqual(
+                        archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]),
+                        0,
+                    )
+                rebuilt = load_bundle(self.root)
+                self.assertTrue(rebuilt.funding_8h.empty, f"{label}: 损坏/异常 manifest 时不得重签残留 funding_8h.csv")
+                self.assertTrue(
+                    rebuilt.delivery_prices.empty,
+                    f"{label}: 损坏/异常 manifest 时不得重签未校验的 delivery_prices.csv",
+                )
+
+    def test_format2_manifest_rejects_unlisted_aux_csv_while_keeping_verified_one(self) -> None:
+        import pandas as pd
+
+        from data.historical import load_bundle
+        from scripts.archive_deribit_snapshot import main as archive_main
+
+        # 先构建不含 funding_8h.csv（仅含 delivery_prices.csv）的合法 format-2 归档
+        self._make_archive_two_days(with_funding=False)
+        self.assertFalse((self.root / "funding_8h.csv").exists())
+        # 往 format-2 包目录混入未登记在 manifest.files 里的篡改 funding_8h.csv
+        pd.Series([0.9999], index=[pd.Timestamp("2026-12-11")], name="rate_8h").to_csv(
+            self.root / "funding_8h.csv"
+        )
+
+        with patch("scripts.archive_deribit_snapshot.log_setup"):
+            self.assertEqual(
+                archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]),
+                0,
+            )
+        rebuilt = load_bundle(self.root)
+        self.assertTrue(rebuilt.funding_8h.empty, "format-2 包中未登记在 manifest.files 的辅助 CSV 不得被保留重签")
+        self.assertEqual(len(rebuilt.delivery_prices), 1, "已登记且校验和匹配的 delivery_prices.csv 应保留")
+
+    def test_legacy_format1_or_missing_manifest_still_preserves_readable_aux_csvs(self) -> None:
+        import yaml
+
+        from data.historical import load_bundle
+        from scripts.archive_deribit_snapshot import main as archive_main
+
+        # 场景 A：旧版 format-1 manifest（合法 dict 且无 bundle_format / files）
+        self._make_archive_two_days()
+        (self.root / "manifest.yaml").write_text(
+            yaml.safe_dump({"source": "deribit_public_archive", "currency": "BTC"}),
+            encoding="utf-8",
+        )
+        with patch("scripts.archive_deribit_snapshot.log_setup"):
+            self.assertEqual(
+                archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]),
+                0,
+            )
+        rebuilt_v1 = load_bundle(self.root)
+        self.assertEqual(len(rebuilt_v1.funding_8h), 1)
+        self.assertEqual(len(rebuilt_v1.delivery_prices), 1)
+
+        # 场景 B：无 manifest.yaml
+        (self.root / "manifest.yaml").unlink()
+        with patch("scripts.archive_deribit_snapshot.log_setup"):
+            self.assertEqual(
+                archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]),
+                0,
+            )
+        rebuilt_none = load_bundle(self.root)
+        self.assertEqual(len(rebuilt_none.funding_8h), 1)
+        self.assertEqual(len(rebuilt_none.delivery_prices), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
