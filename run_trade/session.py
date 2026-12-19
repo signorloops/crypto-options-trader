@@ -642,11 +642,23 @@ def adopt_live_state(cfg: dict) -> int:
                 f"无法证明本地 fills 完整，拒绝采纳: {describe_intents(pending_intents)}"
             ) from exc
         if gaps:
+            extra_skeleton = ""
+            if previous is None:
+                extra_skeleton = (
+                    f"（当前尚无主状态文件 {state_path}，可先新建最小合法 v2 partial 文件再运行 --adopt-state，"
+                    "切勿在未补入 fills 前直接追加 execution_intent_acknowledged 以免丢失首轮权利金；"
+                    '模板: {"version": 2, "decision_date": "'
+                    + date
+                    + '", "status": "partial", "desired_positions": {}, "actual_positions": {}, '
+                    '"fills": [<按交易所成交补齐>], "gross_option_cashflow_btc": <期权成交净额>, '
+                    '"phase": "adopted", "regime": "normal", "strategy": null, "manual_review_required": false}）'
+                )
             raise StateReadError(
                 f"未闭合的执行意图（{describe_intents(pending_intents)}）对应 {len(gaps)} 笔交易所成交未入账: "
                 + "; ".join(gaps)
                 + "。请按交易所成交记录把这些成交（同 order_id、action、filled_amount、average_price、fee）"
                 "补入主状态 fills 并同步 gross_option_cashflow_btc 后，再运行 --adopt-state"
+                + extra_skeleton
             )
         logger.warning(
             "未闭合的执行意图 %d 条：交易所成交清扫无缺口，采纳后关闭: %s",

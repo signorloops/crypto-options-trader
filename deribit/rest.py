@@ -194,9 +194,9 @@ class DeribitRest:
         api_secret: str = "",
         timeout: float = 30.0,
     ):
-        if testnet:
-            host = "https://test.deribit.com"
-        self.base_url = host.rstrip("/") + "/api/v2"
+        from config.environment import effective_deribit_host
+
+        self.base_url = effective_deribit_host(host, testnet=bool(testnet)) + "/api/v2"
         self.api_key = api_key
         self.api_secret = api_secret
         self.timeout = timeout

@@ -7,6 +7,7 @@ import logging
 import pandas as pd
 
 from backtest.engine import BacktestEngine, BacktestResult
+from data.historical import snapshot_day
 from models.option_math import dte_at, parse_option_symbol, theoretical_mark_btc
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,7 @@ def build_mark_matrix(
 ) -> pd.DataFrame:
     rows, dates = [], []
     for snap in snapshots:
-        date = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
+        date = snapshot_day(snap)
         dates.append(date)
         snap_spot = (
             float(spot.loc[date])

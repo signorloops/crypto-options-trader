@@ -24,6 +24,7 @@ from execution.intent_journal import (
     unresolved_execution_intents,
 )
 from execution.live_state import (
+    ADOPTED_PHASE,
     LiveExecutionState,
     StateContentError,
     emergency_journal_path,
@@ -562,6 +563,7 @@ def _resolve_strategy_target(
         live_state is not None
         and live_state.decision_date == decision_date
         and live_state.status == "confirmed"
+        and live_state.phase != ADOPTED_PHASE
         and cfg["execution"].get("one_decision_per_day", True)
     )
     if reuse_daily_target:

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import math
+import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +40,7 @@ import pandas as pd
 from deribit.portfolio_margin import finite_float
 from execution.intent_journal import describe_intents, intent_journal_path, unresolved_execution_intents
 from execution.live_state import (
+    ADOPTED_PHASE,
     LiveExecutionState,
     StateContentError,
     StateReadError,
@@ -279,8 +281,7 @@ def evaluate_monitor(
     return report
 
 
-ADOPTED_PHASE = "adopted"
-"""--adopt-state 写入的 phase；同日 confirmed 复用沿用该 phase，因此它也标记「当日无策略决策」。"""
+# ADOPTED_PHASE 自 execution.live_state 导入（--adopt-state 写入，标记「当日尚无策略决策」，审计 B-17 / N-03）。
 
 
 def _check_missed_decision(
@@ -319,7 +320,7 @@ def _check_missed_decision(
     elif last == today and live_state.phase == ADOPTED_PHASE:
         report.alerts.append(
             f"今日（{today.date()}）仅有 --adopt-state 采纳记录，尚无策略决策"
-            "（采纳不等于决策；同日 --execute 会复用采纳仓位而不重新决策）"
+            "（采纳不等于决策；运行 --execute 将执行今日策略决策）"
         )
 
 
@@ -377,14 +378,20 @@ _SECRET_CFG_KEYS = (
 )
 
 
-def _sanitized_error(cfg: dict, exc: BaseException, *, limit: int = 300) -> str:
-    """巡检失败原因（脱敏、截断）：去掉配置里的凭据 / webhook / 通知标识原文。"""
-    text = f"{type(exc).__name__}: {exc}"
+def _sanitize_text(cfg: dict, text: str, *, limit: int | None = None) -> str:
+    """抹除文本中的配置凭据 / webhook / 通知标识原文（审计 B-16 / N-08），可选截断。"""
     for section, key in _SECRET_CFG_KEYS:
         value = (cfg.get(section) or {}).get(key) if isinstance(cfg.get(section), dict) else None
         if isinstance(value, str) and len(value) >= 4:
             text = text.replace(value, "***")
-    return text if len(text) <= limit else text[:limit] + "…"
+    if limit is not None and len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _sanitized_error(cfg: dict, exc: BaseException, *, limit: int = 300) -> str:
+    """巡检失败原因（脱敏、截断）：去掉配置里的凭据 / webhook / 通知标识原文。"""
+    return _sanitize_text(cfg, f"{type(exc).__name__}: {exc}", limit=limit)
 
 
 def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
@@ -402,7 +409,8 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         report = _collect_monitor_report(cfg, now=now)
     except Exception as exc:
         reason = _sanitized_error(cfg, exc)
-        logger.error(f"[monitor][ALERT] 巡检自身失败，未完成风险评估: {reason}", exc_info=True)
+        sanitized_tb = _sanitize_text(cfg, traceback.format_exc(), limit=4000).rstrip()
+        logger.error(f"[monitor][ALERT] 巡检自身失败，未完成风险评估: {reason}\n{sanitized_tb}")
         failure = MonitorReport(alerts=[f"巡检自身失败，未完成风险评估（账户风险未知）: {reason}"])
         try:
             send_monitor_alert(cfg, failure, now=now)
@@ -420,18 +428,31 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     return report.exit_code
 
 
+def _lock_shows_live_history(lock_path: Path) -> bool:
+    """目录锁是否代表此前真正运行过实盘（排除仅跑过 --bind-environment 的新目录，审计 N-03）。"""
+    from execution.lock import LOCK_TAG_BIND_ONLY
+
+    if not lock_path.exists():
+        return False
+    try:
+        content = lock_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return True
+    return not content.endswith(LOCK_TAG_BIND_ONLY)
+
+
 def live_history_exists(state_path: Path | None = None) -> bool:
     """此前是否运行过实盘（审计 B-17 的首次部署豁免依据）。
 
     --execute / --adopt-state 持锁运行后锁文件长期保留；执行意图日志与独立降风险日志也只由实盘
-    运行产生。三者都不存在 = 从未运行过实盘（首次部署），本地无状态时不按漏跑告警。
-    路径在调用时读取，便于测试隔离。
+    运行产生。三者都不存在（或目录锁仅由 --bind-environment 预绑定产生，审计 N-03）= 从未运行过
+    实盘（首次部署），本地无状态时不按漏跑告警。路径在调用时读取，便于测试隔离。
     """
     import config.paths as paths
 
-    return any(
+    return _lock_shows_live_history(paths.LIVE_LOCK_PATH) or any(
         path.exists()
-        for path in (paths.LIVE_LOCK_PATH, intent_journal_path(state_path), emergency_journal_path(state_path))
+        for path in (intent_journal_path(state_path), emergency_journal_path(state_path))
     )
 
 

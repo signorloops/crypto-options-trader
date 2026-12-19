@@ -140,12 +140,47 @@ def rebuild_bundle_from_daily(
         snapshots.append(snap)
         closes[day] = spot
 
+    # 审计 N-01：保留残留辅助 CSV 前，若旧 manifest.yaml 可读且 files 含该文件名，须核对
+    # sha256 一致才保留，避免把已检出截断/混源的坏 CSV 重新签名洗白进新聚合包。
+    old_manifest_files: dict[str, Any] = {}
+    old_manifest_path = root / "manifest.yaml"
+    if old_manifest_path.exists():
+        try:
+            import yaml
+
+            parsed_manifest = yaml.safe_load(old_manifest_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_manifest, dict) and isinstance(parsed_manifest.get("files"), dict):
+                old_manifest_files = parsed_manifest["files"]
+        except Exception as exc:
+            logger.warning("%s 无法读取（跳过旧辅助文件校验和比对）: %s", old_manifest_path, exc)
+
     aux: dict[str, pd.Series] = {}
     for name, col in (("funding_8h.csv", "rate_8h"), ("delivery_prices.csv", "price")):
+        aux_path = root / name
+        if not aux_path.exists():
+            aux[name] = pd.Series(dtype=float)
+            continue
+        if name in old_manifest_files:
+            import hashlib
+
+            expected = old_manifest_files[name]
+            try:
+                actual_digest = hashlib.sha256(aux_path.read_bytes()).hexdigest()
+            except OSError as exc:
+                logger.warning("%s 无法读取，重建后置空: %s", aux_path, exc)
+                aux[name] = pd.Series(dtype=float)
+                continue
+            if not isinstance(expected, str) or actual_digest != expected:
+                logger.warning(
+                    "%s 校验和与旧 manifest 不符（疑似截断或混源），重建后置空（待下次归档补拉）",
+                    aux_path,
+                )
+                aux[name] = pd.Series(dtype=float)
+                continue
         try:
-            aux[name] = read_series_csv(root / name, col) if (root / name).exists() else pd.Series(dtype=float)
+            aux[name] = read_series_csv(aux_path, col)
         except (OSError, ValueError, KeyError, IndexError) as exc:
-            logger.warning("%s 无法读取，重建后置空: %s", root / name, exc)
+            logger.warning("%s 无法读取，重建后置空: %s", aux_path, exc)
             aux[name] = pd.Series(dtype=float)
 
     metadata: dict[str, Any] = {
@@ -279,7 +314,7 @@ def archive_public_snapshot(
     if kept_existing:
         logger.warning(
             "本次抓取 %s UTC 晚于当日已有快照 %s UTC 的选取优先级，保留已有快照与收盘价（只更新辅助数据）",
-            ts_utc.strftime("%H:%M"), pd.Timestamp(chosen.timestamp).strftime("%H:%M"),
+            ts_utc.strftime("%H:%M"), snapshot_capture_ts(chosen).strftime("%H:%M"),
         )
         underlying_close = existing.underlying_close
         snapshots = list(existing.snapshots)
@@ -391,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
             bundle = rebuild_bundle_from_daily(
                 args.archive_dir, currency=args.currency, host=args.host, perp_symbol=args.perp_symbol,
             )
-            save_bundle(bundle, args.archive_dir)
+            save_bundle(bundle, args.archive_dir, discard_broken_staging=True)
             logger.info("已从 daily 重建聚合包: %s | %s 天", args.archive_dir, len(bundle.snapshots))
             return 0
         archive_public_snapshot(

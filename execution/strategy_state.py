@@ -520,6 +520,19 @@ def settlement_ledger_entries(pool: PremiumPool | None) -> list[dict]:
     return out
 
 
+def _tail_settlement_entries(pool: PremiumPool | None) -> list[dict]:
+    """仅筛选保护翼到期现金结算条目（不涉及永续转换，审计 N-06）。"""
+    out: list[dict] = []
+    for entry in settlement_ledger_entries(pool):
+        event_id = entry.get("event_id")
+        reason = str(entry.get("reason") or "")
+        if (isinstance(event_id, str) and event_id.startswith("tail_settle:")) or (
+            event_id is None and reason.startswith("尾部到期结算 ")
+        ):
+            out.append(entry)
+    return out
+
+
 def rebuild_premium_pool(
     fills: list[dict],
     *,
@@ -913,8 +926,14 @@ def converge_partial_strategy(
                 lots_note = f"added {diff_usd:,.0f} USD @ {strike:,.0f}"
     st.basis_strike = weighted_basis_usd(st.lots)
     # 审计 B-12：结算现金流取自收敛底账（base）——base=pending 时 partial 当日的结算已做；
-    # base=committed（redo）时当日结算交给本次 propose 重做，底账里自然没有，不会重复。
-    st.premium, _fills_net = rebuild_premium_pool(fills, date=decision_date, carry_from=base.premium)
+    # base=committed（redo）时短腿结算交给本次 propose 重做，但同日已到期实值保护翼的
+    # tail_settle 不涉及永续转换且未放回 wings，须从 s1.premium 一并带入（审计 N-06，按 event_id 去重）。
+    carry_pool = base.premium
+    if redo and s1 is not None:
+        extra_tail = _tail_settlement_entries(s1.premium)
+        if extra_tail:
+            carry_pool = PremiumPool(ledger=[*base.premium.ledger, *extra_tail])
+    st.premium, _fills_net = rebuild_premium_pool(fills, date=decision_date, carry_from=carry_pool)
     sync_phase(st)
 
     book = wheel_positions(st)

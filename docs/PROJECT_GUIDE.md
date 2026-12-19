@@ -990,6 +990,27 @@ cron（UTC）：每日 `5 9 * * *` 跑 `--execute --yes-mainnet`，每 15 分钟
   之后的交易所订单历史。本地 fills（含已合并的独立降风险日志）未记录或数量不符的成交逐笔列出并拒绝采纳；
   清扫失败或历史回包装满却未覆盖到意图时刻同样拒绝。按交易所记录把这些成交（同 `order_id`）补入主状态
   `fills` 并同步 `gross_option_cashflow_btc` 后重跑；清扫无缺口时采纳落盘并追加 `execution_intent_acknowledged` 行。
+  - **首次运行尚无 `execution_state.json` 即在成交后被强杀（审计 N-07）**：先手工新建最小合法 v2
+    `status="partial"` 主状态文件填入已成交 `fills` 与对应 `gross_option_cashflow_btc`，再运行
+    `--adopt-state`（切勿在未入账 `fills` 前手工追加 `execution_intent_acknowledged`，否则会以空 `fills`
+    采纳丢失首轮权利金）：
+    ```json
+    {
+      "version": 2,
+      "decision_date": "<YYYY-MM-DD>",
+      "status": "partial",
+      "desired_positions": {},
+      "actual_positions": {},
+      "fills": [
+        {"instrument": "<合约>", "action": "sell", "order_id": "<order_id>", "filled_amount": 0.1, "average_price": 0.02, "fee": 0.00003}
+      ],
+      "gross_option_cashflow_btc": 0.00197,
+      "phase": "adopted",
+      "regime": "normal",
+      "strategy": null,
+      "manual_review_required": false
+    }
+    ```
 - 清扫无法完成（订单历史查询失败、已到期合约查不到、回包截断）时，人工逐笔核对交易所成交并确认已全部入账后，
   可在日志末尾手工追加一行确认：`{"version":1,"kind":"execution_intent_acknowledged","at":"<UTC ISO 时间>",
   "intent_ids":["<intent_id>"],"note":"核对依据"}`，再运行 `--adopt-state`。

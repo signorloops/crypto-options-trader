@@ -136,6 +136,8 @@ def check_live_environment(cfg: dict, *, bind: bool = False, state_path: Path | 
             "否则请改用独立的 CRYPTO_OPTIONS_OUTPUT_DIR"
         )
     if bind:
+        if not env.account:
+            raise LiveEnvironmentError("当前配置没有 API key，无法确定账户指纹，拒绝绑定")
         path = _write_marker(env, state_path)
         logger.info("输出目录已绑定环境 %s（%s）", env.describe(), path)
     return env
@@ -190,12 +192,16 @@ def account_lock_path(env: LiveEnvironment) -> Path | None:
 
 
 @contextmanager
-def live_command_locks(cfg: dict) -> Iterator[LiveEnvironment]:
+def live_command_locks(cfg: dict, *, record_history: bool = True) -> Iterator[LiveEnvironment]:
     """目录锁 + 账户级锁（同一账户的不同输出目录互斥）。"""
     from execution.lock import live_execution_lock
 
     env = live_environment(cfg)
     account_path = account_lock_path(env)
-    account_lock = live_execution_lock(account_path, scope=f"账户 {env.network}/{env.account}") if account_path else nullcontext()
-    with live_execution_lock(_paths.LIVE_LOCK_PATH), account_lock:
+    account_lock = (
+        live_execution_lock(account_path, scope=f"账户 {env.network}/{env.account}", record_history=record_history)
+        if account_path
+        else nullcontext()
+    )
+    with live_execution_lock(_paths.LIVE_LOCK_PATH, record_history=record_history), account_lock:
         yield env

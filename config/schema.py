@@ -476,3 +476,12 @@ def validate(cfg: dict[str, Any]) -> None:
             f"backtest.decision_hour_utc ({bt_hour}) 与 wheel.decision_hour_utc ({wheel_hour}) "
             "不一致：回测与实盘决策时刻会静默漂移，请统一（推荐只配 wheel 段）"
         )
+    # 审计 N-02：testnet=false 搭配测试网主机实际连测试网却按主网绑定与告警，直接拒绝。
+    from config.environment import is_testnet_host
+
+    dcfg = cfg["deribit"]
+    if dcfg.get("testnet") is not True and is_testnet_host(dcfg.get("host")):
+        raise ConfigError(
+            f"deribit.testnet=false 与测试网主机 {dcfg.get('host')!r} 冲突："
+            "请将 deribit.testnet 设为 true 或改为正式主机"
+        )

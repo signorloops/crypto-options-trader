@@ -42,6 +42,7 @@ from config.logging_setup import log_setup
 from data.historical import (
     HistoricalMarketBundle,
     save_bundle,
+    snapshot_day,
     validate_spot_alignment,
 )
 from models.option_math import black_scholes_delta, years_to_expiry
@@ -542,7 +543,7 @@ def _save_extracted_bundle(
     total_scanned = 0
     early_stopped_days = 0
     for _name, snap, spot, stats in extracted:
-        day = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
+        day = snapshot_day(snap)
         by_day[day] = (snap, spot)
         total_scanned += stats["rows_scanned"]
         early_stopped_days += stats["stopped_early"]

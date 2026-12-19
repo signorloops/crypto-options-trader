@@ -266,7 +266,7 @@ def _bind_environment(cfg: dict, *, assume_yes: bool) -> int:
     logger.warning("请确认这些文件（状态、fills、权利金池、执行日志、cache）确实属于该网络与账户")
     if not confirm_mainnet(cfg.get("deribit", {}), assume_yes=assume_yes):
         return 1
-    with live_command_locks(cfg):
+    with live_command_locks(cfg, record_history=bool(live_artifacts())):
         env, previous = bind_live_environment(cfg)
     if previous:
         logger.warning(f"已改绑：原账户指纹 {previous.get('account')} → {env.account}")
