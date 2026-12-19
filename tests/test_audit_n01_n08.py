@@ -370,12 +370,18 @@ class TestN01AndN05BundleRebuildAndIntegrity(unittest.TestCase):
         # 1) 非 dict manifest.yaml 必须抛 BundleIntegrityError 且 CLI 返回退出码 3
         manifest_path = self.root / "manifest.yaml"
         orig_manifest = manifest_path.read_text(encoding="utf-8")
+        snap = load_bundle(self.root).snapshots[-1]
         for bad_yaml in ("- a\n- b\n", "just-a-scalar\n"):
             with self.subTest(bad_yaml=bad_yaml):
                 manifest_path.write_text(bad_yaml, encoding="utf-8")
                 with self.assertRaises(BundleIntegrityError):
                     load_bundle(self.root)
-                with patch("scripts.archive_deribit_snapshot.log_setup"):
+                with (
+                    patch("scripts.archive_deribit_snapshot.log_setup"),
+                    patch("scripts.archive_deribit_snapshot.DeribitRest") as rest,
+                    patch("scripts.archive_deribit_snapshot.fetch_deribit_option_chain", return_value=snap),
+                ):
+                    rest.return_value.public_get.return_value = {"index_price": 91_000.0}
                     self.assertEqual(archive_main(["--archive-dir", str(self.root)]), EXIT_INTEGRITY)
 
         # 2) bundle_format: 2 缺 files / files: null / 漏列核心文件不得跳过校验和

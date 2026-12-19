@@ -418,7 +418,11 @@ class B20ArchiveIntegrityTest(unittest.TestCase):
         (self.root / "snapshots.pkl").write_bytes(data[: len(data) // 3])  # 旧写法中途被杀
         with self.assertRaises(BundleIntegrityError):
             self._archive(_at(13, 9, 3), 92_000.0)
-        with patch("scripts.archive_deribit_snapshot.log_setup"):
+        with (
+            patch("scripts.archive_deribit_snapshot.log_setup"),
+            patch("scripts.archive_deribit_snapshot.DeribitRest", return_value=_PublicOnlyRest(92_000.0)),
+            patch("scripts.archive_deribit_snapshot.fetch_deribit_option_chain", return_value=_make_snapshot(_at(13, 9, 3), 92_000.0)),
+        ):
             self.assertEqual(archive_main(["--archive-dir", str(self.root)]), 3, "CLI 以退出码 3 报告")
             self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
         rebuilt = load_bundle(self.root)
