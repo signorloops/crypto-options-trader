@@ -30,7 +30,12 @@ def live_execution_lock(
     避免 ``--monitor`` 把预绑定当成「此前跑过实盘」而误报漏跑；若此前已有实盘记录则保留。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as lock_file:
+    # 禁用 O_APPEND，晋升时允许从头覆盖标签，避免截断造成计时空窗。
+    try:
+        handle = path.open("x+", encoding="utf-8")
+    except FileExistsError:
+        handle = path.open("r+", encoding="utf-8")
+    with handle as lock_file:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -71,8 +76,12 @@ def mark_live_lock_history(path: Path | None = None) -> bool:
     if lock_file is None:
         return False
     lock_file.seek(0)
-    lock_file.truncate()
-    lock_file.write(str(os.getpid()))
+    if not lock_file.read().strip().endswith(LOCK_TAG_BIND_ONLY):
+        return True
+    # 用获取锁时的 mtime 替换预绑定标签。新记录比原记录长，一次覆盖，无需截断。
+    acquired_ns = os.fstat(lock_file.fileno()).st_mtime_ns
+    lock_file.seek(0)
+    lock_file.write(f"{os.getpid()} since_ns={acquired_ns:019d}")
     lock_file.flush()
     return True
 
@@ -81,7 +90,7 @@ def live_execution_lock_age(path: Path = LIVE_LOCK_PATH) -> float | None:
     """有实盘进程持锁时返回持锁时长（秒），否则 None。只探测、不持有。
 
     供只读的 --monitor 判断「执行进行中」：执行途中挂单未完成、本地状态尚未
-    落盘，属正常过渡态。持锁时长取锁文件 mtime（获取锁时写入 pid）。
+    落盘，属正常过渡态。晋升后使用保存的获取时间，旧锁和未晋升锁使用 mtime。
     """
     if not path.exists():
         return None
@@ -89,6 +98,11 @@ def live_execution_lock_age(path: Path = LIVE_LOCK_PATH) -> float | None:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
-            return max(time.time() - path.stat().st_mtime, 0.0)
+            # 先取 mtime 再读锁内容，跨越晋升时也能得到同一个起点。
+            acquired = os.fstat(lock_file.fileno()).st_mtime
+            _, sep, since_ns = lock_file.read().strip().partition(" since_ns=")
+            if sep and since_ns.isascii() and since_ns.isdigit() and len(since_ns) == 19:
+                acquired = int(since_ns) / 1_000_000_000
+            return max(time.time() - acquired, 0.0)
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     return None

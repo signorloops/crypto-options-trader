@@ -1,5 +1,7 @@
 """12 月 19 日复审回归。只使用离线请求、虚构凭据和临时目录。"""
 
+import os
+import time
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -8,8 +10,9 @@ import pytest
 import requests
 from urllib3.exceptions import MaxRetryError
 
+from execution.lock import live_execution_lock, live_execution_lock_age, mark_live_lock_history
 from run_trade.alerts import sanitize_monitor_text, send_monitor_alert
-from run_trade.monitor import MonitorReport, run_monitor
+from run_trade.monitor import MonitorReport, evaluate_monitor, run_monitor
 
 NOW = pd.Timestamp("2026-12-19 09:20", tz="UTC")
 
@@ -61,3 +64,36 @@ def test_bad_webhook_preserves_monitor_outcome(host, rc, category, caplog):
     assert "webhook" in caplog.text
     assert "HookSample" not in caplog.text
     assert "详情已隐藏" in caplog.text
+
+
+@pytest.mark.parametrize("has_history", [False, True])
+def test_lock_promotion_keeps_original_timeout(tmp_path, has_history):
+    path = tmp_path / "execution.lock"
+    if has_history:
+        path.write_text("1234")
+    with live_execution_lock(path, record_history=False):
+        start = time.time() - 1860
+        os.utime(path, (start, start))
+        inode = path.stat().st_ino
+        assert live_execution_lock_age(path) >= 1860
+        before = path.stat().st_mtime_ns
+        assert mark_live_lock_history(path)
+        after = path.stat().st_mtime_ns
+        age = live_execution_lock_age(path)
+        report = evaluate_monitor(
+            {}, summary={"equity": 1, "maintenance_margin": 0}, actual={}, live_state=None,
+            spot=90_000, open_orders=1, now=NOW, execution_running_seconds=age,
+        )
+        assert report.exit_code == 2
+        assert any("持锁" in line for line in report.alerts)
+        assert any("未完成挂单" in line for line in report.alerts)
+        assert age == pytest.approx(1860, abs=2)
+        if has_history:
+            assert after == before
+        assert mark_live_lock_history(path)
+        assert path.stat().st_mtime_ns == after
+        assert path.stat().st_ino == inode
+        with pytest.raises(RuntimeError, match="另一个实盘进程"), live_execution_lock(path):
+            pass
+    assert not mark_live_lock_history(path)
+    assert live_execution_lock_age(path) is None
