@@ -136,3 +136,32 @@ def test_short_secret_not_echoed_in_send_failure(caplog):
 def test_short_secrets_in_monitor_errors():
     cfg = {"deribit": {"api_key": "ab", "api_secret": "q"}, "monitor": {"feishu_secret": " xyz "}}
     assert sanitize_monitor_text(cfg, "risk ab/q/xyz") == "risk ***/***/***"
+
+
+@pytest.mark.parametrize("state_error", ["", "state unavailable"])
+def test_transient_info_sanitized_in_logs_and_payload(state_error, caplog):
+    cfg = {"deribit": {"testnet": True, "api_key": "SampleID"}, "monitor": {"webhook_url": "https://hooks.invalid/notify"}}
+    intent = {
+        "intent_id": "pending", "decision_date": "2026-12-19",
+        "orders": [{"instrument": "BTC-PERPETUAL", "action": "buy", "label": "SampleID"}],
+    }
+    with patch("run_trade.monitor.unresolved_execution_intents", return_value=[intent]):
+        report = evaluate_monitor(
+            cfg, summary={"equity": 1, "maintenance_margin": 0}, actual={}, live_state=None,
+            spot=90_000, open_orders=0, now=NOW, execution_running_seconds=120, state_error=state_error,
+        )
+    with (
+        patch("run_trade.monitor._collect_monitor_report", return_value=report),
+        patch("run_trade.alerts.requests.post") as post,
+        caplog.at_level("INFO", logger="run_trade.monitor"),
+    ):
+        assert run_monitor(cfg, now=NOW) == (2 if state_error else 0)
+    if state_error:
+        payload = post.call_args.kwargs["json"]
+        assert "SampleID" not in str(payload)
+        assert "label=***" in payload["text"]
+        assert any("label=***" in line for line in payload["info"])
+    else:
+        post.assert_not_called()
+    assert "SampleID" not in caplog.text
+    assert "label=***" in caplog.text

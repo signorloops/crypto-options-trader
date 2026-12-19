@@ -409,6 +409,7 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
             logger.error(f"[monitor] 巡检失败告警发送异常: {type(send_exc).__name__}")
         return MONITOR_FAILURE_EXIT_CODE
     report.alerts = [_sanitize_text(cfg, line) for line in report.alerts]
+    report.info = [_sanitize_text(cfg, line) for line in report.info]
     for line in report.info:
         logger.info(f"[monitor] {line}")
     for line in report.alerts:
