@@ -67,7 +67,7 @@ class HistoricalMarketBundle:
 
         snapshots = [
             s for s in self.snapshots
-            if pd.Timestamp(s.timestamp).tz_localize(None).normalize() in keep
+            if snapshot_day(s) in keep
         ]
         funding = self.funding_8h
         if not funding.empty and not close.empty:
@@ -128,7 +128,7 @@ def validate_spot_alignment(
     close = bundle.underlying_close.iloc[:, 0] if len(bundle.underlying_close.columns) else pd.Series(dtype=float)
     deviations: dict[pd.Timestamp, float] = {}
     for snap in bundle.snapshots:
-        day = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
+        day = snapshot_day(snap)
         if day not in close.index:
             continue
         prices = [float(q.index_price) for q in snap.quotes if q.index_price]

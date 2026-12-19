@@ -401,5 +401,97 @@ class TestN01AndN05BundleRebuildAndIntegrity(unittest.TestCase):
         self.assertTrue(victim.exists())
 
 
+class TestN04NonUtcSnapshotDayAlignment(unittest.TestCase):
+    def _bundle_crossing_utc_midnight(self):
+        from datetime import datetime, timedelta, timezone
+
+        import pandas as pd
+
+        from data.historical import HistoricalMarketBundle
+        from models.symbols import OptionChainSnapshot, OptionQuote
+
+        tz_plus8 = timezone(timedelta(hours=8))
+        ts_day1 = datetime(2026, 12, 16, 0, 30, tzinfo=tz_plus8)  # 2026-12-15 16:30 UTC
+        ts_day2 = datetime(2026, 12, 16, 16, 10, tzinfo=timezone.utc)  # 2026-12-16 16:10 UTC
+
+        def _snap(ts: datetime, spot: float, mark: float) -> OptionChainSnapshot:
+            q = OptionQuote(
+                raw_symbol="BTC-25DEC26-90000-P",
+                underlying="BTC",
+                expiry_str="25DEC26",
+                strike=90_000.0,
+                option_type="P",
+                bid_price=mark - 0.001,
+                ask_price=mark + 0.001,
+                mark_price=mark,
+                mark_iv=0.60,
+                delta=-0.25,
+                index_price=spot,
+                timestamp=ts,
+            )
+            return OptionChainSnapshot(exchange="Deribit", underlying="BTC", timestamp=ts, quotes=[q])
+
+        close = pd.DataFrame(
+            {"BTC": [90_000.0, 95_000.0]},
+            index=pd.DatetimeIndex(["2026-12-15", "2026-12-16"]),
+        )
+        snaps = [_snap(ts_day1, 90_000.0, 0.03), _snap(ts_day2, 95_000.0, 0.02)]
+        return HistoricalMarketBundle(underlying_close=close, snapshots=snaps, source="historical")
+
+    def test_downstream_consumers_align_non_utc_snapshots_to_utc_day(self) -> None:
+        import pandas as pd
+
+        from backtest.research.backtest import build_mark_matrix
+        from data.factors import compute_iv_series
+        from data.historical import prepare_research_bundle_from_cfg, validate_spot_alignment
+
+        bundle = self._bundle_crossing_utc_midnight()
+        cfg = _base_cfg()
+        cfg["wheel"]["decision_hour_utc"] = 16
+        cfg["data"]["snapshot_max_delay_minutes"] = 60
+
+        # 1) spot 对齐校验应按 UTC 归日并比对满 2 天（不会把 12-15 错对到 12-16 的 95k）
+        stats = validate_spot_alignment(bundle)
+        self.assertEqual(stats["days"], 2)
+        self.assertAlmostEqual(stats["max"], 0.0)
+
+        prepared, prep_stats = prepare_research_bundle_from_cfg(bundle, cfg)
+        self.assertEqual(prep_stats["timing_days"], 2)
+        self.assertEqual(prep_stats["spot_days"], 2)
+
+        # 2) bundle.slice("2026-12-15", "2026-12-15") 应保留 +08:00 跨零点快照
+        sliced = prepared.slice(pd.Timestamp("2026-12-15"), pd.Timestamp("2026-12-15"))
+        self.assertEqual(len(sliced.snapshots), 1)
+
+        # 3) build_mark_matrix 产出两条不同 UTC 日期索引，而非重复 2026-12-16
+        marks = build_mark_matrix(prepared.snapshots, ["BTC-25DEC26-90000-P"], prepared.underlying_close["BTC"])
+        self.assertEqual(list(marks.index), [pd.Timestamp("2026-12-15"), pd.Timestamp("2026-12-16")])
+
+        # 4) compute_iv_series 产出两条不同 UTC 日期索引
+        iv = compute_iv_series(prepared.snapshots, prepared.underlying_close)
+        self.assertEqual(list(iv.index), [pd.Timestamp("2026-12-15"), pd.Timestamp("2026-12-16")])
+
+    def test_step1_append_history_uses_utc_snapshot_day(self) -> None:
+        import pandas as pd
+
+        from data.cache import save_cache
+        from step1_data import _append_history_if_compatible
+
+        bundle = self._bundle_crossing_utc_midnight()
+        cfg = _base_cfg()
+        cfg["data"]["source"] = "synthetic"
+        cfg["data"]["append_history"] = True
+        cache_file = default_state_path().parent / "n04_cache.pkl"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        save_cache(bundle.underlying_close.iloc[:1], bundle.snapshots[:1], cache_file)
+
+        with patch("step1_data.cache_path_for", return_value=cache_file):
+            combined_close, combined_snaps = _append_history_if_compatible(
+                bundle.underlying_close.iloc[1:], bundle.snapshots[1:], cfg
+            )
+        self.assertEqual(list(combined_close.index), [pd.Timestamp("2026-12-15"), pd.Timestamp("2026-12-16")])
+        self.assertEqual(len(combined_snaps), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

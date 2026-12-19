@@ -22,6 +22,7 @@ from config.paths import cache_path_for
 from config.schema import DEFAULTS
 from data.cache import load_cache, save_cache
 from data.deribit_history import fetch_delivery_prices, fetch_dvol_history, index_name_for
+from data.historical import snapshot_day
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.rest import DeribitRest
 from models.fees import OPTION_TICK_SMALL_BTC, option_tick_btc
@@ -275,7 +276,7 @@ def fetch_deribit_chain(cfg: dict) -> tuple[pd.DataFrame, list[OptionChainSnapsh
     if price <= 0:
         raise RuntimeError(f"无法取得 {currency} 有效指数价格")
 
-    today = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
+    today = snapshot_day(snap)
     underlying_close = pd.DataFrame({currency: [price]}, index=[today])
     return underlying_close, [snap]
 
@@ -321,7 +322,7 @@ def _append_history_if_compatible(
     )
 
     by_date = {
-        pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s
+        snapshot_day(s): s
         for s in old_snapshots + snapshots
     }
     keep_dates = set(combined_close.index)

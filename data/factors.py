@@ -15,6 +15,7 @@ from math import sqrt
 import pandas as pd
 
 from config.schema import DEFAULTS, section_default
+from data.historical import snapshot_day
 from models.option_math import expiry_timestamp_utc
 from models.symbols import OptionChainSnapshot
 from strategy.regime import detect_regime
@@ -84,7 +85,7 @@ def compute_iv_series(
     underlying = underlying_close.columns[0]
     iv_values, dates = [], []
     for snap in snapshots:
-        date = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
+        date = snapshot_day(snap)
         if date in underlying_close.index:
             spot = float(underlying_close.loc[date, underlying])
         else:

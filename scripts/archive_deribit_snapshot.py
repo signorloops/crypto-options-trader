@@ -314,7 +314,7 @@ def archive_public_snapshot(
     if kept_existing:
         logger.warning(
             "本次抓取 %s UTC 晚于当日已有快照 %s UTC 的选取优先级，保留已有快照与收盘价（只更新辅助数据）",
-            ts_utc.strftime("%H:%M"), pd.Timestamp(chosen.timestamp).strftime("%H:%M"),
+            ts_utc.strftime("%H:%M"), snapshot_capture_ts(chosen).strftime("%H:%M"),
         )
         underlying_close = existing.underlying_close
         snapshots = list(existing.snapshots)
