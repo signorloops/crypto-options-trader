@@ -108,5 +108,137 @@ class TestN02TestnetHostAndEmptyAccount(unittest.TestCase):
         self.assertTrue(marker_path.exists())
 
 
+class TestN03BindMonitorAndSameDayAdopt(unittest.TestCase):
+    def test_pre_bind_environment_on_fresh_dir_does_not_trigger_missed_run_alert(self) -> None:
+        import pandas as pd
+
+        from execution.environment import live_command_locks
+        from run_trade.monitor import live_history_exists, run_monitor
+
+        cfg = _base_cfg(testnet=True, host=TESTNET_HOST, api_key=KEY_A)
+        rc, _mocks = _run_cli(cfg, "--bind-environment")
+        self.assertEqual(rc, 0)
+        self.assertTrue(paths.LIVE_LOCK_PATH.exists(), "预绑定持锁仍会创建目录锁文件")
+        self.assertFalse(live_history_exists(), "仅预绑定过的新目录不应被当成已跑过实盘")
+
+        class _Rest:
+            def public_get(self, method, _params):
+                return {"index_price": 90_000.0} if method == "public/get_index_price" else {}
+
+            def private_get(self, method, _params):
+                if method == "private/get_position":
+                    return {"size": 0.0}
+                return []
+
+        class _Reb:
+            rest = _Rest()
+            currency = "BTC"
+
+            def get_account_summary(self):
+                return {"equity": 1.0, "maintenance_margin": 0.0}
+
+            def get_positions(self):
+                return pd.Series(dtype=float)
+
+            def get_open_orders(self):
+                return []
+
+            def strategy_position_problems(self):
+                return []
+
+        now = pd.Timestamp("2026-12-19 12:00", tz="UTC")
+        with (
+            patch("deribit.executor.OptionsRebalancer", return_value=_Reb()),
+            patch("execution.lock.live_execution_lock_age", return_value=None),
+            patch("run_trade.alerts.send_monitor_alert") as send,
+        ):
+            self.assertEqual(run_monitor(cfg, now=now), 0)
+            send.assert_not_called()
+
+            # 真正跑过一次实盘（普通锁）后，状态缺失仍须检出漏跑
+            with live_command_locks(cfg):
+                pass
+            self.assertTrue(live_history_exists())
+            self.assertEqual(run_monitor(cfg, now=now), 2)
+            send.assert_called_once()
+
+            # 已有实盘历史后再跑 --bind-environment（如 key 轮换）不得抹掉实盘历史
+            rc2, _ = _run_cli(_base_cfg(testnet=True, host=TESTNET_HOST, api_key="fictional-client-id-nfix-B"), "--bind-environment")
+            self.assertEqual(rc2, 0)
+            self.assertTrue(live_history_exists())
+
+    def test_same_day_adopt_does_not_skip_strategy_decision(self) -> None:
+        import pandas as pd
+
+        from execution.live_state import LiveExecutionState
+        from models.symbols import OptionChainSnapshot
+        from run_trade.executor import _resolve_strategy_target
+        from run_trade.monitor import evaluate_monitor
+
+        today = "2026-12-19"
+        cfg = _base_cfg(testnet=True, host=TESTNET_HOST, api_key=KEY_A)
+        LiveExecutionState(
+            decision_date=today,
+            status="confirmed",
+            desired_positions={},
+            actual_positions={},
+            phase="adopted",
+            regime="normal",
+            strategy=None,
+        ).save()
+
+        snap = OptionChainSnapshot(
+            exchange="Deribit",
+            underlying="BTC",
+            timestamp=pd.Timestamp(f"{today} 09:00", tz="UTC").to_pydatetime(),
+            quotes=[],
+        )
+        cache = {
+            "close": pd.DataFrame({"BTC": [90_000.0]}, index=pd.DatetimeIndex([today])),
+            "snapshots": [snap],
+        }
+        propose_calls: list[str] = []
+
+        def fake_propose(cfg_in, *, st, wings, decision_date, execute, cache):
+            propose_calls.append(decision_date)
+            return {}, "cash", "normal", {"wheel": {"phase": "cash", "shorts": [], "perp_contracts": 0.0, "basis_strike": 0.0, "lots": [], "premium": {"balance_btc": 0.0, "total_earned_btc": 0.0, "total_spent_btc": 0.0, "overdraft_btc": 0.0, "ledger": []}}, "wings": {}}
+
+        with patch("run_trade.executor._propose_single_day", side_effect=fake_propose):
+            target, phase, _regime, proposed = _resolve_strategy_target(
+                cfg, execute=True, actual={}, decision_date=today, cache=cache,
+            )
+
+        self.assertEqual(propose_calls, [today], "同日采纳后首次 --execute 应正常执行今日策略决策")
+        self.assertEqual(target, {})
+        self.assertNotEqual(phase, "adopted")
+        self.assertIsNotNone(proposed)
+
+        # 落盘真实策略决策后，同日再次 --execute 应复用决策，且巡检转绿
+        LiveExecutionState(
+            decision_date=today,
+            status="confirmed",
+            desired_positions=target,
+            actual_positions=target,
+            phase=phase,
+            regime="normal",
+            strategy=proposed,
+        ).save()
+        with patch("run_trade.executor._propose_single_day", side_effect=AssertionError("同日真实决策后应复用")):
+            target2, phase2, _regime2, _st2 = _resolve_strategy_target(
+                cfg, execute=True, actual={}, decision_date=today, cache=cache,
+            )
+        self.assertEqual((target2, phase2), (target, phase))
+        report = evaluate_monitor(
+            cfg,
+            summary={"equity": 1.0, "maintenance_margin": 0.0},
+            actual={},
+            live_state=LiveExecutionState.load(),
+            spot=90_000.0,
+            open_orders=0,
+            now=pd.Timestamp(f"{today} 10:05", tz="UTC"),
+        )
+        self.assertEqual(report.alerts, [])
+
+
 if __name__ == "__main__":
     unittest.main()

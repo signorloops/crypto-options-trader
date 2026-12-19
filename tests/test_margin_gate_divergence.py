@@ -797,21 +797,42 @@ class SameDayConfirmedDriftAndResidualTest(unittest.TestCase):
         with self.assertRaises(StateConsistencyError):
             self._resolve_from_json(payload, actual={_PUT: -0.04}, execute=True)
 
-    def test_adopted_same_day_with_null_strategy_key_reuses_confirmed_positions(self) -> None:
-        """--adopt-state 当日（strategy 键显式存在且为 null）：desired/actual 一致时正常复用。"""
-        payload = self._state_payload(
+    def test_adopted_same_day_does_not_skip_decision_and_null_strategy_key_passes_reuse_schema(self) -> None:
+        """审计 N-03：--adopt-state 当日不触发同日复用（走冷启动执行当日策略决策）；
+        显式 strategy: null 仍通过复用必填键校验（区别于缺键）。"""
+        # 1) phase="adopted" 同日不复用，进入冷启动决策而非原样返回 adopted
+        adopted_payload = self._state_payload(
             desired={_PUT: -1.0},
             actual={_PUT: -1.0},
             phase="adopted",
         )
-        payload["strategy"] = None
-        (target, phase, _regime, strategy), mock_propose = self._resolve_from_json(
-            payload, actual={_PUT: -1.0}, execute=True,
-        )
+        adopted_payload["strategy"] = None
+        with patch(
+            "run_trade.executor._resolve_cold_start",
+            return_value=({_PUT: -1.0}, "short_put", "normal", _payload({_PUT: -1.0})),
+        ) as mock_cold:
+            (target, phase, _regime, _strategy), mock_propose = self._resolve_from_json(
+                adopted_payload, actual={_PUT: -1.0}, execute=True,
+            )
         mock_propose.assert_not_called()
+        mock_cold.assert_called_once()
         self.assertEqual(target, {_PUT: -1.0})
-        self.assertEqual(phase, "adopted")
-        self.assertIsNone(strategy)
+        self.assertEqual(phase, "short_put")
+
+        # 2) 非 adopted 的 confirmed 状态显式带 strategy: null 时仍可通过复用（不因显式 null 报缺键）
+        non_adopted = self._state_payload(
+            desired={_PUT: -1.0},
+            actual={_PUT: -1.0},
+            phase="short_put",
+        )
+        non_adopted["strategy"] = None
+        (target2, phase2, _regime2, strategy2), mock_propose2 = self._resolve_from_json(
+            non_adopted, actual={_PUT: -1.0}, execute=True,
+        )
+        mock_propose2.assert_not_called()
+        self.assertEqual(target2, {_PUT: -1.0})
+        self.assertEqual(phase2, "short_put")
+        self.assertIsNone(strategy2)
 
     def test_margin_gate_allows_legal_residual_and_drifted_pure_reduction(self) -> None:
         """闸门纵深校验：容差内合法量化残差在预算内放行；漂移但纯降风险（不新增风险）允许减仓。"""

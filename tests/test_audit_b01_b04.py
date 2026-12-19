@@ -337,12 +337,17 @@ class AuditB01EmergencyManualReviewTest(_IsolatedStateMixin, unittest.TestCase):
         self.assertEqual([f["order_id"] for f in adopted.fills], ["em-1"])
         self.assertEqual(adopted.audit_log[-1]["kind"], "adopt_manual_review_cleared")
 
-        # adopt 之后可恢复正常决策解析（同日空仓复用通过，不再报待人工核对）
-        target, phase, _regime, _st = _resolve_strategy_target(
-            _base_cfg(), execute=True, actual={}, decision_date=D1, cache=self._cache(D1),
-        )
+        # adopt 之后可恢复正常决策解析（不再报待人工核对；审计 N-03：同日采纳不复用，正常执行当日策略决策）
+        with patch(
+            "run_trade.executor._propose_single_day",
+            return_value=({}, "cash", "normal", _strategy_blob([])),
+        ) as mock_propose:
+            target, phase, _regime, _st = _resolve_strategy_target(
+                _base_cfg(), execute=True, actual={}, decision_date=D1, cache=self._cache(D1),
+            )
+        mock_propose.assert_called_once()
         self.assertEqual(target, {})
-        self.assertEqual(phase, "adopted")
+        self.assertEqual(phase, "cash")
 
     def test_buyback_returning_to_old_record_still_blocks_until_adopt(self) -> None:
         """B-01 回到旧记录场景：买回多余短腿后持仓恰好回到旧 confirmed 记录，仍须靠独立标志拦截。"""

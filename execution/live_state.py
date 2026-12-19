@@ -50,6 +50,7 @@ _FIELD_SHAPES: dict[str, str] = {
 # 写入方只会写出这两种 status（session.py / executor.py）；其余值一律视为内容非法（P3-5 原
 # _valid_payload 的约束，合并 B-2 后改由 content_problems 报出）。
 _STATUSES = ("confirmed", "partial")
+ADOPTED_PHASE = "adopted"
 
 CURRENT_STATE_VERSION = 2
 

@@ -192,12 +192,16 @@ def account_lock_path(env: LiveEnvironment) -> Path | None:
 
 
 @contextmanager
-def live_command_locks(cfg: dict) -> Iterator[LiveEnvironment]:
+def live_command_locks(cfg: dict, *, record_history: bool = True) -> Iterator[LiveEnvironment]:
     """目录锁 + 账户级锁（同一账户的不同输出目录互斥）。"""
     from execution.lock import live_execution_lock
 
     env = live_environment(cfg)
     account_path = account_lock_path(env)
-    account_lock = live_execution_lock(account_path, scope=f"账户 {env.network}/{env.account}") if account_path else nullcontext()
-    with live_execution_lock(_paths.LIVE_LOCK_PATH), account_lock:
+    account_lock = (
+        live_execution_lock(account_path, scope=f"账户 {env.network}/{env.account}", record_history=record_history)
+        if account_path
+        else nullcontext()
+    )
+    with live_execution_lock(_paths.LIVE_LOCK_PATH, record_history=record_history), account_lock:
         yield env
