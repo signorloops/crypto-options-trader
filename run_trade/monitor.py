@@ -422,7 +422,7 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
 
 def _lock_shows_live_history(lock_path: Path) -> bool:
     """目录锁是否代表此前真正运行过实盘（排除仅跑过 --bind-environment 的新目录，审计 N-03）。"""
-    from execution.lock import LOCK_TAG_BIND_ONLY
+    from execution.lock import lock_has_live_history
 
     if not lock_path.exists():
         return False
@@ -430,7 +430,7 @@ def _lock_shows_live_history(lock_path: Path) -> bool:
         content = lock_path.read_text(encoding="utf-8").strip()
     except OSError:
         return True
-    return not content.endswith(LOCK_TAG_BIND_ONLY)
+    return lock_has_live_history(content, lock_path)
 
 
 def live_history_exists(state_path: Path | None = None) -> bool:

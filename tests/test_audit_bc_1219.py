@@ -10,9 +10,10 @@ import pytest
 import requests
 from urllib3.exceptions import MaxRetryError
 
+import config.paths as paths
 from execution.lock import live_execution_lock, live_execution_lock_age, mark_live_lock_history
 from run_trade.alerts import sanitize_monitor_text, send_monitor_alert
-from run_trade.monitor import MonitorReport, evaluate_monitor, run_monitor
+from run_trade.monitor import MonitorReport, evaluate_monitor, live_history_exists, run_monitor
 
 NOW = pd.Timestamp("2026-12-19 09:20", tz="UTC")
 
@@ -97,3 +98,26 @@ def test_lock_promotion_keeps_original_timeout(tmp_path, has_history):
             pass
     assert not mark_live_lock_history(path)
     assert live_execution_lock_age(path) is None
+
+
+def test_empty_existing_lock_preserves_history(caplog):
+    path = paths.LIVE_LOCK_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    assert live_history_exists()
+    with live_execution_lock(path, record_history=False):
+        assert live_history_exists()
+    assert live_history_exists()
+    assert "锁文件为空" in caplog.text
+
+
+def test_fresh_and_rejected_lock_remain_bind_only():
+    path = paths.LIVE_LOCK_PATH
+    for _ in range(2):
+        with live_execution_lock(path, record_history=False):
+            assert not live_history_exists()
+        assert not live_history_exists()
+    with live_execution_lock(path, record_history=False):
+        assert mark_live_lock_history(path)
+        assert live_history_exists()
+    assert live_history_exists()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import logging
 import os
 import time
 from collections.abc import Iterator
@@ -12,8 +13,17 @@ from typing import TextIO
 
 from config.paths import LIVE_LOCK_PATH
 
+logger = logging.getLogger(__name__)
+
 LOCK_TAG_BIND_ONLY = "bind-environment"
 _HELD_LOCK_FILES: dict[Path, TextIO] = {}
+
+
+def lock_has_live_history(content: str, path: Path) -> bool:
+    """仅明确的预绑定记录豁免漏跑检查。已存在的空文件也可能源于旧写入中断。"""
+    if not content.strip():
+        logger.warning("%s 锁文件为空，按已有实盘历史处理", path)
+    return not content.strip().endswith(LOCK_TAG_BIND_ONLY)
 
 
 @contextmanager
@@ -25,7 +35,7 @@ def live_execution_lock(
 ) -> Iterator[None]:
     """非阻塞排他锁；scope 只用于报错文案（如账户级锁，审计 B-14）。
 
-    ``record_history=False``（仅 ``--bind-environment`` 预绑定全新目录时使用，审计 N-03）：
+    ``record_history=False``（预绑定或尚未通过执行前置检查）：
     若此前锁文件不存在或仅含 bind-only 标记，则在锁文件内容中标注 ``bind-environment``，
     避免 ``--monitor`` 把预绑定当成「此前跑过实盘」而误报漏跑；若此前已有实盘记录则保留。
     """
@@ -33,8 +43,10 @@ def live_execution_lock(
     # 禁用 O_APPEND，晋升时允许从头覆盖标签，避免截断造成计时空窗。
     try:
         handle = path.open("x+", encoding="utf-8")
+        created = True
     except FileExistsError:
         handle = path.open("r+", encoding="utf-8")
+        created = False
     with handle as lock_file:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -46,7 +58,7 @@ def live_execution_lock(
 
         lock_file.seek(0)
         previous = lock_file.read().strip()
-        had_live_history = bool(previous) and not previous.endswith(LOCK_TAG_BIND_ONLY)
+        had_live_history = (not created or bool(previous)) and lock_has_live_history(previous, path)
         lock_file.seek(0)
         lock_file.truncate()
         if record_history or had_live_history:
