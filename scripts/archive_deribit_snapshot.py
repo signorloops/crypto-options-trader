@@ -88,12 +88,11 @@ def _merge_snapshots(
     existing: list[OptionChainSnapshot],
     snap: OptionChainSnapshot,
 ) -> list[OptionChainSnapshot]:
+    # 按 UTC 自然日归并（与研究解析 snapshot_day 同口径；非 UTC 时区的时间戳不得按本地日落错日）
     by_day: dict[pd.Timestamp, OptionChainSnapshot] = {}
     for item in existing:
-        day = pd.Timestamp(item.timestamp).tz_localize(None).normalize()
-        by_day[day] = item
-    snap_day = pd.Timestamp(snap.timestamp).tz_localize(None).normalize()
-    by_day[snap_day] = snap
+        by_day[snapshot_day(item)] = item
+    by_day[snapshot_day(snap)] = snap
     return [by_day[d] for d in sorted(by_day)]
 
 
@@ -206,7 +205,8 @@ def archive_public_snapshot(
             "read_only": True,
             "target_hour_utc": TARGET_HOUR_UTC,
             "last_captured_utc": datetime.now(tz=UTC).isoformat(),
-            "latest_quote_count": len(snap.quotes),
+            # 保留已有快照时，quote 数描述的是包内当日实际保留的那一份
+            "latest_quote_count": len((chosen if kept_existing else snap).quotes),
         },
     )
     alignment = validate_spot_alignment(bundle, median_tol=spot_median_tol, max_tol=spot_max_tol)

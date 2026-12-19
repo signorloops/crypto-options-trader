@@ -19,7 +19,7 @@ Tardis/自建落盘，再用 ``data.source: historical`` 加载。
 from __future__ import annotations
 
 import pickle
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -217,6 +217,58 @@ def validate_snapshot_timing(
             "请补齐准点快照、剔除这些日子，或在确认可接受时调大 data.snapshot_max_delay_minutes"
         )
     return stats
+
+
+def canonical_decision_snapshots(
+    snapshots: list[OptionChainSnapshot],
+    *,
+    decision_hour_utc: int,
+    max_delay: pd.Timedelta,
+) -> list[OptionChainSnapshot]:
+    """研究口径：每个自然日只保留 ``select_decision_capture`` 选中的一份快照（审计 B-19）。
+
+    决策解析、mark 矩阵、因子帧与 spot 对齐校验都按「日」消费快照；同日多份快照若原样
+    下传，各消费方会按列表顺序各取一份（mark 矩阵还会出现重复日期索引）。在研究入口统一
+    收口为一份，与决策选取同一规则；全部晚于界限的日子整日剔除（决策日已由
+    ``validate_snapshot_timing`` 拒绝，此处只会剔除非决策日）。按采集时刻升序返回。
+    """
+    by_day: dict[pd.Timestamp, list[OptionChainSnapshot]] = {}
+    for snap in snapshots:
+        by_day.setdefault(snapshot_day(snap), []).append(snap)
+    out: list[OptionChainSnapshot] = []
+    for day, snaps in sorted(by_day.items()):
+        decision_ts = day.tz_localize("UTC") + pd.Timedelta(hours=int(decision_hour_utc))
+        chosen, qualified = select_decision_capture(snaps, decision_ts, max_delay)
+        if chosen is not None and qualified:
+            out.append(chosen)
+    return out
+
+
+def prepare_research_bundle_from_cfg(bundle: HistoricalMarketBundle, cfg: dict) -> tuple[HistoricalMarketBundle, dict[str, float]]:
+    """研究入口统一校验（step1 historical / walk-forward 共用，审计 B-19 + 理论审查 #6）。
+
+    顺序：先校验快照采集时刻（晚抓 → SnapshotTimingError），再把同日多份快照收口为决策选中的
+    一份，最后在收口后的快照上做 spot 对齐校验（与列表顺序无关）。返回 (新 bundle, stats)。
+    """
+    from models.option_math import DEFAULT_DECISION_HOUR_UTC
+
+    timing = validate_snapshot_timing_from_cfg(bundle, cfg)
+    canonical = canonical_decision_snapshots(
+        bundle.snapshots,
+        decision_hour_utc=int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC)),
+        max_delay=snapshot_max_delay_from_cfg(cfg),
+    )
+    prepared = replace(bundle, snapshots=canonical)
+    spot = validate_spot_alignment_from_cfg(prepared, cfg)
+    stats = {
+        "timing_days": timing["days"],
+        "max_delay_minutes": timing["max_delay_minutes"],
+        "dropped_snapshots": len(bundle.snapshots) - len(canonical),
+        "spot_days": spot["days"],
+        "spot_median": spot["median"],
+        "spot_max": spot["max"],
+    }
+    return prepared, stats
 
 
 def snapshot_max_delay_from_cfg(cfg: dict) -> pd.Timedelta:
