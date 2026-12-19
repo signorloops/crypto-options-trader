@@ -9,11 +9,18 @@
 - 本地状态与交易所仓位不一致 / 上次执行停在 partial / 账户有仓位但无本地状态；
 - 本地状态文件不可读 / 只剩 .bak / 字段内容非法（不当作「无状态」，也不崩溃）；
 - 有挂单残留（每轮执行后订单应已成交或撤销）；
-- 已过当日决策时刻但今天还没有成功决策（cron 漏跑）。
+- 全账户存在策略外持仓（与执行入口同一判定，执行与降风险通道都会因此拒绝运行）；
+- 未闭合的执行意图（上一轮在下单与落盘之间中断）；
+- 已过当日决策时刻但今天还没有成功决策（cron 漏跑）。审计 B-17：仅有 --adopt-state 采纳记录不算
+  当日决策；本地无状态时，只要此前跑过实盘（锁文件或执行/降风险日志存在）也照样检测，
+  从未运行过实盘的首次部署豁免。
 
 巡检与 --execute 重叠时（执行进程持有 live_execution_lock）：挂单、状态与仓位
 不一致是执行途中的正常过渡态，降为提示；持锁超过 EXECUTION_STALE_SECONDS
 仍未结束则告警（执行可能卡住）。保证金与压力告警不受影响。
+
+巡检自身采集失败时退出码 1，并发送脱敏的「巡检自身失败」webhook（审计 B-16）；配置加载失败或
+进程未启动由外部心跳覆盖。
 
 告警之后的处置（是否减仓）留给人：自动减仓需要与日频决策共享锁与状态推进，
 误触发代价高，不在巡检里做。
@@ -29,6 +36,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from deribit.portfolio_margin import finite_float
+from execution.intent_journal import describe_intents, intent_journal_path, unresolved_execution_intents
 from execution.live_state import (
     LiveExecutionState,
     StateContentError,
@@ -148,12 +157,20 @@ def evaluate_monitor(
     quotes: Mapping[str, OptionQuote] | None = None,
     state_error: str = "",
     state_path: Path | None = None,
+    strategy_blockers: list[str] | None = None,
+    account_error: str = "",
+    live_history: bool = False,
+    environment_error: str = "",
 ) -> MonitorReport:
     """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。
 
     execution_running_seconds：执行进程已持锁的秒数（None = 无执行在跑）。
+    live_history：此前是否运行过实盘（--execute / --adopt-state 留下的锁文件或执行/降风险日志）。
+    False = 首次部署，本地无状态时豁免漏跑检测（审计 B-17）。
     """
     report = MonitorReport()
+    if environment_error:
+        report.alerts.append(environment_error)
     if state_error:
         report.alerts.append(state_error)
     if live_state and live_state.recovered_from_backup:
@@ -172,17 +189,32 @@ def evaluate_monitor(
     def transient(msg: str) -> None:
         (report.info if in_flight else report.alerts).append(msg)
 
+    # 审计 B-13：与执行入口同一份全账户判定。策略外持仓会让 --execute 与降风险通道都在
+    # 前置检查处退出，巡检必须单列这一阻断原因，不能因其余指标正常而显示正常。
+    if account_error:
+        report.alerts.append(account_error)
+    if strategy_blockers:
+        report.alerts.append(
+            "存在策略外持仓（--execute 与降风险通道都会在前置检查处拒绝运行）: " + ", ".join(strategy_blockers)
+        )
+
     mc = margin_config_from_dict(cfg)
-    equity = float(summary.get("equity", 0.0) or 0.0)
-    exchange_mm = float(summary.get("maintenance_margin", 0.0) or 0.0)
-    if equity <= 0:
-        report.alerts.append(f"账户权益异常: {equity}")
+    # 审计 B-09：缺失 / 非有限的权益与 MM 不得默认成 0（NaN 与上限比较恒为 False）。
+    equity = finite_float(summary.get("equity"))
+    exchange_mm = finite_float(summary.get("maintenance_margin"))
+    if equity is None or equity <= 0:
+        report.alerts.append(f"账户权益异常: {summary.get('equity')!r}")
         return report
 
-    mm_pct = exchange_mm / equity
-    report.info.append(f"交易所 MM {exchange_mm:.6f} BTC = {mm_pct:.1%} 权益（上限 {mc.exchange_mm_limit:.0%}）")
-    if mm_pct > mc.exchange_mm_limit:
-        report.alerts.append(f"交易所维持保证金 {mm_pct:.1%} 超上限 {mc.exchange_mm_limit:.0%}")
+    if exchange_mm is None or exchange_mm < 0:
+        report.alerts.append(
+            f"交易所维持保证金缺失或非法（{summary.get('maintenance_margin')!r}），无法校验 MM 上限"
+        )
+    else:
+        mm_pct = exchange_mm / equity
+        report.info.append(f"交易所 MM {exchange_mm:.6f} BTC = {mm_pct:.1%} 权益（上限 {mc.exchange_mm_limit:.0%}）")
+        if mm_pct > mc.exchange_mm_limit:
+            report.alerts.append(f"交易所维持保证金 {mm_pct:.1%} 超上限 {mc.exchange_mm_limit:.0%}")
 
     if open_orders:
         transient(f"存在 {open_orders} 笔未完成挂单（执行后应已成交或撤销）")
@@ -208,40 +240,87 @@ def evaluate_monitor(
             report.alerts.append(
                 "主状态文件与 .bak 检查点均缺失，但存在独立降风险事件日志（需核对历史缺口后运行 --adopt-state）"
             )
+    # 审计 B-07：只有意图、没有结果行 = 上一轮在下单与状态落盘之间中断，成交可能漏记。
+    try:
+        open_intents = unresolved_execution_intents(source_path)
+    except StateReadError as exc:
+        report.alerts.append(f"执行意图日志不可用: {exc}")
+    else:
+        if open_intents:
+            transient(
+                f"存在 {len(open_intents)} 条未闭合的执行意图（上一轮可能在下单与落盘之间中断，"
+                f"核对交易所成交后需运行 --adopt-state）: {describe_intents(open_intents)}"
+            )
 
     if live_state is None:
         if actual and not state_error:
             transient("账户有仓位但无本地实盘状态（需 --adopt-state）")
+        # 审计 B-17：无状态不等于首次部署——此前跑过实盘却没有任何状态，过了决策时刻同样是漏跑。
+        if live_history and not state_error:
+            _check_missed_decision(report, cfg, live_state=None, now=now)
         return report
 
     if live_state.manual_review_required:
         report.alerts.append("降风险通道已触发紧急买回，待人工核对（核对后需运行 --adopt-state 解除）")
     if live_state.status != "confirmed":
         report.alerts.append(f"上次执行状态为 {live_state.status}（{live_state.decision_date}），需人工核对后重跑")
+    # 审计 B-17：按巡检时刻调用统一交割谓词（08:00 UTC），不是按日期——到期日 08:00 前
+    # 当日到期腿仍在交易所，记录有而交易所没有就是真实仓差。
     matched, mismatches = positions_match(
         live_state.actual_positions, actual,
         valuation_date=str(now.date()),
         option_tolerance=float(cfg.get("execution", {}).get("rebalance_threshold", 0.1)),
+        valuation_ts=now,
     )
     if not matched:
         transient("本地状态与交易所仓位不一致: " + "; ".join(mismatches))
 
+    _check_missed_decision(report, cfg, live_state=live_state, now=now)
+    return report
+
+
+ADOPTED_PHASE = "adopted"
+"""--adopt-state 写入的 phase；同日 confirmed 复用沿用该 phase，因此它也标记「当日无策略决策」。"""
+
+
+def _check_missed_decision(
+    report: MonitorReport,
+    cfg: dict,
+    *,
+    live_state: LiveExecutionState | None,
+    now: pd.Timestamp,
+) -> None:
+    """已过当日决策时刻 1 小时仍无当日策略决策 → 告警（cron 漏跑）。
+
+    审计 B-17：--adopt-state 也写当日 confirmed，但采纳不是策略决策；仅有当日采纳记录时
+    同样告警，并单独说明，避免把采纳时间当成上次成功决策。
+    """
     hour = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
     today = now.normalize()
     due = today + pd.Timedelta(hours=hour)
+    recorded = live_state.decision_date if live_state is not None else ""
     last = None
-    if live_state.decision_date:
+    if recorded:
         try:
-            last = pd.Timestamp(live_state.decision_date).tz_localize("UTC")
+            last = pd.Timestamp(recorded).tz_localize("UTC")
         except Exception:
-            report.alerts.append(f"本地状态 decision_date 日期格式非法: {live_state.decision_date!r}")
+            report.alerts.append(f"本地状态 decision_date 日期格式非法: {recorded!r}")
             last = None
-    if now >= due + pd.Timedelta(hours=1) and (last is None or last < today):
+    if now < due + pd.Timedelta(hours=1):
+        return
+    if live_state is None:
         report.alerts.append(
-            f"今日（{today.date()}）尚无成功决策：最近一次 {live_state.decision_date or '无'}（cron 漏跑？）"
+            f"今日（{today.date()}）尚无成功决策：本地无实盘状态，但此前运行过实盘（cron 漏跑或状态丢失？）"
         )
-
-    return report
+    elif last is None or last < today:
+        report.alerts.append(
+            f"今日（{today.date()}）尚无成功决策：最近一次 {recorded or '无'}（cron 漏跑？）"
+        )
+    elif last == today and live_state.phase == ADOPTED_PHASE:
+        report.alerts.append(
+            f"今日（{today.date()}）仅有 --adopt-state 采纳记录，尚无策略决策"
+            "（采纳不等于决策；同日 --execute 会复用采纳仓位而不重新决策）"
+        )
 
 
 def _fetch_position_quotes(
@@ -291,20 +370,97 @@ def _fetch_position_quotes(
     return quotes
 
 
+MONITOR_FAILURE_EXIT_CODE = 1
+_SECRET_CFG_KEYS = (
+    ("deribit", "api_key"), ("deribit", "api_secret"),
+    ("monitor", "webhook_url"), ("monitor", "feishu_secret"), ("monitor", "telegram_chat_id"),
+)
+
+
+def _sanitized_error(cfg: dict, exc: BaseException, *, limit: int = 300) -> str:
+    """巡检失败原因（脱敏、截断）：去掉配置里的凭据 / webhook / 通知标识原文。"""
+    text = f"{type(exc).__name__}: {exc}"
+    for section, key in _SECRET_CFG_KEYS:
+        value = (cfg.get(section) or {}).get(key) if isinstance(cfg.get(section), dict) else None
+        if isinstance(value, str) and len(value) >= 4:
+            text = text.replace(value, "***")
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
-    """读取账户与本地状态，打印巡检结果；有告警返回 2，正常返回 0。"""
+    """读取账户与本地状态，打印巡检结果；有告警返回 2，正常返回 0。
+
+    审计 B-16：账户 / 仓位 / 挂单 / 状态采集本身抛异常时，此前直接逸出由 CLI 返回 1，
+    报告与 webhook 都被跳过——只订阅 webhook 的值守会漏掉「巡检失效」。现对已加载配置的
+    采集异常发送脱敏的「巡检自身失败」告警并返回 1（与风险告警的 2 区分）；配置都加载
+    不了或进程没启动，仍须由外部心跳覆盖。
+    """
+    from run_trade.alerts import send_monitor_alert
+
+    now = pd.Timestamp.now(tz="UTC") if now is None else now
+    try:
+        report = _collect_monitor_report(cfg, now=now)
+    except Exception as exc:
+        reason = _sanitized_error(cfg, exc)
+        logger.error(f"[monitor][ALERT] 巡检自身失败，未完成风险评估: {reason}", exc_info=True)
+        failure = MonitorReport(alerts=[f"巡检自身失败，未完成风险评估（账户风险未知）: {reason}"])
+        try:
+            send_monitor_alert(cfg, failure, now=now)
+        except Exception as send_exc:  # 发送本身已脱敏记录；这里只保证退出码
+            logger.error(f"[monitor] 巡检失败告警发送异常: {type(send_exc).__name__}")
+        return MONITOR_FAILURE_EXIT_CODE
+    for line in report.info:
+        logger.info(f"[monitor] {line}")
+    for line in report.alerts:
+        logger.error(f"[monitor][ALERT] {line}")
+    if report.alerts:
+        send_monitor_alert(cfg, report, now=now)
+    else:
+        logger.info("[monitor] 正常")
+    return report.exit_code
+
+
+def live_history_exists(state_path: Path | None = None) -> bool:
+    """此前是否运行过实盘（审计 B-17 的首次部署豁免依据）。
+
+    --execute / --adopt-state 持锁运行后锁文件长期保留；执行意图日志与独立降风险日志也只由实盘
+    运行产生。三者都不存在 = 从未运行过实盘（首次部署），本地无状态时不按漏跑告警。
+    路径在调用时读取，便于测试隔离。
+    """
+    import config.paths as paths
+
+    return any(
+        path.exists()
+        for path in (paths.LIVE_LOCK_PATH, intent_journal_path(state_path), emergency_journal_path(state_path))
+    )
+
+
+def _collect_monitor_report(cfg: dict, *, now: pd.Timestamp) -> MonitorReport:
+    """采集账户 / 仓位 / 挂单 / 本地状态并评估；任何采集异常原样上抛给 run_monitor。"""
     from data.deribit_history import index_name_for
     from deribit.executor import OptionsRebalancer
     from deribit.perp import PerpExecutor
+    from execution.environment import LiveEnvironmentUnbound, check_live_environment
     from execution.lock import live_execution_lock_age
     from run_trade.session import _actual_positions
 
-    now = pd.Timestamp.now(tz="UTC") if now is None else now
+    # 审计 B-14：目录绑定的环境与当前配置冲突 → 抛出（走 B-16 巡检失败告警）；旧目录未绑定只告警、继续巡检
+    environment_error = ""
+    try:
+        check_live_environment(cfg)
+    except LiveEnvironmentUnbound as exc:
+        environment_error = f"输出目录未绑定实盘环境，执行与采纳将被拒绝: {exc}"
     running = live_execution_lock_age()  # 先探测：执行进程若在读取途中结束，至多漏一次豁免
     rebalancer = OptionsRebalancer(cfg)
     perp = PerpExecutor(rebalancer.rest, get_perp_symbol(cfg), cfg)
     summary = rebalancer.get_account_summary()
     actual = _actual_positions(rebalancer, perp)
+    account_error = ""
+    try:
+        strategy_blockers = rebalancer.strategy_position_problems()
+    except RuntimeError as exc:
+        strategy_blockers = []
+        account_error = f"全账户仓位核对失败（执行前置检查同样会拒绝运行）: {exc}"
     currency = cfg.get("deribit", {}).get("currency", "BTC")
     try:
         index = rebalancer.rest.public_get("public/get_index_price", {"index_name": index_name_for(currency)})
@@ -313,8 +469,11 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         spot = 0.0
     perp_orders = rebalancer.rest.private_get(
         "private/get_open_orders_by_instrument", {"instrument_name": perp.symbol},
-    ) or []
-    open_orders = len(rebalancer.get_open_orders() or []) + len(perp_orders)
+    )
+    if not isinstance(perp_orders, list):
+        # null / 错误结构不能证明「无挂单」（审计 B-06）
+        raise RuntimeError(f"{perp.symbol} 挂单查询回包无效（{type(perp_orders).__name__}）")
+    open_orders = len(rebalancer.get_open_orders()) + len(perp_orders)
 
     state_error = ""
     try:
@@ -329,19 +488,11 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         if actual and math.isfinite(spot) and spot > 0
         else None
     )
-    report = evaluate_monitor(
+    return evaluate_monitor(
         cfg, summary=summary, actual=actual, live_state=live_state,
         spot=spot, open_orders=open_orders, now=now, execution_running_seconds=running,
         quotes=quotes, state_error=state_error,
+        strategy_blockers=strategy_blockers, account_error=account_error,
+        live_history=live_history_exists(),
+        environment_error=environment_error,
     )
-    for line in report.info:
-        logger.info(f"[monitor] {line}")
-    for line in report.alerts:
-        logger.error(f"[monitor][ALERT] {line}")
-    if report.alerts:
-        from run_trade.alerts import send_monitor_alert
-
-        send_monitor_alert(cfg, report, now=now)
-    else:
-        logger.info("[monitor] 正常")
-    return report.exit_code

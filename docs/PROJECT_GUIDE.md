@@ -407,7 +407,7 @@ premium: PremiumPool         # 策略内暂存；每日由 strategy ledger 的 p
 ### 8.1 PnL 计算
 
 - **期权**：`models/fees.py` 按生效日计 trade fee（`MIN(flat, cap×price)×amount`）与滑点（冲击 = max(`option_slippage_pct` × mark, `option_slippage_ticks` × Deribit tick)，便宜期权的价差由 tick 主导，理论审查 #5）；到期走独立 settlement 账本，非 daily 另扣 delivery fee
-- **Perp**：variation PnL + trade fee（bps×名义）+ funding（`rate_8h/8 × hours` 连续计提；旧 `perp_funding_rate_daily` 按 `/3` 换算）
+- **Perp**：variation PnL + trade fee（bps×名义）+ funding（`rate_8h/8 × hours` 连续计提；旧 `perp_funding_rate_daily` 按 `/3` 换算）。快照缺口日（两行收盘间隔多日）按 (prev, current] 逐日用各日自己的费率计提，`HistoricalMarketBundle.slice` 按起止日期保留缺口日费率；确实缺费率的日子回退到区间末日费率（无序列时用配置档位），并在 ledger 元数据 `funding_fallback_days` / `funding_rate_source` 中标出（审计 B-18）
 - **策略收益率**：`daily_pnl / 昨日账户权益`
 - **双计价 NAV**：BTC NAV = 现金 + 期权 mark；USD NAV = BTC NAV × spot（见 `backtest/metrics.py`）
 
@@ -707,7 +707,7 @@ pnl = contracts * contract_size_usd * (1/P_prev - 1/P_curr)
 3. 将真实 `equity` 注入配置，再执行 Step1(deribit，写独立的 `output/live/option_chain.pkl`，并回填交割价 + DVOL 历史) → Step2
 4. 运行时刻守卫：早于「决策日 + `wheel.decision_hour_utc`」（默认 09:00 UTC，08:00 交割之后）`--execute` 拒绝执行
 5. 核对 `output/live/execution_state.json`；已有仓位但无状态时要求先 `--adopt-state`。有 committed strategy → 单日 propose；无 → 以交易所实际仓位重建策略状态（`strategy_from_positions`）后单日 propose（不做历史重放）。已到期腿按其自身到期日的 Deribit 交割价结算，缺价时 `--execute` fail-closed。上一轮停在 partial 且是前一天及更早时，先自动收敛（`run_trade/convergence.py`，规则见 `execution/strategy_state.py::converge_partial_strategy`）：以 committed strategy 与 partial 时保存的 `pending_strategy` 为元数据来源，按交易所实际仓位重建 strategy，`--execute` 写回并记 `audit_log`，`--plan` 只在内存中使用。committed strategy 与交易所仍不一致（F4）时拒绝决策；拒绝时按实际仓位走紧急减仓通道（`run_trade/emergency.py`），压力损失超过 `emergency_reduce_limit` 只买回空头期权。**只有状态一致性 / 自动收敛类失败（`run_trade/state_errors.py::StateConsistencyError`）进该通道**——含本地状态内容非法（确是状态文件、合法 JSON、字段损坏：`load()` 抛 `StateContentError`，`LiveExecutionState.content_problems` + `strategy_problems` 试解析，复审 B-2）与冷启动时交易所仓位无法表示（`UnrepresentablePositionsError`，与收敛同口径，复审 B-1）；状态文件本身不可用（不可读 / JSON 损坏 / 不是状态文件 / 只剩 `.bak`，`execution/live_state.py::StateReadError`，深审 P3-5）拒绝执行、不冷启动、也不进该通道，须人工恢复；propose 阶段的行情 / 快照 / 交割价 / 策略内部异常，以及收敛所需的行情取不到（`MarketDataUnavailable`），照旧拒绝本轮但不下任何单（复审 B1）
-6. 下单前双闸门（`run_trade/margin_gate.py`）：目标压力损失 ≤ 上限 × 权益（目标压力高于当前压力时上限为 new_risk，否则为 max(new_risk, emergency)，与 `size_short_leg` 一致），且 `simulate_portfolio(add_positions=false)` 维持保证金 ≤ `exchange_mm_limit` × 权益；任一不过，仅当目标压力 ≤ 当前、交易所 MM ≤ 当前、且结构上只减不加（无新合约）时放行；目标 MM 取不到时只放行纯降风险目标（ADR live-execution-path D-5 2026-12-15 修订）
+6. 下单前双闸门（`run_trade/margin_gate.py`）：目标压力损失 ≤ 上限 × 权益（目标压力高于当前压力时上限为 new_risk，否则为 max(new_risk, emergency)，与 `size_short_leg` 一致），且 `simulate_portfolio(add_positions=false)` 维持保证金 ≤ `exchange_mm_limit` × 权益；任一不过，仅当目标压力 ≤ 当前、交易所 MM ≤ 当前、且结构上只减不加（无新合约）时放行；目标 MM 取不到时只放行纯降风险目标（ADR live-execution-path D-5 2026-12-15 修订）。降风险豁免另有独立覆盖约束：短 Put 的 USD 覆盖不得减少，除非目标仍满足配置下限（`wheel.allow_naked_puts=false` 时须满覆盖，审计 B-10）。账户权益、spot、交易所 MM 或压力估算非有限时一律按不可用 fail-closed（审计 B-09）。**已知限制（审计 B-11）**：闸门按整个目标判定，目标里旧短腿的买回与新腿同在一个被拒目标时，买回也不执行，且不进紧急通道；此时单列 ERROR 告警「整体拒绝了本轮目标，其中包含可独立执行的旧短腿买回」，同一输入重试结果相同，须人工评估是否手动买回（不把闸门失败改成自动买回）
 7. 按降风险屏障顺序成交：A 买回短腿 → Perp 减仓 → B 买保护腿 → Perp 加仓 → C 卖旧长腿 → D 开新短腿（F3，`specs/tla/RebalanceOrdering.tla`）。A、B 或 Perp 任一未足额确认即拉下屏障，之后只继续 A/B；Perp 反转拆成「平到 0」与「开新仓」两段
 8. 每笔限价单轮询 `get_order_state` 至 `filled`，超时尝试取消；撤单失败先复查订单状态（成交竞态按成交入账），仍挂着才判定为未完成
 9. 最后重新查询完整仓位，保存 confirmed/partial 状态、成交明细与累计期权成交现金流；默认同一 UTC 日期不重复生成目标
@@ -976,6 +976,26 @@ cron（UTC）：每日 `5 9 * * *` 跑 `--execute --yes-mainnet`，每 15 分钟
    若确认失败，保留日志，核对后重新采纳，避免重复手工入账。
 
 回归见 `tests/test_emergency_intents.py`、`tests/test_options_n1n2.py`。
+
+**常规执行的下单意图日志（审计 B-07）**
+
+常规 `--execute` 的成交先在内存，整轮结束才写主状态。每轮提交任何订单前先向
+`execution_state.intents.jsonl` 追加一条 `execution_intent`（`intent_id`、决策日、逐条订单的合约 / 方向 /
+数量 / 确定性 label、涉及合约、`submitted_after_ms`）；主状态（confirmed 或 partial）保存成功后再追加同号
+`execution_result`。意图写不进去则本轮不下单。进程在下单与落盘之间被强杀时，主文件只剩上一次成功保存的
+旧检查点（可能是旧 confirmed，甚至没有文件），**不会**自动变成 partial；此时意图没有结果行：
+
+- `--execute` 按状态一致性失败拒绝策略决策（降风险通道仍按交易所仓位评估），`--monitor` 告警；
+- `--adopt-state` 按意图涉及的合约与 `execution.order_label_prefix` 前缀清扫 `submitted_after_ms`（减 60 秒偏差）
+  之后的交易所订单历史。本地 fills（含已合并的独立降风险日志）未记录或数量不符的成交逐笔列出并拒绝采纳；
+  清扫失败或历史回包装满却未覆盖到意图时刻同样拒绝。按交易所记录把这些成交（同 `order_id`）补入主状态
+  `fills` 并同步 `gross_option_cashflow_btc` 后重跑；清扫无缺口时采纳落盘并追加 `execution_intent_acknowledged` 行。
+- 清扫无法完成（订单历史查询失败、已到期合约查不到、回包截断）时，人工逐笔核对交易所成交并确认已全部入账后，
+  可在日志末尾手工追加一行确认：`{"version":1,"kind":"execution_intent_acknowledged","at":"<UTC ISO 时间>",
+  "intent_ids":["<intent_id>"],"note":"核对依据"}`，再运行 `--adopt-state`。
+- 日志损坏（JSON、版本、编号重复或无法配对）一律拒绝执行与采纳，须人工修复；不要删除意图行。
+
+回归见 `tests/test_audit_b05_b08.py`。
 
 **旧版本升级**：主状态缺少 `manual_review_required` 键时，如果历史中有紧急执行记录、之后又没有采纳审计，
 升级后会自动加锁（fail-closed）。旧版采纳在仓位一致、策略为空或收敛失败时不写审计，

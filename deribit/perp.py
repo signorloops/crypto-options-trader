@@ -79,10 +79,13 @@ class PerpExecutor:
             )
             if not isinstance(result, dict):
                 raise RuntimeError(f"{self.symbol} 仓位响应格式无效")
-            size_usd = float(result.get("size", 0.0))
-            # 审计 F3：float("nan") 不抛异常，会绕过后置 abs(x)>=1 校验
-            if size_usd != size_usd:  # NaN
-                raise ValueError(f"{self.symbol} size 为 NaN")
+            if result.get("size") is None or isinstance(result.get("size"), bool):
+                # 审计 B-13：缺 size 不得推断为空仓
+                raise ValueError(f"{self.symbol} 仓位响应缺少 size")
+            size_usd = float(result["size"])
+            # 审计 F3：float("nan") 不抛异常，会绕过后置 abs(x)>=1 校验（Inf 同理）
+            if not math.isfinite(size_usd):
+                raise ValueError(f"{self.symbol} size 非有限: {size_usd!r}")
             return contracts_from_usd_size(size_usd, self.spec)
         except (TypeError, ValueError, ZeroDivisionError) as exc:
             if allow_fallback:
@@ -166,6 +169,9 @@ class PerpExecutor:
             "private/get_open_orders_by_instrument",
             {"instrument_name": self.symbol},
         )
+        if not isinstance(pending, list):
+            # null / 错误结构不能证明「无挂单」（审计 B-06）
+            raise RuntimeError(f"{self.symbol} 挂单查询回包无效（{type(pending).__name__}），拒绝下单")
         if pending:
             ids = ", ".join(str(order.get("order_id", "?")) for order in pending)
             raise RuntimeError(f"{self.symbol} 存在未完成挂单 {ids}")
@@ -512,7 +518,8 @@ class PerpExecutor:
             settlement_currency = str(info["settlement_currency"])
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError(f"{self.symbol} 合约规格缺少有效字段: {exc}") from exc
-        if contract_size <= 0 or not settlement_currency:
+        # NaN / Inf 不满足 <=0，须显式核对有限性（审计 B-09）
+        if not math.isfinite(contract_size) or contract_size <= 0 or not settlement_currency:
             raise RuntimeError(f"{self.symbol} 合约规格数值无效")
         return InversePerpSpec(
             symbol=self.symbol,

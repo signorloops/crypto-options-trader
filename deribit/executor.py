@@ -18,6 +18,7 @@ import pandas as pd
 from config.schema import section_default
 from deribit.orders_common import OrderPlan, RebalanceResult
 from deribit.planner import RebalancePlanner, _dedupe
+from deribit.portfolio_margin import finite_float
 from deribit.rest import DeribitRest, TransientError
 from execution.fills import normalize_order_id
 from execution.live_state import position_residuals, positions_match
@@ -104,20 +105,37 @@ class OptionsRebalancer(RebalancePlanner):
         self._fee_schedule = FeeSchedule.from_config(cfg)
 
     def get_account_summary(self) -> dict:
+        """账户摘要。equity 必须是有限数值，否则抛 RuntimeError（审计 B-09）；其余字段缺失或
+        非有限时为 None（不可用），由调用方显式处理——不得默认成 0 让保证金检查落空。"""
         result = self.rest.private_get(
             "private/get_account_summary",
             {"currency": self.currency, "extended": True},
         )
+        if not isinstance(result, dict):
+            raise RuntimeError(f"账户摘要回包无效: {type(result).__name__}")
+        equity = finite_float(result.get("equity"))
+        if equity is None:
+            raise RuntimeError(f"账户摘要 equity 缺失或非有限: {result.get('equity')!r}")
         return {
-            "equity": float(result.get("equity", 0)),
-            "balance": float(result.get("balance", 0)),
-            "available_funds": float(result.get("available_funds", 0)),
-            "maintenance_margin": float(result.get("maintenance_margin", 0)),
-            "initial_margin": float(result.get("initial_margin", 0)),
+            "equity": equity,
+            **{
+                key: finite_float(result.get(key))
+                for key in ("balance", "available_funds", "maintenance_margin", "initial_margin")
+            },
         }
 
     def assert_strategy_positions(self) -> None:
-        """全币种查询，省略 kind 才能同时看到期权、期货与组合。"""
+        """全币种查询，省略 kind 才能同时看到期权、期货与组合。存在策略外持仓即抛 RuntimeError。"""
+        unexpected = self.strategy_position_problems()
+        if unexpected:
+            raise RuntimeError("存在策略外持仓，请使用专用子账户: " + ", ".join(unexpected))
+
+    def strategy_position_problems(self) -> list[str]:
+        """全账户策略外持仓（其他币种、非期权、非指定永续），按合约名排序。
+
+        执行入口（assert_strategy_positions）与巡检共用同一份判定（审计 B-13）：执行因此拒绝
+        运行时，巡检必须看到同一阻断原因。回包无效抛 RuntimeError，不得推断为空。
+        """
         rows = self.rest.private_get("private/get_positions", {"currency": "any"})
         if not isinstance(rows, list):
             raise RuntimeError("无法核对全账户仓位")
@@ -138,18 +156,22 @@ class OptionsRebalancer(RebalancePlanner):
                 parsed = None
             if row.get("kind") != "option" or not parsed or parsed.underlying != self.currency:
                 unexpected.append(sym)
-        if unexpected:
-            raise RuntimeError("存在策略外持仓，请使用专用子账户: " + ", ".join(sorted(unexpected)))
+        return sorted(unexpected)
 
     def get_positions(self) -> pd.Series:
         result = self.rest.private_get(
             "private/get_positions",
             {"currency": self.currency, "kind": "option"},
         )
+        if not isinstance(result, list):
+            raise RuntimeError(f"期权仓位响应无效: {type(result).__name__}")
         holdings = {}
         for pos in result:
-            sym = pos["instrument_name"]
-            size = float(pos.get("size", 0))
+            # 审计 B-13：缺 size / 非有限 size 不得推断为 0（空仓）
+            sym = pos.get("instrument_name") if isinstance(pos, dict) else None
+            size = finite_float(pos.get("size")) if isinstance(pos, dict) else None
+            if not isinstance(sym, str) or not sym or size is None:
+                raise RuntimeError(f"期权仓位响应条目无效: {pos!r}")
             if size != 0:
                 holdings[sym] = size
         return pd.Series(holdings, dtype=float)

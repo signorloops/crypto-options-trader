@@ -79,9 +79,12 @@ def _cash_settle_expired_legs(
             )
         payoff = option_payoff_btc(price, leg.quote.strike, leg.option_type)
         settlement = payoff * leg.contracts
-        if settlement > 0:
-            st.premium.force_debit(settlement, f"到期结算 {leg.quote.raw_symbol}", ds)
         settlement_event_id = f"settle:{ds}:{leg.quote.raw_symbol}:{leg.contracts}"
+        if settlement > 0:
+            # 事件编号随溢价池条目保存：实盘 commit / 收敛从成交重建池时据此保留结算现金流（审计 B-12）
+            st.premium.force_debit(
+                settlement, f"到期结算 {leg.quote.raw_symbol}", ds, event_id=settlement_event_id,
+            )
         actions.append(StrategyAction(
             date=ds,
             action_type=StrategyActionType.OPTION_SETTLEMENT,

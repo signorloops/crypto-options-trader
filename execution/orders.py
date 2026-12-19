@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -68,20 +69,55 @@ def fill_average_price(order: dict) -> Any:
         return raw
 
 
+def strict_filled_amount(order: Any, *, order_id: Any = None) -> float:
+    """解析交易所回包中的成交量；缺失、null、非数值、非有限或负数一律 OrderStateUnknown（审计 B-06）。
+
+    旧实现 ``float(x or 0.0)`` 把缺失 / null 当成零成交，撤单后复查的异常回包
+    就此被当成「干净撤单」，处理器跳过该腿继续其余腿。
+    """
+    if not isinstance(order, dict):
+        raise OrderStateUnknown(f"订单 {order_id} 状态回包结构无效: {type(order).__name__}")
+    raw = order.get("filled_amount")
+    if raw is None or isinstance(raw, bool):
+        raise OrderStateUnknown(f"订单 {order_id} 回包缺少有效 filled_amount: {raw!r}")
+    try:
+        amount = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise OrderStateUnknown(f"订单 {order_id} filled_amount 无法解析: {raw!r}") from exc
+    if not math.isfinite(amount) or amount < 0.0:
+        raise OrderStateUnknown(f"订单 {order_id} filled_amount 非法: {raw!r}")
+    return amount
+
+
+# 撤单成功后复查允许的终态。filled 出现在撤单与成交竞态中（cancel 返回成功但订单已成交），
+# 成交量照常记录；open / untriggered / 空值等非终态都说明撤单未被证实（审计 B-06）。
+_POST_CANCEL_STATES = {"cancelled", "filled", "rejected"}
+
+
 def _capture_partial_fill(rest, order_id: Any) -> dict | None:
     """撤单成功后取最终订单状态，提取已成交部分量。
 
     查询失败抛 OrderStateUnknown：返回 None 会被调用方当成零成交跳过，
-    撤单前的部分成交就此漏记（F5）。
+    撤单前的部分成交就此漏记（F5）。复查得到非终态（open 等）、结构错误或
+    成交量缺失 / 非法同样抛 OrderStateUnknown：撤单未被证实，订单可能仍挂着，
+    调用方必须中止本轮而不是跳过该腿（审计 B-06）。
     """
     try:
-        st = rest.private_get("private/get_order_state", {"order_id": order_id}) or {}
+        st = rest.private_get("private/get_order_state", {"order_id": order_id})
     except RuntimeError as exc:
         raise OrderStateUnknown(f"订单 {order_id} 已撤单，但成交量查询失败: {exc}") from exc
+    if not isinstance(st, dict):
+        raise OrderStateUnknown(f"订单 {order_id} 撤单后状态回包结构无效: {st!r}")
+    state = str(st.get("order_state") or "").strip().lower()
+    if state not in _POST_CANCEL_STATES:
+        raise OrderStateUnknown(
+            f"订单 {order_id} 撤单后复查状态为 {state or '空'}，未证实已撤销，可能仍挂着"
+        )
+    amount = strict_filled_amount(st, order_id=order_id)
     return {
         "order_id": normalize_order_id(order_id),
-        "order_state": str(st.get("order_state", "")),
-        "filled_amount": float(st.get("filled_amount", 0.0) or 0.0),
+        "order_state": state,
+        "filled_amount": amount,
         "average_price": fill_average_price(st),
     }
 
@@ -97,7 +133,11 @@ def _terminal_failure(order_id: Any, state: str, order: dict) -> Exception:
     「成交或取消」契约已满足，返回不带成交的 OrderNotConfirmed，调用方跳过
     该腿而不是中止整轮；rejected 仍是普通 RuntimeError（下单被拒，按硬失败处理）。
     """
-    amount = float(order.get("filled_amount", 0.0) or 0.0)
+    try:
+        amount = strict_filled_amount(order, order_id=order_id)
+    except OrderStateUnknown as exc:
+        # 终态回包缺成交量：成交多少未知，不能按零成交干净跳过（审计 B-06）
+        return exc
     if amount <= 0.0:
         if state == "cancelled":
             return OrderNotConfirmed(f"订单 {order_id} 状态为 {state}（零成交）")
@@ -177,11 +217,16 @@ def reconcile_after_transient(
             open_orders = rest.private_get(
                 "private/get_open_orders_by_instrument",
                 {"instrument_name": instrument},
-            ) or []
+            )
         except RuntimeError as exc:
             raise OrderStateUnknown(
                 f"{instrument} 挂单查询失败，无法确认 label={label} 的订单是否仍挂着: {exc}"
             ) from exc
+        if not isinstance(open_orders, list):
+            # null / 错误结构不能证明「无挂单」（审计 B-06）
+            raise OrderStateUnknown(
+                f"{instrument} 挂单查询回包无效（{type(open_orders).__name__}），无法确认 label={label} 的订单已清理"
+            )
         for order in open_orders:
             if isinstance(order, dict) and order.get("label") == label:
                 oid = normalize_order_id(order.get("order_id"))
@@ -198,6 +243,79 @@ def reconcile_after_transient(
     return cancelled
 
 
+def _history_fills(
+    rest,
+    *,
+    instrument: str,
+    matches,
+    desc: str,
+    since_ms: int,
+    count: int = 20,
+    require_complete: bool = False,
+) -> list[dict]:
+    """订单历史清扫的唯一实现：返回 since_ms 之后、``matches(label)`` 为真且已成交的订单。
+
+    require_complete：历史回包恰好装满 ``count`` 条、且最旧一条仍不早于 since_ms 时，
+    无法证明窗口内的订单已全部列出（更早的可能被截断），抛 OrderStateUnknown（审计 B-07
+    采纳核对；单腿清扫只看本轮刚提交的一条，不需要）。
+    """
+    try:
+        history = rest.private_get(
+            "private/get_order_history_by_instrument",
+            {"instrument_name": instrument, "count": count},
+        )
+    except RuntimeError as exc:
+        raise OrderStateUnknown(f"{instrument} 订单历史查询失败，{desc} 成交未知: {exc}") from exc
+    if not isinstance(history, list):
+        # null / 错误结构不能证明「无成交」（审计 B-06）
+        raise OrderStateUnknown(
+            f"{instrument} 订单历史回包无效（{type(history).__name__}），{desc} 成交未知"
+        )
+    fills: list[dict] = []
+    oldest_ms: int | None = None
+    # 交易所历史从新到旧，按成交账本的追加顺序返回，供后续 FIFO 核销。
+    for order in reversed(history):
+        if not isinstance(order, dict):
+            raise OrderStateUnknown(f"{instrument} 订单历史含非对象条目，{desc} 成交未知")
+        if require_complete:
+            try:
+                row_ms = int(order.get("creation_timestamp"))
+            except (TypeError, ValueError, OverflowError):
+                row_ms = None
+            if row_ms is not None:
+                oldest_ms = row_ms if oldest_ms is None else min(oldest_ms, row_ms)
+        if not matches(order.get("label")):
+            continue
+        raw_ts = order.get("creation_timestamp")
+        try:
+            created_ms = int(raw_ts)
+        except (TypeError, ValueError, OverflowError) as exc:
+            # 同名订单缺创建时间：无法区分本轮与更早运行，宁可未知也不当作旧单丢弃
+            raise OrderStateUnknown(
+                f"{instrument} {desc} 的历史订单缺少有效 creation_timestamp: {raw_ts!r}"
+            ) from exc
+        if created_ms < since_ms:
+            continue
+        amount = strict_filled_amount(order, order_id=order.get("order_id"))
+        if amount <= 0.0:
+            continue
+        fill = {
+            "order_id": normalize_order_id(order.get("order_id")),
+            "order_state": str(order.get("order_state", "")),
+            "filled_amount": amount,
+            "average_price": fill_average_price(order),
+        }
+        if require_complete:
+            # 采纳核对需要原始方向与 label 才能列出缺口；单腿清扫的方向由已知下单步骤给定。
+            fill.update(direction=order.get("direction"), label=order.get("label"))
+        fills.append(fill)
+    if require_complete and len(history) >= count and (oldest_ms is None or oldest_ms >= since_ms):
+        raise OrderStateUnknown(
+            f"{instrument} 订单历史回包已满 {count} 条且未覆盖到 {since_ms}，{desc} 的成交可能被截断"
+        )
+    return fills
+
+
 def fills_by_label(
     rest,
     *,
@@ -212,30 +330,33 @@ def fills_by_label(
     label 是确定性的（同合约 / 方向 / 数量 / 目标），since_ms 排除更早运行的同名订单。
     查询失败抛 OrderStateUnknown。返回字段与 _capture_partial_fill 一致。
     """
-    try:
-        history = rest.private_get(
-            "private/get_order_history_by_instrument",
-            {"instrument_name": instrument, "count": 20},
-        ) or []
-    except RuntimeError as exc:
-        raise OrderStateUnknown(f"{instrument} 订单历史查询失败，label={label} 成交未知: {exc}") from exc
-    fills: list[dict] = []
-    # 交易所历史从新到旧，按成交账本的追加顺序返回，供后续 FIFO 核销。
-    for order in reversed(history):
-        if not isinstance(order, dict) or order.get("label") != label:
-            continue
-        if int(order.get("creation_timestamp", 0) or 0) < since_ms:
-            continue
-        amount = float(order.get("filled_amount", 0.0) or 0.0)
-        if amount <= 0.0:
-            continue
-        fills.append({
-            "order_id": normalize_order_id(order.get("order_id")),
-            "order_state": str(order.get("order_state", "")),
-            "filled_amount": amount,
-            "average_price": fill_average_price(order),
-        })
-    return fills
+    return _history_fills(
+        rest, instrument=instrument, matches=lambda value: value == label,
+        desc=f"label={label}", since_ms=since_ms,
+    )
+
+
+def fills_by_label_prefix(
+    rest,
+    *,
+    instrument: str,
+    label_prefix: str,
+    since_ms: int,
+    count: int = 20,
+) -> list[dict]:
+    """本系统（label 以 ``<prefix>-`` 开头）在 since_ms 之后于该合约已成交的全部订单（审计 B-07）。
+
+    供 ``--adopt-state`` 核对未闭合执行意图的成交缺口：覆盖同轮全部步骤（含永续反转补偿单、
+    内部重新规划的期权腿），不依赖逐条重算 label。回包装满且未覆盖到 since_ms 时抛
+    OrderStateUnknown（无法证明窗口内订单已列全）。count 沿用单腿清扫已在用的 20：日频
+    策略每合约每轮至多数笔订单，截断即 fail-closed，由人工核对后手工确认。
+    """
+    head = f"{str(label_prefix)[:24]}-"
+    return _history_fills(
+        rest, instrument=instrument,
+        matches=lambda value: isinstance(value, str) and value.startswith(head),
+        desc=f"label 前缀 {head}", since_ms=since_ms, count=count, require_complete=True,
+    )
 
 
 def wait_for_order_fill(
@@ -293,11 +414,13 @@ def wait_for_order_fill(
         if state in TERMINAL_FAILURE_STATES:
             raise _terminal_failure(order_id, state, current or {})
 
-    if cancel_on_timeout:
-        resolved = _try_cancel(rest, order_id)
-        if resolved is not None:
-            return _resolved_after_cancel(order_id, resolved)
+    if not cancel_on_timeout:
+        # 未撤单：订单仍可能挂着，「成交或取消」契约未满足，不能当作干净未成交（审计 B-06）
+        raise OrderStateUnknown(f"订单 {order_id} 在 {timeout_seconds:g}s 内未成交且未撤单，可能仍挂着")
+    resolved = _try_cancel(rest, order_id)
+    if resolved is not None:
+        return _resolved_after_cancel(order_id, resolved)
     raise OrderNotConfirmed(
         f"订单 {order_id} 在 {timeout_seconds:g}s 内未成交",
-        partial_fill=_capture_partial_fill(rest, order_id) if cancel_on_timeout else None,
+        partial_fill=_capture_partial_fill(rest, order_id),
     )

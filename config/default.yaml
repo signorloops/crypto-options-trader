@@ -142,6 +142,9 @@ data:
   # index_price 的相对偏差中位数 / 最大值超过容差即拒绝加载（日 K 收盘价 = 15h 前视）
   spot_alignment_median_tol: 0.01
   spot_alignment_max_tol: 0.08
+  # 研究口径：决策日快照须在 wheel.decision_hour_utc + N 分钟内采集，否则拒绝加载（晚抓 = 前视）；
+  # 同日多份快照取界限内最晚的一份。默认 60 覆盖归档脚本的同日重试（2 × 15 分钟）
+  snapshot_max_delay_minutes: 60
 
 walk_forward:
   train_days: 60

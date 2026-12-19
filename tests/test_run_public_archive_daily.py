@@ -22,7 +22,7 @@ def _run(tmp_path, **settings):
         echo "called $*"
         if [ -e "$COT_ARCHIVE_DIR/retried" ]; then exit "$NEXT_RC"; fi
         echo "HTTP 503 system_maintenance" >&2
-        exit 42
+        exit "${FIRST_RC:-42}"
     """,
     )
     stub(
@@ -83,6 +83,16 @@ def test_defaults_retry_twice_and_return_last_error(tmp_path):
         assert f"attempt {attempt} 开始" in result.stdout
         assert f"attempt {attempt} 失败 (exit={rc})" in result.stdout
     assert result.stdout.rstrip().endswith("结束 Deribit 公开行情只读归档 (exit=43)")
+
+
+def test_integrity_failure_is_not_retried(tmp_path):
+    """审计 B-20：退出码 3（聚合包损坏/混源）重试无效，立即停止并给出重建命令。"""
+    result = _run(tmp_path, FIRST_RC="3")
+    assert result.returncode == 3
+    assert result.stdout.count("called ") == 1
+    assert "sleep " not in result.stdout
+    assert "--rebuild-from-daily" in result.stdout
+    assert result.stdout.rstrip().endswith("结束 Deribit 公开行情只读归档 (exit=3)")
 
 
 def test_success_stops_retries(tmp_path):

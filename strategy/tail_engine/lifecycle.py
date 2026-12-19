@@ -68,7 +68,11 @@ def _settle_expired_wings(
         settlement = option_payoff_btc(settle_spot, tail.strike, tail.option_type) * qty
         reason = f"尾部到期结算 {tail.raw_symbol}"
         if settlement > 0:
-            context.state.premium.credit(settlement, reason, context.date_string)
+            # 结算现金流不是成交：带事件编号，实盘从成交重建池时保留（审计 B-12）
+            context.state.premium.credit(
+                settlement, reason, context.date_string,
+                event_id=f"tail_settle:{context.date_string}:{tail.raw_symbol}:{qty}",
+            )
         transition.actions.append(StrategyAction(
             date=context.date_string,
             action_type=StrategyActionType.TAIL_SETTLEMENT,

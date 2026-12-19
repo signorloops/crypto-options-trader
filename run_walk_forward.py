@@ -29,8 +29,8 @@ from data.historical import (
     HistoricalMarketBundle,
     bundle_from_cache,
     load_bundle,
+    prepare_research_bundle_from_cfg,
     save_bundle,
-    validate_spot_alignment_from_cfg,
 )
 from step1_data import generate_synthetic_option_chain
 
@@ -88,9 +88,17 @@ def main() -> None:
     log_setup()
     cfg = load_config()
     bundle = _bundle_from_args(args, cfg)
-    # 理论审查 #6：spot 必须是决策时刻价格，否则整段回测前视
-    stats = validate_spot_alignment_from_cfg(bundle, cfg)
-    logger.info("spot 对齐校验: %s 日, 偏差中位数 %.3f%%, 最大 %.3f%%", stats["days"], 100 * stats["median"], 100 * stats["max"])
+    # 审计 B-19：快照实际采集时刻须在决策时刻 + 容许延迟之内，同日多快照收口为决策选中的一份；
+    # 理论审查 #6：spot 必须是决策时刻价格（在收口后的快照上校验），否则整段回测前视
+    bundle, stats = prepare_research_bundle_from_cfg(bundle, cfg)
+    logger.info(
+        "快照采集时刻校验: %s 日, 相对决策时刻最大延迟 %.0f 分钟, 剔除同日多余快照 %s 份",
+        stats["timing_days"], stats["max_delay_minutes"], stats["dropped_snapshots"],
+    )
+    logger.info(
+        "spot 对齐校验: %s 日, 偏差中位数 %.3f%%, 最大 %.3f%%",
+        stats["spot_days"], 100 * stats["spot_median"], 100 * stats["spot_max"],
+    )
     # 审计 DC2：默认关闭 proxy；synthetic smoke walk-forward 显式开启
     if is_smoke_source(bundle.source):
         cfg.setdefault("backtest", {})["allow_delivery_price_proxy"] = True

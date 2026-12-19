@@ -123,7 +123,7 @@
 ### 6.2 处置步骤（按顺序）
 
 1. **停止新决策**：禁用 `--execute` 的定时任务（launchd 卸载对应 plist，或注释 cron 行），**保留 `--monitor`**。
-2. **确认没有执行在进行**：检查 mainnet 输出目录下的 `execution.lock` 和相关进程。正常执行几分钟内就会结束，应该等它结束；不要在下单中途强杀。如果已经杀掉，执行会停在 partial，按第 5 步对账。
+2. **确认没有执行在进行**：检查 mainnet 输出目录下的 `execution.lock` 和相关进程。正常执行几分钟内就会结束，应该等它结束；不要在下单中途强杀。如果已经杀掉，主状态**不会**自动变成 partial：它停在上一次成功保存的检查点（可能是旧 confirmed，甚至没有文件），这段成交只在交易所。先核对交易所真实成交、挂单与本地最后成功保存时间（`execution_state.json` 的 `updated_at`），不要依赖 partial 标志；未闭合的执行意图（`execution_state.intents.jsonl`）会拦截后续自动执行，`--adopt-state` 会按 label 前缀清扫成交缺口，有缺口时拒绝并逐笔列出，须先补录 fills（见 PROJECT_GUIDE §17.6）。然后按第 5 步对账。
 3. **撤挂单**：项目目前没有全撤命令。在 Deribit 网页端撤单，或者用 API 按 label 前缀 `cot`（`execution.order_label_prefix`）或按币种撤单。上线前应把这一步补成命令（§1.8）。
 4. **降风险（如需要）**：顺序与执行器的降风险屏障一致。
    1. 先买回短期权（短 Put / 短 Call），**确认成交**后再处理 perp；

@@ -15,6 +15,7 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
+from config.environment import market_environment
 from config.loader import load_config
 from config.logging_setup import log_setup
 from config.paths import cache_path_for
@@ -300,6 +301,16 @@ def _append_history_if_compatible(
         return underlying_close, snapshots
     if old_snapshots[0].exchange != snapshots[0].exchange or old_snapshots[0].underlying != snapshots[0].underlying:
         return underlying_close, snapshots
+    if str(cfg["data"].get("source", "")).lower() == "deribit":
+        # 审计 B-14：testnet / mainnet 快照都标 exchange="Deribit"，只能靠 cache 的网络标签区分；
+        # 无标签（升级前、未经 --bind-environment 迁移）或标签不同一律不合并，避免跨网络混入 IV / 指数历史。
+        want = market_environment(cfg)
+        if old.get("environment") != want:
+            logger.warning(
+                "实盘 cache %s 的网络标签 %s 与当前 %s 不同，不合并历史（从本次快照重新累计）",
+                cache_path, old.get("environment"), want,
+            )
+            return underlying_close, snapshots
 
     max_days = int(cfg["data"].get("max_history_days", 252))
     combined_close = (
@@ -365,13 +376,13 @@ def _backfill_deribit_history(
 
 
 def _load_historical_bundle(cfg: dict):
-    from data.historical import load_bundle, validate_spot_alignment_from_cfg
+    from data.historical import load_bundle, prepare_research_bundle_from_cfg
 
     path = cfg["data"].get("historical_path")
     if not path:
         raise ValueError("data.source=historical 时必须设置 data.historical_path")
-    bundle = load_bundle(path)
-    validate_spot_alignment_from_cfg(bundle, cfg)
+    # 审计 B-19 + 理论审查 #6：校验采集时刻（晚抓不得进入名义更早的决策）、同日多快照收口为一份、spot 对齐
+    bundle, _stats = prepare_research_bundle_from_cfg(load_bundle(path), cfg)
     return (
         bundle.underlying_close,
         bundle.snapshots,
@@ -444,6 +455,7 @@ def run_step1(cfg: dict | None = None, *, persist: bool = True) -> dict:
             delivery_prices=delivery_prices,
             iv_history=iv_history,
             data_source=data_source,
+            environment=market_environment(cfg) if source == "deribit" else None,
         )
         logger.info(f"已保存: {cache_path}")
     return {

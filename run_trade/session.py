@@ -16,6 +16,12 @@ import pandas as pd
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from execution.fills import normalize_order_id, option_fill_cashflow, validate_fill_record
+from execution.intent_journal import (
+    acknowledge_execution_intents,
+    describe_intents,
+    intent_fill_gaps,
+    unresolved_execution_intents,
+)
 from execution.live_state import (
     EMERGENCY_JOURNAL_VERSION,
     LiveExecutionState,
@@ -30,10 +36,9 @@ from execution.live_state import (
     resolve_state_path,
     unacknowledged_emergency_events,
 )
-from execution.strategy_state import apply_fills_to_premium, strategy_from_dict, strategy_to_dict
+from execution.strategy_state import rebuild_premium_pool, strategy_from_dict, strategy_to_dict
 from models.instruments import PERP_COL
 from models.perp import get_perp_symbol
-from strategy.premium_pool import PremiumPool
 from strategy.tail_engine.state import _merge_wings
 from strategy.wheel import wheel_positions
 
@@ -560,6 +565,10 @@ def adopt_live_state(cfg: dict) -> int:
         "private/get_open_orders_by_instrument",
         {"instrument_name": perp_sym},
     )
+    if not isinstance(perp_orders, list):
+        # null / 错误结构不能证明「无挂单」（审计 B-06）
+        logger.warning("拒绝采纳状态：永续挂单查询回包无效（%s），无法证明无未完成订单", type(perp_orders).__name__)
+        return 1
     if option_orders or perp_orders:
         logger.warning("拒绝采纳状态：账户仍有未完成订单，请先成交或取消")
         return 1
@@ -572,7 +581,7 @@ def adopt_live_state(cfg: dict) -> int:
     # 不一致（F4）：先按腿收敛（审查 P1-1，规则见 converge_partial_strategy：仍持有的腿
     # 保留策略字段、lots 按 perp 差额调整、perp 自记录以来变过则不重做结算——崩溃后
     # adopt 不会把未落盘运行做过的币/USD 转换再做一遍）；收敛不了才清空，下一次运行
-    # 由 strategy_from_positions 冷启动重建。premium 池在 commit 时从全量 fills 重建。
+    # 由 strategy_from_positions 冷启动重建。premium 池在 commit 时从全量 fills + 账本里的结算现金流重建（审计 B-12）。
     previous = LiveExecutionState.load()
     # 复审 R1：即使主文件与 .bak 均缺失（previous is None），也直接按生效状态路径查找独立降风险日志。
     state_path = resolve_state_path(live_state=previous)
@@ -619,12 +628,58 @@ def adopt_live_state(cfg: dict) -> int:
             f"或在 audit_log 追加 kind={FILL_EVIDENCE_RESOLVED_KIND}、非空 note、"
             "audit_index 和 fill_index 指定下标逐笔核销后，再运行 --adopt-state"
         )
+    # 审计 B-07：上一轮下单后、主状态保存前中断留下的未闭合意图——按合约 + label 前缀
+    # 向交易所清扫意图时刻之后的成交，本地 fills（含已合并的独立日志）未记录或数量不符即拒绝
+    # 采纳并逐笔列出；清扫失败同样拒绝（无法证明没有缺口）。清扫干净才在落盘后追加确认行。
+    pending_intents = unresolved_execution_intents(state_path)
+    if pending_intents:
+        label_prefix = str(cfg.get("execution", {}).get("order_label_prefix", "cot"))[:24]
+        try:
+            gaps = intent_fill_gaps(rebalancer.rest, pending_intents, merged_fills, label_prefix=label_prefix)
+        except Exception as exc:
+            raise StateReadError(
+                f"存在 {len(pending_intents)} 条未闭合的执行意图，但交易所成交清扫失败（{type(exc).__name__}: {exc}），"
+                f"无法证明本地 fills 完整，拒绝采纳: {describe_intents(pending_intents)}"
+            ) from exc
+        if gaps:
+            raise StateReadError(
+                f"未闭合的执行意图（{describe_intents(pending_intents)}）对应 {len(gaps)} 笔交易所成交未入账: "
+                + "; ".join(gaps)
+                + "。请按交易所成交记录把这些成交（同 order_id、action、filled_amount、average_price、fee）"
+                "补入主状态 fills 并同步 gross_option_cashflow_btc 后，再运行 --adopt-state"
+            )
+        logger.warning(
+            "未闭合的执行意图 %d 条：交易所成交清扫无缺口，采纳后关闭: %s",
+            len(pending_intents), describe_intents(pending_intents),
+        )
+
     effective_previous = replace(previous or LiveExecutionState(), fills=merged_fills, gross_option_cashflow_btc=merged_cashflow)
 
     commit = False
     strategy: dict | None = None
     audit: dict | None = None
-    if effective_previous.strategy:
+    # 审计 B-08：首次运行 partial 时 committed strategy 为 None、只有 pending_strategy（本轮
+    # propose 的新腿 tenor / 止盈 / 开仓价）。自动收敛本就支持单独的 pending，采纳也先按实际
+    # 仓位收敛，成功才清 pending；收敛不了才退回冷启动重建。
+    pending_only = (
+        not effective_previous.strategy
+        and effective_previous.status == "partial"
+        and bool(effective_previous.pending_strategy)
+    )
+    if pending_only:
+        commit = True
+        try:
+            strategy, audit = _converge_for_adopt(cfg, effective_previous, actual, rebalancer, date, now)
+        except Exception as exc:
+            strategy = None
+            logger.warning(
+                f"首次 partial 仅有 pending_strategy，按交易所仓位收敛失败（{exc}），已清空，下次运行由实际仓位重建"
+            )
+        else:
+            from run_trade.convergence import describe
+
+            logger.warning(f"首次 partial 仅有 pending_strategy：已按交易所仓位收敛并保留策略字段（{describe(audit)}）")
+    elif effective_previous.strategy:
         consistent, mismatches = strategy_book_matches(
             effective_previous.strategy,
             actual,
@@ -650,8 +705,8 @@ def adopt_live_state(cfg: dict) -> int:
         else:
             # 复审 R7：仓位一致时也要核对策略权利金池与合并后全量成交是否一致（覆盖紧急买回支出）。
             st_cur, wings_cur = strategy_from_dict(effective_previous.strategy)
-            rebuilt_pool = PremiumPool()
-            apply_fills_to_premium(rebuilt_pool, merged_fills, date=date)
+            # 审计 B-12：与 commit 同口径——成交 + 账本里的结算现金流，否则采纳会把结算借记丢掉
+            rebuilt_pool, _fills_net = rebuild_premium_pool(merged_fills, date=date, carry_from=st_cur.premium)
             pool_drifted = (
                 abs(st_cur.premium.balance_btc - rebuilt_pool.balance_btc) > 1e-9
                 or abs(st_cur.premium.total_earned_btc - rebuilt_pool.total_earned_btc) > 1e-9
@@ -663,18 +718,23 @@ def adopt_live_state(cfg: dict) -> int:
                 strategy = strategy_to_dict(st_cur, wings_cur)
                 commit = True
 
-    had_review_flag = bool(previous and previous.manual_review_required) or bool(pending_emergency) or checkpoint_gap
+    had_review_flag = (
+        bool(previous and previous.manual_review_required) or bool(pending_emergency) or checkpoint_gap
+        or bool(pending_intents)
+    )
     if audit:
         adopt_audit: dict | None = {
             **audit,
             "kind": "adopt_converge",
             **({"checkpoint_gap": True} if checkpoint_gap else {}),
+            **({"closed_execution_intents": [i["intent_id"] for i in pending_intents]} if pending_intents else {}),
         }
     elif had_review_flag:
         adopt_audit = {
             "kind": "adopt_manual_review_cleared",
             "recovered_emergency_events": len(pending_emergency),
             "recovered_fills": len(new_recovered_fills),
+            **({"closed_execution_intents": [i["intent_id"] for i in pending_intents]} if pending_intents else {}),
             **({"checkpoint_gap": True} if checkpoint_gap else {}),
         }
     else:
@@ -704,6 +764,10 @@ def adopt_live_state(cfg: dict) -> int:
             raise StateReadError("采纳写入后回读校验失败，拒绝确认独立降风险日志")
         acknowledge_emergency_events(
             state_path=state_path, decision_date=date, note="adopt_live_state", expected_events=pending_emergency,
+        )
+    if pending_intents:
+        acknowledge_execution_intents(
+            pending_intents, note="adopt_live_state: label 前缀清扫无成交缺口", state_path=state_path,
         )
     logger.info(f"已采纳交易所实际持仓，共 {len(actual)} 个非零仓位")
     return 0
@@ -736,8 +800,8 @@ def _prepare_live_context(
         summary = rebalancer.get_account_summary()
         actual = _actual_positions(rebalancer, perp)
         equity = float(summary.get("equity", 0.0))
-        if equity <= 0:
-            raise RuntimeError("Deribit 账户权益必须大于 0")
+        if not math.isfinite(equity) or equity <= 0:
+            raise RuntimeError(f"Deribit 账户权益必须为大于 0 的有限数值（实际 {equity!r}）")
         cfg["account"]["equity_btc"] = equity
         return rebalancer, perp, summary, actual
     except RuntimeError as exc:

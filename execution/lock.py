@@ -13,7 +13,8 @@ from config.paths import LIVE_LOCK_PATH
 
 
 @contextmanager
-def live_execution_lock(path: Path = LIVE_LOCK_PATH) -> Iterator[None]:
+def live_execution_lock(path: Path = LIVE_LOCK_PATH, *, scope: str = "") -> Iterator[None]:
+    """非阻塞排他锁；scope 只用于报错文案（如账户级锁，审计 B-14）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as lock_file:
         try:
@@ -21,7 +22,8 @@ def live_execution_lock(path: Path = LIVE_LOCK_PATH) -> Iterator[None]:
         except BlockingIOError as exc:
             lock_file.seek(0)
             owner = lock_file.read().strip() or "unknown"
-            raise RuntimeError(f"另一个实盘进程正在运行 (pid={owner})") from exc
+            where = f"（{scope}）" if scope else ""
+            raise RuntimeError(f"另一个实盘进程正在运行{where} (pid={owner})") from exc
 
         lock_file.seek(0)
         lock_file.truncate()

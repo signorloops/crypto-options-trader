@@ -23,7 +23,8 @@ def live_config_json(cfg: dict) -> str:
     public = {key: cfg[key] for key in (
         "universe", "perp", "factor", "margin", "risk", "wheel", "tail", "execution", "backtest", "data",
     ) if key in cfg}
-    public["deribit"] = {k: v for k, v in cfg.get("deribit", {}).items() if k in {"currency", "perp_symbol", "testnet"}}
+    # 审计 B-14：host 进摘要（换主机即视为配置变化）；账户身份由输出目录的环境绑定强制核对，不进摘要
+    public["deribit"] = {k: v for k, v in cfg.get("deribit", {}).items() if k in {"currency", "perp_symbol", "testnet", "host"}}
     return json.dumps(public, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -38,6 +39,57 @@ def _read_mapping(path: Path) -> dict:
     if not isinstance(data, dict):
         raise TypeError(f"配置文件 {path} 顶层必须是 mapping")
     return data
+
+
+_SENSITIVE_KEY_PARTS = ("key", "secret", "token", "webhook", "password", "chat_id")
+
+
+def _flatten(mapping: dict, prefix: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], Any]]:
+    leaves: list[tuple[tuple[str, ...], Any]] = []
+    for key, value in mapping.items():
+        path = (*prefix, str(key))
+        if isinstance(value, dict) and value:
+            leaves.extend(_flatten(value, path))
+        else:
+            leaves.append((path, value))
+    return leaves
+
+
+def legacy_config_drift(cfg: dict, *, config_dir: Path | None = None) -> list[str]:
+    """环境目录旧版 default.yaml 中、未被当前生效配置承接的有效差异（审计 B-15），已脱敏。
+
+    旧部署把整份 default.yaml 放在环境目录里覆盖网络 / 风险参数；现加载顺序只认包内默认 +
+    overrides.yaml + account.yaml，旧文件被忽略、合并结果静默改用包内默认值。逐叶子键比对
+    旧文件与生效配置：值不同或生效配置已无此键即为差异。凭据 / 通知类键不输出取值。
+    无旧文件、或旧文件与生效配置一致（含已迁移到 overrides.yaml）时返回空列表。
+    """
+    legacy = (config_dir if config_dir is not None else CONFIG_DIR) / "default.yaml"
+    if legacy == DEFAULT_CONFIG_PATH or not legacy.is_file():
+        return []
+    try:
+        old = _read_mapping(legacy)
+    except Exception as exc:  # 旧文件本身读不了：同样不能证明已迁移
+        return [f"{legacy} 无法解析（{type(exc).__name__}）"]
+    drift: list[str] = []
+    for path, old_value in _flatten(old):
+        node: Any = cfg
+        present = True
+        for part in path:
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            else:
+                present = False
+                break
+        if present and node == old_value:
+            continue
+        dotted = ".".join(path)
+        if any(part in dotted.lower() for part in _SENSITIVE_KEY_PARTS):
+            drift.append(f"{dotted}: 旧值与生效值不同（已脱敏）" if present else f"{dotted}: 生效配置无此键（已脱敏）")
+        elif present:
+            drift.append(f"{dotted}: 旧文件 {old_value!r} ≠ 生效 {node!r}")
+        else:
+            drift.append(f"{dotted}: 旧文件 {old_value!r}，生效配置无此键")
+    return drift
 
 
 def load_strategy_config(path: Path | None = None) -> dict[str, Any]:

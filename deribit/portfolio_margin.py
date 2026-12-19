@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,20 +45,38 @@ def positions_to_deribit(
     return out
 
 
+def finite_float(value: Any) -> float | None:
+    """有限实数 → float；None / 布尔 / 非数值 / NaN / ±Inf → None（审计 B-09）。
+
+    ``float("nan")`` 不抛异常，且 NaN 与任何上限比较都为 False：未经此关口的坏回包会让
+    「MM <= 0 视为异常」与「MM > 上限拒绝」两条分支同时落空，再被按 0 处理放行。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _mm_from_simulation(result: Any) -> float | None:
+    """取模拟 MM；首个存在的字段非有限 / 非数值 / 负数即视为不可用（None），不回落到下一个字段。"""
     if not isinstance(result, dict):
         return None
     # Deribit 语义：projected_maintenance_margin 剔除最近到期合约，
     # maintenance_margin 是全组合当前 MM。日权/到期前夜的组合用 projected
     # 会系统性低估保证金（审计 P1-12），必须优先取全组合字段。
-    for key in ("maintenance_margin", "projected_maintenance_margin"):
-        if result.get(key) is not None:
-            return float(result[key])
-    portfolio = result.get("portfolio")
-    if isinstance(portfolio, dict):
+    for source in (result, result.get("portfolio")):
+        if not isinstance(source, dict):
+            continue
         for key in ("maintenance_margin", "projected_maintenance_margin"):
-            if portfolio.get(key) is not None:
-                return float(portfolio[key])
+            if source.get(key) is not None:
+                mm = finite_float(source[key])
+                if mm is None or mm < 0:
+                    logger.warning("simulate_portfolio 返回的 %s 非法: %r，按不可用处理", key, source[key])
+                    return None
+                return mm
     return None
 
 

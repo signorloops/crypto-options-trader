@@ -50,28 +50,30 @@ def resolve_decision_snapshot(
     decision_hour_utc: int = DEFAULT_DECISION_HOUR_UTC,
     *,
     on_missing: str = "skip",
+    max_capture_delay: pd.Timedelta | None = None,
 ):
     """决策日快照的 as-of 解析——回测与实盘共用的唯一实现（审计 #6/#10）。
 
     规则（防前视，P2-24）：优先当日快照；缺失时取最近的「已发生」快照
     （<= 决策日，绝不用 snapshots[-1] 的未来快照）并 restamp 到决策时刻。
 
+    审计 B-19：同日多份快照按 ``select_decision_capture`` 选取，与列表顺序无关。
+    max_capture_delay（研究口径）：当日快照全部晚于决策时刻 + 该延迟采集时视为当日无合格快照，
+    按缺失处理回退更早日期；None（实盘口径）取当日采集最晚的一份——实盘采集晚于整点不等于前视。
+
     on_missing:
     - "skip"（回测）：数据起点前无任何已发生快照 → 返回 None（调用方 continue）；
     - "raise"（实盘）：raise RuntimeError——实盘绝不能用未来快照出真金目标。
     返回 (snap, decision_ts)。
     """
+    from data.historical import select_decision_capture, snapshot_capture_ts, snapshot_day
+
     day = pd.Timestamp(date).normalize()
     decision_ts = decision_timestamp(day, decision_hour_utc)
-    snap_by_date = {
-        pd.Timestamp(s.timestamp).tz_localize(None).normalize(): s for s in snapshots
-    }
-    snap = snap_by_date.get(day)
-    if snap is None:
-        prior = [
-            s for s in snapshots
-            if pd.Timestamp(s.timestamp).tz_localize(None).normalize() <= day
-        ]
+    same_day = [s for s in snapshots if snapshot_day(s) == day]
+    snap, qualified = select_decision_capture(same_day, decision_ts, max_capture_delay)
+    if snap is None or not qualified:
+        prior = sorted((s for s in snapshots if snapshot_day(s) < day), key=snapshot_capture_ts)
         if not prior:
             if on_missing == "raise":
                 raise RuntimeError(
@@ -351,6 +353,10 @@ def simulate_wheel_with_tail(
     # 日频决策时刻：Deribit 08:00 UTC 交割之后（默认 09:00），到期腿在决策时
     # 已由交易所完成现金交割；早于 08:00 的决策时刻会把当日到期腿误判为未到期。
     decision_hour_utc = int(cfg.get("wheel", {}).get("decision_hour_utc", DEFAULT_DECISION_HOUR_UTC))
+    # 审计 B-19：研究口径只接受决策时刻 + data.snapshot_max_delay_minutes 之内采集的当日快照
+    from data.historical import snapshot_max_delay_from_cfg
+
+    max_capture_delay = snapshot_max_delay_from_cfg(cfg)
 
     st = WheelState()
     wings: dict[str, tuple[OptionQuote, float]] = {}
@@ -382,7 +388,7 @@ def simulate_wheel_with_tail(
 
     for i, date in enumerate(underlying_close.index):
         snap, _ts = resolve_decision_snapshot(
-            snapshots, date, decision_hour_utc, on_missing="skip",
+            snapshots, date, decision_hour_utc, on_missing="skip", max_capture_delay=max_capture_delay,
         )
         if snap is None:
             continue

@@ -258,6 +258,8 @@ def premium_from_dict(payload: dict[str, Any] | None) -> PremiumPool:
             for flag_key in ("forced", "capped"):
                 if flag_key in entry and entry[flag_key] is not None and not isinstance(entry[flag_key], bool):
                     raise TypeError(f"premium.ledger[{idx}].{flag_key} 应为 bool")
+            if entry.get("event_id") is not None:
+                _require_str(entry["event_id"], f"premium.ledger[{idx}].event_id", non_empty=True)
             validated = dict(entry)
             validated["date"] = entry_date
             validated["type"] = entry_type
@@ -487,6 +489,59 @@ def apply_fills_to_premium(pool: PremiumPool, fills: list[dict], *, date: str) -
     return net
 
 
+# 溢价池里不是成交的现金流（到期结算）。实盘 commit / 收敛 / 采纳都从全量成交重建池，
+# 这类条目必须单独带过去，否则结算借记 / 尾部结算贷记永久消失（审计 B-12）。
+_SETTLEMENT_EVENT_PREFIXES = ("settle:", "tail_settle:")
+# 旧版条目没有 event_id，按原因前缀识别（与 wheel_lifecycle / tail_engine.lifecycle 文案一致）
+_SETTLEMENT_REASON_PREFIXES = ("到期结算 ", "尾部到期结算 ")
+
+
+def settlement_ledger_entries(pool: PremiumPool | None) -> list[dict]:
+    """池里的结算现金流条目（按事件编号去重，旧版无编号按 日期 / 方向 / 原因 / 金额 去重），保持原顺序。"""
+    if pool is None:
+        return []
+    out: list[dict] = []
+    seen: set = set()
+    for entry in pool.ledger:
+        if not isinstance(entry, dict) or entry.get("type") not in ("credit", "debit"):
+            continue
+        event_id = entry.get("event_id")
+        reason = str(entry.get("reason") or "")
+        if isinstance(event_id, str) and event_id.startswith(_SETTLEMENT_EVENT_PREFIXES):
+            key: object = event_id
+        elif event_id is None and reason.startswith(_SETTLEMENT_REASON_PREFIXES):
+            key = ("legacy", entry.get("date"), entry["type"], reason, float(entry.get("amount", 0.0)))
+        else:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(entry))
+    return out
+
+
+def rebuild_premium_pool(
+    fills: list[dict],
+    *,
+    date: str,
+    carry_from: PremiumPool | None,
+) -> tuple[PremiumPool, float]:
+    """从全量成交重建溢价池，并带上 ``carry_from`` 里的结算现金流（各计一次）。
+
+    返回 (pool, fills_net)：fills_net 只含成交净额，供与独立 gross 累加器交叉校验。
+    """
+    pool = PremiumPool()
+    fills_net = apply_fills_to_premium(pool, fills, date=date)
+    for entry in settlement_ledger_entries(carry_from):
+        amount = float(entry["amount"])
+        event_id = entry.get("event_id")
+        if entry["type"] == "debit":
+            pool.force_debit(amount, str(entry.get("reason") or ""), str(entry["date"]), event_id=event_id)
+        else:
+            pool.credit(amount, str(entry.get("reason") or ""), str(entry["date"]), event_id=event_id)
+    return pool, fills_net
+
+
 def reconcile_strategy_to_actual(
     st: WheelState,
     wings: dict[str, tuple[OptionQuote, float]],
@@ -520,7 +575,7 @@ def reconcile_strategy_to_actual(
         prev_entry = {
             leg.quote.raw_symbol: float(leg.entry_mark) for leg in prev_st.shorts
         }
-    st.premium = PremiumPool()
+    carried_pool = st.premium
 
     kept_shorts: list[ShortLeg] = []
     for leg in st.shorts:
@@ -551,16 +606,17 @@ def reconcile_strategy_to_actual(
         close_lots_when_perp_flat(st.lots)
     st.basis_strike = weighted_basis_usd(st.lots)
 
-    apply_fills_to_premium(st.premium, effective_fills, date=decision_date)
-    # expected_cashflow 为总余额口径：与从 all_fills 重建的 premium 交叉校验。
+    # 审计 B-12：池 = 全量成交 + 本轮 propose 账本里的结算现金流（按事件编号各计一次）。
+    st.premium, fills_net = rebuild_premium_pool(effective_fills, date=decision_date, carry_from=carried_pool)
+    # expected_cashflow 为成交总额口径：与从 all_fills 重建的成交部分交叉校验（结算现金流不在 gross 累加器里）。
     # 旧实现 net 与 expected_cf 同公式同输入恒等 → 永不告警（虚假安全感，审计 C5）。
     if (
         expected_cashflow is not None
-        and abs(st.premium.balance_btc - expected_cashflow) > cashflow_tolerance
+        and abs(fills_net - expected_cashflow) > cashflow_tolerance
     ):
         logger.warning(
-            "策略溢价池总余额 %.6f 与 fills 现金流 %.6f 不一致",
-            st.premium.balance_btc,
+            "策略溢价池成交部分 %.6f 与 fills 现金流 %.6f 不一致",
+            fills_net,
             expected_cashflow,
         )
 
@@ -856,7 +912,9 @@ def converge_partial_strategy(
                 ))
                 lots_note = f"added {diff_usd:,.0f} USD @ {strike:,.0f}"
     st.basis_strike = weighted_basis_usd(st.lots)
-    apply_fills_to_premium(st.premium, fills, date=decision_date)
+    # 审计 B-12：结算现金流取自收敛底账（base）——base=pending 时 partial 当日的结算已做；
+    # base=committed（redo）时当日结算交给本次 propose 重做，底账里自然没有，不会重复。
+    st.premium, _fills_net = rebuild_premium_pool(fills, date=decision_date, carry_from=base.premium)
     sync_phase(st)
 
     book = wheel_positions(st)

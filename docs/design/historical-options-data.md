@@ -20,6 +20,8 @@
   snapshots.pkl           # pickle 序列化的 list[OptionChainSnapshot]（每日 1 帧，约 09:00 UTC）
 ```
 
+> **写入完整性（审计 B-20）**：`save_bundle` 先把整代文件写进 `<bundle>/.bundle-staging/` 并校验，再原子写 `.bundle-commit.json` 提交标记，最后逐个原子替换（`manifest.yaml` 最后）。`manifest.yaml` 的 `files` 记录各数据文件 sha256，`load_bundle` 校验，校验和不符（半写或混用）即拒绝。保存后手工放入、未列入 `files` 的 `funding_8h.csv` / `delivery_prices.csv` 照常加载并告警；重新导出时辅助数据为空会删除旧 CSV。公开归档目录损坏时，`archive_deribit_snapshot.py` 以退出码 3 退出（`run_public_archive_daily.sh` 不再重试），可用 `--rebuild-from-daily` 离线从 `daily/` 重建。
+
 > **实现注意**：`data/historical.py` 文件头注释仍写着 `snapshots.parquet`，但 `save_bundle` / `load_bundle` 实际读写的是 `snapshots.pkl`。构建脚本应直接调用 `data.historical.save_bundle()`，不要手工拼目录。
 
 ### 1.2 `OptionQuote` 关键字段与口径

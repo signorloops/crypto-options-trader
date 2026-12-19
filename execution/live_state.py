@@ -16,7 +16,7 @@ from execution.fills import option_fill_cashflow, validate_fill_record
 from execution.strategy_state import strategy_from_dict
 from io_durability import atomic_replace, durable_append_line
 from models.instruments import PERP_COL, QTY_EPS, reaches_threshold
-from models.option_math import parse_option_symbol
+from models.option_math import is_settled, parse_option_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -711,8 +711,14 @@ def positions_match(
     valuation_date: str,
     option_tolerance: float = 0.1,
     perp_tolerance: float = 1.0,
+    valuation_ts=None,
 ) -> tuple[bool, list[str]]:
-    """Compare persisted and exchange positions, ignoring already expired options."""
+    """Compare persisted and exchange positions, ignoring already expired options.
+
+    valuation_ts（审计 B-17）：给出明确的 UTC 时刻时按统一交割谓词 ``is_settled``（08:00 UTC）
+    判断「已到期」，而不是按日期——巡检在到期日 08:00 之前运行时，当日到期腿仍在交易所，
+    记录有、交易所没有就是真实仓差。缺省沿用按日期比较（决策时刻恒在交割之后）。
+    """
     mismatches: list[str] = []
     for symbol in sorted(set(expected) | set(actual)):
         exp_qty = float(expected.get(symbol, 0.0))
@@ -721,8 +727,14 @@ def positions_match(
         if not reaches_threshold(exp_qty - act_qty, tolerance):
             continue
         parsed = parse_option_symbol(symbol)
-        if parsed and parsed.expiry_str <= valuation_date.replace("-", "") and not reaches_threshold(act_qty, tolerance):
-            continue
+        if parsed:
+            expired = (
+                is_settled(parsed.expiry_str, valuation_ts)
+                if valuation_ts is not None
+                else parsed.expiry_str <= valuation_date.replace("-", "")
+            )
+            if expired and not reaches_threshold(act_qty, tolerance):
+                continue
         mismatches.append(f"{symbol}: state={exp_qty:+g}, exchange={act_qty:+g}")
     return not mismatches, mismatches
 

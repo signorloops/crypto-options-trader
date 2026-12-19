@@ -26,6 +26,7 @@ fail-closed 不得变成「无法减仓」）。
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -35,7 +36,7 @@ from deribit.executor import OptionsRebalancer
 from deribit.orders_common import RebalanceResult
 from deribit.perp import PerpExecutor
 from deribit.planner import achievable_positions
-from deribit.portfolio_margin import PortfolioRisk, portfolio_risk_btc, simulate_portfolio_mm
+from deribit.portfolio_margin import PortfolioRisk, finite_float, portfolio_risk_btc, simulate_portfolio_mm
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL, QTY_EPS, reaches_threshold
 from models.margin import (
@@ -74,7 +75,8 @@ def _target_risk(
     审计 A-02：所有分支至少按真实 ``target`` 仓位重建压力并与 ``strategy`` 账本取高，
     防止 ``strategy`` 为空/陈旧而 ``target`` 含额外短腿时压力损失被低估为 0 绕过闸门。
     """
-    if spot is None or float(spot) <= 0:
+    spot = finite_float(spot)
+    if spot is None or spot <= 0:
         exchange = simulate_portfolio_mm(rebalancer.rest, rebalancer.currency, target, spec=perp.spec)
         return PortfolioRisk(stress_btc=0.0, exchange_mm_btc=exchange)
     now_ts = pd.Timestamp.now(tz="UTC") if now is None else now
@@ -243,16 +245,23 @@ def _compare_stress(
     spec: InversePerpSpec,
     quotes: Mapping[str, OptionQuote] | None = None,
 ) -> _StressComparison | None:
-    """当前 vs 目标压力损失；缺 spot 或不知道当前仓位（None）时无法比较，返回 None。"""
-    if current is None or spot is None or float(spot) <= 0:
+    """当前 vs 目标压力损失；缺 spot、不知道当前仓位（None）或任一侧估算非有限时无法比较，返回 None。
+
+    NaN 与任何阈值比较都为 False：非有限的压力会被读成「不增加」而误享降风险豁免（审计 B-09）。
+    """
+    spot = finite_float(spot)
+    if current is None or spot is None or spot <= 0:
         return None
     mc = margin_config_from_dict(cfg)
     effective_quotes = quotes if quotes is not None else _strategy_quotes(strategy)
-    kwargs = {"spot": float(spot), "now": now, "mc": mc, "spec": spec, "quotes": effective_quotes}
-    return _StressComparison(
+    kwargs = {"spot": spot, "now": now, "mc": mc, "spec": spec, "quotes": effective_quotes}
+    cmp = _StressComparison(
         current_btc=_positions_stress_btc(current, **kwargs),
         target_btc=_positions_stress_btc(target, **kwargs),
     )
+    if not (math.isfinite(cmp.current_btc) and math.isfinite(cmp.target_btc)):
+        return None
+    return cmp
 
 
 def _structurally_reduces(current: dict[str, float], target: dict[str, float]) -> bool:
@@ -287,12 +296,41 @@ def _current_exchange_mm(
     current: dict[str, float],
 ) -> float | None:
     """当前组合的交易所 MM；取不到或非空组合返回 ≤0（API 异常，审计 D5）→ None。"""
-    mm = simulate_portfolio_mm(rebalancer.rest, rebalancer.currency, current, spec=perp.spec)
-    if mm is None:
+    mm = finite_float(simulate_portfolio_mm(rebalancer.rest, rebalancer.currency, current, spec=perp.spec))
+    if mm is None or mm < 0:
         return None
     if mm <= 0 and any(abs(float(v)) > 1e-9 for v in current.values()):
         return None
     return mm
+
+
+def _coverage_reduction_problem(
+    cfg: dict,
+    *,
+    current: Mapping[str, float] | None,
+    target: Mapping[str, float],
+    spec: InversePerpSpec,
+    now: pd.Timestamp,
+) -> str | None:
+    """降风险豁免的独立覆盖约束（审计 B-10）：短 Put 的 USD 覆盖不得减少，除非目标仍满足配置下限。
+
+    BTC 本位压力损失对覆盖比例不单调：满覆盖时上涨情景（空 perp 的 BTC 亏损）占主导，缩减空
+    perp、保留短 Put 反而让「压力」下降（审计样例 100% → 60% 覆盖，0.457 → 0.299 BTC），
+    交易所 MM 又不可得时就被当成纯降风险越限放行。配置下限：``wheel.allow_naked_puts``
+    为 false（默认）时须满覆盖；为 true 时不设覆盖下限，只受压力预算约束。
+    """
+    if current is None:
+        return None
+    if bool(cfg.get("wheel", {}).get("allow_naked_puts", False)):
+        return None
+    cur_uncovered = _option_coverage_snapshot(current, spec=spec, now=now)[0]
+    tgt_uncovered = _option_coverage_snapshot(target, spec=spec, now=now)[0]
+    if tgt_uncovered > cur_uncovered + QTY_EPS:
+        return (
+            f"短 Put 的 USD 覆盖减少（未覆盖 {cur_uncovered:g} → {tgt_uncovered:g} 张），"
+            "且目标不满足满覆盖下限（wheel.allow_naked_puts=false）"
+        )
+    return None
 
 
 def _reduction_verdict(
@@ -301,13 +339,16 @@ def _reduction_verdict(
     stress_cmp: _StressComparison | None,
     target_mm: float | None,
     current_mm: float | None,
+    coverage_problem: str | None = None,
 ) -> tuple[bool, str]:
     """按风险度量判定目标是否「确实降风险」，返回 (是否放行, 说明)。
 
-    结构前提必须成立；可得的每项度量都不得增加，且至少有一项实际比过。
+    结构前提必须成立；覆盖约束独立成立（审计 B-10）；可得的每项度量都不得增加，且至少有一项实际比过。
     """
     if not structural:
         return False, "目标有新合约、加仓、反手或拆保护翼，或没有任何腿在减"
+    if coverage_problem:
+        return False, coverage_problem
     notes: list[str] = []
     compared = 0
     if stress_cmp is not None:
@@ -359,6 +400,13 @@ def _projected_margin_allowed(
         logger.warning(f"警告: {message}")
         return True
 
+    # 审计 B-09：权益 / spot 非有限时比例与上限比较全为 False，会被读成「未超限」放行。
+    equity = finite_float(summary.get("equity"))
+    if equity is None or equity <= 0:
+        return _fail_closed(f"账户权益缺失、非有限或非正（{summary.get('equity')!r}），无法评估保证金与压力预算")
+    if spot is not None and finite_float(spot) is None:
+        return _fail_closed(f"spot 非有限（{spot!r}），无法评估压力损失")
+
     now_ts = pd.Timestamp.now(tz="UTC") if now is None else now
     spec = perp.spec or get_perp_spec(PERP_INSTRUMENT)
     risk = _target_risk(
@@ -382,20 +430,24 @@ def _projected_margin_allowed(
         quotes=quotes,
     )
     structural = bool(current) and _structurally_reduces(current or {}, target)
+    coverage_problem = _coverage_reduction_problem(cfg, current=current, target=target, spec=spec, now=now_ts)
     opt_tol = float(cfg.get("execution", {}).get("rebalance_threshold", 0.1))
     strategy_drift = _strategy_target_drift(strategy, target, option_tolerance=opt_tol)
 
     # 非空组合却返回 <=0：API 异常（rate-limit 截断 / simulated_positions 未识别 / 接口 bug），
     # 按「取不到」处理（审计 D5）——否则真实高 MM 组合越过上限被静默执行。
+    if not math.isfinite(risk.stress_btc) or risk.stress_btc < 0:
+        return _fail_closed(f"目标组合压力损失估算非法（{risk.stress_btc!r}）")
     target_has_positions = any(abs(float(v)) > 1e-9 for v in target.values())
     mm_problem: str | None = None
-    if risk.exchange_mm_btc is None:
-        mm_problem = "无法取得 Deribit 目标组合 projected maintenance margin"
+    if finite_float(risk.exchange_mm_btc) is None or risk.exchange_mm_btc < 0:
+        mm_problem = "无法取得有效的 Deribit 目标组合 projected maintenance margin（缺失、非有限或为负）"
     elif target_has_positions and risk.exchange_mm_btc <= 0:
         mm_problem = "目标组合非空但 projected MM<=0（疑似 API 异常）"
     if mm_problem is not None:
         reduces, detail = _reduction_verdict(
             structural=structural, stress_cmp=stress_cmp, target_mm=None, current_mm=None,
+            coverage_problem=coverage_problem,
         )
         if reduces:
             logger.warning(f"{mm_problem}；目标为纯降风险（{detail}），放行，仅告警")
@@ -410,6 +462,7 @@ def _projected_margin_allowed(
             stress_cmp=stress_cmp,
             target_mm=target_mm,
             current_mm=current_mm,
+            coverage_problem=coverage_problem,
         )
         if not reduces:
             logger.warning(
@@ -419,10 +472,9 @@ def _projected_margin_allowed(
             return False
 
     mc = margin_config_from_dict(cfg)
-    equity = float(summary["equity"])
 
     def _pct(value: float) -> float:
-        return value / equity if equity > 0 else float("inf")
+        return value / equity
 
     # P2-3：新增风险按 new_risk，与 size_short_leg 一致；不增加压力时按紧急线。
     # 不知道风险方向（无当前仓位或无 spot）时按新增风险处理；无 spot 时压力恒为 0，
@@ -454,6 +506,7 @@ def _projected_margin_allowed(
         current_mm = _current_exchange_mm(rebalancer, perp, current or {})
         reduces, detail = _reduction_verdict(
             structural=True, stress_cmp=stress_cmp, target_mm=target_mm, current_mm=current_mm,
+            coverage_problem=coverage_problem,
         )
         if reduces:
             log = logger.warning if current_mm is None else logger.info
