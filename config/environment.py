@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass
 from urllib.parse import urlsplit
 
 DEFAULT_MAINNET_HOST = "https://www.deribit.com"
+DEFAULT_TESTNET_HOST = "https://test.deribit.com"
+_TESTNET_HOSTNAMES = frozenset({"test.deribit.com"})
 _ACCOUNT_SALT = "crypto-options-trader:deribit-client-id:"
 
 
@@ -23,6 +25,23 @@ def normalize_host(host: str | None) -> str:
     raw = str(host or "").strip() or DEFAULT_MAINNET_HOST
     parts = urlsplit(raw if "://" in raw else f"https://{raw}")
     return f"{(parts.scheme or 'https').lower()}://{parts.netloc.lower()}"
+
+
+def is_testnet_host(host: str | None) -> bool:
+    """规范化后的主机名是否为 Deribit 测试网。"""
+    return (urlsplit(normalize_host(host)).hostname or "") in _TESTNET_HOSTNAMES
+
+
+def effective_deribit_host(host: str | None, *, testnet: bool = False) -> str:
+    """实际连接的 Deribit 主机（``live_environment`` 与 ``DeribitRest`` 共用，审计 N-02）。
+
+    ``testnet=True`` 时 DeribitRest 强制连接 ``DEFAULT_TESTNET_HOST``，此处同步归一，
+    防止 ``account.yaml`` 仅写 ``testnet: true``（沿用 default.yaml 的 www.deribit.com）
+    时把环境绑定与实盘 cache 打成 www.deribit.com，后续显式补写 test.deribit.com 时被锁死。
+    """
+    if testnet is True:
+        return DEFAULT_TESTNET_HOST
+    return normalize_host(host)
 
 
 def account_fingerprint(deribit_cfg: dict) -> str:
@@ -49,9 +68,16 @@ class LiveEnvironment:
 
 def live_environment(cfg: dict) -> LiveEnvironment:
     dcfg = cfg.get("deribit", {}) or {}
+    is_testnet = dcfg.get("testnet", False) is True
+    host = effective_deribit_host(dcfg.get("host"), testnet=is_testnet)
+    if not is_testnet and is_testnet_host(host):
+        raise ValueError(
+            f"deribit.testnet=false 与测试网主机 {host!r} 冲突："
+            "实际会连测试网但环境绑定与告警按主网处理，请将 deribit.testnet 设为 true 或改回正式主机"
+        )
     return LiveEnvironment(
-        network="testnet" if dcfg.get("testnet", False) is True else "mainnet",
-        host=normalize_host(dcfg.get("host")),
+        network="testnet" if is_testnet else "mainnet",
+        host=host,
         currency=str(dcfg.get("currency", "BTC")),
         account=account_fingerprint(dcfg),
     )

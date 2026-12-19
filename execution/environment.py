@@ -136,6 +136,8 @@ def check_live_environment(cfg: dict, *, bind: bool = False, state_path: Path | 
             "否则请改用独立的 CRYPTO_OPTIONS_OUTPUT_DIR"
         )
     if bind:
+        if not env.account:
+            raise LiveEnvironmentError("当前配置没有 API key，无法确定账户指纹，拒绝绑定")
         path = _write_marker(env, state_path)
         logger.info("输出目录已绑定环境 %s（%s）", env.describe(), path)
     return env
