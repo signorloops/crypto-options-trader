@@ -8,6 +8,7 @@ from typing import Any
 
 from models.option_math import (
     coerce_utc,
+    expiry_date,
     expiry_timestamp_utc,
     hours_to_expiry,
     normalize_expiry_or_none,
@@ -99,8 +100,8 @@ class OptionQuote:
 
     @property
     def dte(self) -> int:
-        exp = datetime.strptime(self.expiry_str, "%Y%m%d").date()
-        today = (self.timestamp or datetime.utcnow()).date()
+        exp = expiry_date(self.expiry_str)
+        today = coerce_utc(self.timestamp or datetime.now(UTC)).date()
         return max((exp - today).days, 0)
 
 

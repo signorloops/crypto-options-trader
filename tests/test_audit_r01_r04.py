@@ -225,5 +225,60 @@ class TestR02RejectedCommandsPreserveBindOnlyLock(unittest.TestCase):
         self.assertTrue(live_history_exists())
 
 
+class TestR03OptionQuoteDteUtc(unittest.TestCase):
+    def test_option_quote_dte_converts_non_utc_timestamp_to_utc_date(self) -> None:
+        from datetime import UTC, datetime, timedelta, timezone
+
+        from models.symbols import OptionQuote
+
+        tz_plus8 = timezone(timedelta(hours=8))
+        tz_minus5 = timezone(timedelta(hours=-5))
+
+        # +08:00 跨 UTC 零点：2026-12-16 00:30+08:00 == 2026-12-15 16:30 UTC → 距 2026-12-19 应为 4 天
+        q_plus8 = OptionQuote(
+            raw_symbol="BTC-19DEC26-90000-P",
+            underlying="BTC",
+            expiry_str="20261219",
+            strike=90_000.0,
+            option_type="P",
+            timestamp=datetime(2026, 12, 16, 0, 30, tzinfo=tz_plus8),
+        )
+        self.assertEqual(q_plus8.dte, 4)
+
+        # -05:00 跨 UTC 零点：2026-12-15 22:00-05:00 == 2026-12-16 03:00 UTC → 距 2026-12-19 应为 3 天
+        q_minus5 = OptionQuote(
+            raw_symbol="BTC-19DEC26-90000-P",
+            underlying="BTC",
+            expiry_str="20261219",
+            strike=90_000.0,
+            option_type="P",
+            timestamp=datetime(2026, 12, 15, 22, 0, tzinfo=tz_minus5),
+        )
+        self.assertEqual(q_minus5.dte, 3)
+
+        # 支持未归一化的 Deribit expiry_str 与 naive UTC timestamp
+        q_unnorm = OptionQuote(
+            raw_symbol="BTC-19DEC26-90000-P",
+            underlying="BTC",
+            expiry_str="19DEC26",
+            strike=90_000.0,
+            option_type="P",
+            timestamp=datetime(2026, 12, 15, 16, 30),
+        )
+        self.assertEqual(q_unnorm.dte, 4)
+
+        # timestamp=None 时使用 UTC 当前日期，返回非负整数
+        q_now = OptionQuote(
+            raw_symbol="BTC-19DEC99-90000-P",
+            underlying="BTC",
+            expiry_str="20991219",
+            strike=90_000.0,
+            option_type="P",
+            timestamp=None,
+        )
+        expected_now_dte = (datetime(2099, 12, 19, tzinfo=UTC).date() - datetime.now(UTC).date()).days
+        self.assertEqual(q_now.dte, expected_now_dte)
+
+
 if __name__ == "__main__":
     unittest.main()
