@@ -362,13 +362,14 @@ def _bundle_payloads(bundle: HistoricalMarketBundle) -> dict[str, bytes]:
 
 def _manifest_payload(bundle: HistoricalMarketBundle, files: dict[str, str]) -> bytes:
     manifest = {
+        # 版本前置，截断的新版清单不能被重建流程误认作无版本旧包。
+        "bundle_format": BUNDLE_FORMAT,
         "source": bundle.source,
         **{k: v for k, v in bundle.metadata.items() if k not in _COMPUTED_MANIFEST_KEYS},
         "n_days": len(bundle.underlying_close),
         "n_snapshots": len(bundle.snapshots),
         "has_funding_8h": "funding_8h.csv" in files,
         "has_delivery_prices": "delivery_prices.csv" in files,
-        "bundle_format": BUNDLE_FORMAT,
         "files": dict(files),
     }
     return yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False).encode("utf-8")
