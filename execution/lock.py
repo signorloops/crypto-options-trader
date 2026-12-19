@@ -8,10 +8,12 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TextIO
 
 from config.paths import LIVE_LOCK_PATH
 
 LOCK_TAG_BIND_ONLY = "bind-environment"
+_HELD_LOCK_FILES: dict[Path, TextIO] = {}
 
 
 @contextmanager
@@ -47,10 +49,32 @@ def live_execution_lock(
         else:
             lock_file.write(f"{os.getpid()} {LOCK_TAG_BIND_ONLY}")
         lock_file.flush()
+        resolved = path.resolve()
+        _HELD_LOCK_FILES[resolved] = lock_file
         try:
             yield
         finally:
+            _HELD_LOCK_FILES.pop(resolved, None)
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def mark_live_lock_history(path: Path | None = None) -> bool:
+    """将当前进程持有的目录锁晋升为「已运行过实盘」（移除 bind-environment 标签，审计 R-02）。
+
+    通过已持锁句柄原地改写，不 unlink、不重开句柄，保持 flock 与 inode 不变；
+    若当前进程未持有该锁则不操作并返回 False。
+    """
+    import config.paths as _paths
+
+    target = (_paths.LIVE_LOCK_PATH if path is None else Path(path)).resolve()
+    lock_file = _HELD_LOCK_FILES.get(target)
+    if lock_file is None:
+        return False
+    lock_file.seek(0)
+    lock_file.truncate()
+    lock_file.write(str(os.getpid()))
+    lock_file.flush()
+    return True
 
 
 def live_execution_lock_age(path: Path = LIVE_LOCK_PATH) -> float | None:

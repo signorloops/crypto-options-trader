@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import copy
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
+import config.paths as paths
 from config.loader import load_strategy_config
 
 KEY_A = "fictional-client-id-rfix-A"
@@ -135,6 +137,92 @@ class TestR01MonitorAndWebhookSanitization(unittest.TestCase):
         for secret in (secret_key, secret_tok, hook_path_secret, feishu_secret):
             self.assertNotIn(secret, combined, f"巡检日志与外发告警不应泄露 {secret}")
         self.assertIn("全账户仓位核对失败", combined)
+
+
+def _run_cli(cfg: dict, *argv: str, mock_handlers: bool = True) -> tuple[int, dict]:
+    from run_trade.cli import main
+
+    with ExitStack() as stack:
+        stack.enter_context(patch("sys.argv", ["cot", *argv]))
+        stack.enter_context(patch("run_trade.cli.ensure_output_dirs"))
+        stack.enter_context(patch("run_trade.cli.log_setup"))
+        stack.enter_context(patch("run_trade.cli.load_config", return_value=cfg))
+        stack.enter_context(patch("run_trade.cli.legacy_config_drift", return_value=[]))
+        stack.enter_context(patch("run_trade.cli.confirm_mainnet", return_value=True))
+        mocks: dict = {}
+        if mock_handlers:
+            mocks = {
+                name: stack.enter_context(patch(f"run_trade.cli.{name}", return_value=0))
+                for name in ("run_strategy", "adopt_live_state", "show_status", "show_account")
+            }
+        return main(), mocks
+
+
+class TestR02RejectedCommandsPreserveBindOnlyLock(unittest.TestCase):
+    def test_rejected_execute_and_adopt_do_not_flip_live_history(self) -> None:
+        import pandas as pd
+
+        from run_trade.monitor import live_history_exists
+
+        cfg_a = _base_cfg(api_key=KEY_A)
+        cfg_b = _base_cfg(api_key=KEY_B)
+        cfg_empty = _base_cfg(api_key="")
+
+        # 1. 全新目录预绑定账户 A：锁文件存在但 live_history_exists() 为 False
+        rc, _ = _run_cli(cfg_a, "--bind-environment")
+        self.assertEqual(rc, 0)
+        self.assertTrue(paths.LIVE_LOCK_PATH.exists())
+        self.assertFalse(live_history_exists())
+
+        # 2. 账户不匹配 / 空 API key 的被拒 --execute / --adopt-state 不得改写预绑定锁标签
+        for bad_cfg, flag in (
+            (cfg_b, "--execute"),
+            (cfg_b, "--adopt-state"),
+            (cfg_empty, "--execute"),
+            (cfg_empty, "--adopt-state"),
+        ):
+            with self.subTest(flag=flag, api_key=bad_cfg["deribit"]["api_key"]):
+                rc, mocks = _run_cli(bad_cfg, flag)
+                self.assertEqual(rc, 1)
+                self.assertFalse(live_history_exists(), f"被环境核对拒绝的 {flag} 不应改写目录锁历史")
+                mocks["run_strategy"].assert_not_called()
+                mocks["adopt_live_state"].assert_not_called()
+
+        # 3. 环境通过但 _prepare_live_context 或 decision_time_check 拒绝的 --execute 也不得改写锁历史
+        with patch("run_trade.executor._prepare_live_context", side_effect=RuntimeError("auth failed")):
+            rc, _ = _run_cli(cfg_a, "--execute", mock_handlers=False)
+        self.assertEqual(rc, 1)
+        self.assertFalse(live_history_exists(), "前置检查失败的 --execute 不应翻转 live_history_exists")
+
+        fake_cache = {
+            "underlying_close": pd.DataFrame(
+                {"BTC": [90_000.0]}, index=pd.DatetimeIndex([pd.Timestamp("2026-12-19")])
+            )
+        }
+        with (
+            patch("run_trade.executor._prepare_live_context", return_value=(object(), object(), {"equity": 1.0}, {})),
+            patch("run_trade.executor.run_step1", return_value=fake_cache),
+            patch("run_trade.executor.decision_time_check", return_value="早于决策时刻 09:00 UTC"),
+        ):
+            rc, _ = _run_cli(cfg_a, "--execute", mock_handlers=False)
+        self.assertEqual(rc, 1)
+        self.assertFalse(live_history_exists(), "早于决策时刻被拒的 --execute 不应翻转 live_history_exists")
+
+        # 4. 通过前置检查进入策略决策后，目录锁才晋升为实盘历史
+        with (
+            patch("run_trade.executor._prepare_live_context", return_value=(object(), object(), {"equity": 1.0}, {})),
+            patch("run_trade.executor.run_step1", return_value=fake_cache),
+            patch("run_trade.executor.decision_time_check", return_value=""),
+            patch("run_trade.executor._resolve_strategy_target", side_effect=RuntimeError("downstream error")),
+        ):
+            rc, _ = _run_cli(cfg_a, "--execute", mock_handlers=False)
+        self.assertEqual(rc, 1)
+        self.assertTrue(live_history_exists(), "通过前置检查进入策略决策后应记录实盘历史")
+
+        # 5. 已有实盘历史后再遇到被拒命令，不得退回未运行状态
+        rc, _ = _run_cli(cfg_b, "--execute")
+        self.assertEqual(rc, 1)
+        self.assertTrue(live_history_exists())
 
 
 if __name__ == "__main__":
