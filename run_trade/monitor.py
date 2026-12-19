@@ -412,7 +412,7 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     for line in report.info:
         logger.info(f"[monitor] {line}")
     for line in report.alerts:
-        logger.error(f"[monitor][ALERT] {line}")
+        logger.error(f"[monitor][ALERT] 风险告警: {line}")
     if report.alerts:
         send_monitor_alert(cfg, report, now=now)
     else:

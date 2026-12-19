@@ -36,26 +36,46 @@ _SECRET_CFG_KEYS = (
 )
 
 
+def _prepare_webhook_url(url: str) -> str:
+    """只规范化 URL，不发送请求。"""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("invalid webhook URL")
+    prepared = requests.PreparedRequest()
+    prepared.prepare_url(url, None)
+    return prepared.url
+
+
+def _masked_host(prepared: str) -> str:
+    parsed = urlsplit(prepared)
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{parsed.hostname}{port}/***"
+
+
 def mask_webhook_url(url: str) -> str:
-    """脱敏 webhook URL：只保留 scheme + host，绝不把 token / hook id 打进日志。"""
-    parsed = urlparse(url)
-    if parsed.scheme and parsed.hostname:
-        port = f":{parsed.port}" if parsed.port else ""
-        return f"{parsed.scheme}://{parsed.hostname}{port}/***"
-    return "<redacted-webhook-url>"
+    """脱敏 webhook URL，解析失败时不回显任何部分。"""
+    try:
+        return _masked_host(_prepare_webhook_url(url.strip()))
+    except Exception:
+        return "<redacted-webhook-url>"
 
 
 def redact_webhook_url(text: str, url: str, *, replacement: str | None = None) -> str:
-    """抹除文本中的完整 webhook URL 及 urllib3 连接异常里的相对路径 / query / 密码（审计 R-01）。"""
+    """URL 解析或脱敏失败时隐藏整段自由文本，避免打断巡检或泄密。"""
     stripped = url.strip()
     if not stripped:
         return text
-    full_repl = mask_webhook_url(stripped) if replacement is None else replacement
-    # 仅构造 URL，不发送请求。requests 会规范化转义、空格和非 ASCII 字符。
-    prepared = requests.PreparedRequest()
-    prepared.prepare_url(stripped, None)
+    try:
+        prepared = _prepare_webhook_url(stripped)
+        full_repl = _masked_host(prepared) if replacement is None else replacement
+        return _redact_targets(text, stripped, prepared, full_repl)
+    except Exception:
+        return "webhook URL 异常，详情已隐藏"
+
+
+def _redact_targets(text: str, stripped: str, prepared: str, full_repl: str) -> str:
     replacements = {}
-    for variant in (stripped, prepared.url):
+    for variant in (stripped, prepared):
         replacements[variant] = full_repl
         parts = urlsplit(variant)
         if parts.password:
@@ -227,19 +247,21 @@ def send_monitor_alert(
     if not url:
         return False
 
-    configured_fmt = str(section_default("monitor", "webhook_format", mcfg) or "auto")
-    timeout = float(section_default("monitor", "webhook_timeout_seconds", mcfg))
-    chat_id = str(section_default("monitor", "telegram_chat_id", mcfg) or "")
-    feishu_secret = str(section_default("monitor", "feishu_secret", mcfg) or "")
-
-    fmt = detect_webhook_format(url, configured_fmt)
-    is_testnet = bool(cfg.get("deribit", {}).get("testnet", False))
-    env_label = "TESTNET" if is_testnet else "MAINNET"
-    title, text = format_monitor_alert_text(report, env_label=env_label, now=now)
-    masked = mask_webhook_url(url)
-    sender = post or requests.post
-
+    masked = "<redacted-webhook-url>"
+    fmt = "unknown"
     try:
+        masked = _masked_host(_prepare_webhook_url(url))
+        configured_fmt = str(section_default("monitor", "webhook_format", mcfg) or "auto")
+        timeout = float(section_default("monitor", "webhook_timeout_seconds", mcfg))
+        chat_id = str(section_default("monitor", "telegram_chat_id", mcfg) or "")
+        feishu_secret = str(section_default("monitor", "feishu_secret", mcfg) or "")
+
+        fmt = detect_webhook_format(url, configured_fmt)
+        is_testnet = bool(cfg.get("deribit", {}).get("testnet", False))
+        env_label = "TESTNET" if is_testnet else "MAINNET"
+        title, text = format_monitor_alert_text(report, env_label=env_label, now=now)
+        sender = post or requests.post
+
         payload = build_webhook_payload(
             fmt,
             title=title,
