@@ -13,7 +13,7 @@ import logging
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlparse, urlsplit
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import pandas as pd
 import requests
@@ -51,23 +51,31 @@ def redact_webhook_url(text: str, url: str, *, replacement: str | None = None) -
     if not stripped:
         return text
     full_repl = mask_webhook_url(stripped) if replacement is None else replacement
-    if url != stripped and len(url) >= 4:
-        text = text.replace(url, full_repl)
-    if len(stripped) >= 4:
-        text = text.replace(stripped, full_repl)
-    parts = urlsplit(stripped)
-    if parts.password:
-        text = text.replace(f":{parts.password}@", ":***@")
-        if len(parts.password) >= 4:
-            text = text.replace(parts.password, "***")
-    if parts.path and parts.query:
-        text = text.replace(f"{parts.path}?{parts.query}", "/***")
-    if parts.path and parts.path != "/" and len(parts.path) >= 4:
-        text = text.replace(parts.path, "/***")
-    if parts.query:
-        text = text.replace(f"?{parts.query}", "?***")
-        if len(parts.query) >= 4:
-            text = text.replace(parts.query, "***")
+    # 仅构造 URL，不发送请求。requests 会规范化转义、空格和非 ASCII 字符。
+    prepared = requests.PreparedRequest()
+    prepared.prepare_url(stripped, None)
+    replacements = {}
+    for variant in (stripped, prepared.url):
+        replacements[variant] = full_repl
+        parts = urlsplit(variant)
+        if parts.password:
+            replacements[f":{parts.password}@"] = ":***@"
+            replacements[parts.password] = "***"
+        if parts.query:
+            replacements[f"{parts.path or '/'}?{parts.query}"] = "/***"
+            replacements[f"?{parts.query}"] = "?***"
+            replacements[parts.query] = "***"
+        if parts.path and parts.path != "/":
+            replacements[parts.path] = "/***"
+        # 异常有时仅包含某个 path 段或查询参数值。
+        components = parts.path.split("/") + [pair.partition("=")[2] for pair in parts.query.split("&")]
+        for component in components:
+            for value in (component, unquote(component)):
+                if len(value) >= 4:
+                    replacements.setdefault(value, "***")
+    # 先处理长串，避免原始路径先命中，破坏对完整规范化目标的匹配。
+    for value in sorted(replacements, key=len, reverse=True):
+        text = text.replace(value, replacements[value])
     return text
 
 
@@ -248,12 +256,8 @@ def send_monitor_alert(
         resp.raise_for_status()
         _check_channel_response(fmt, resp)
     except Exception as exc:
-        safe_err = sanitize_monitor_text(cfg, str(exc), webhook_replacement=masked)
-        safe_err = redact_webhook_url(safe_err, url, replacement=masked)
-        for secret in (feishu_secret, feishu_secret.strip(), chat_id, chat_id.strip()):
-            if len(secret) >= 4:
-                safe_err = safe_err.replace(secret, "***")
-        logger.error(f"[monitor] webhook 告警发送失败 ({masked}, format={fmt}): {safe_err}")
+        # 连接异常、服务端响应均可能带有任意形式的凭据，禁止记录异常正文。
+        logger.error("[monitor] webhook 告警发送失败 (%s, format=%s): %s", masked, fmt, type(exc).__name__)
         return False
 
     logger.info(f"[monitor] 告警已发送至 webhook ({masked}, format={fmt})")
