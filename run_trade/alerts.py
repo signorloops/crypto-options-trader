@@ -107,6 +107,7 @@ def sanitize_monitor_text(
     webhook_replacement: str = "***",
 ) -> str:
     """抹除文本中的配置凭据 / webhook（含相对路径与查询串）/ 通知标识原文（审计 B-16 / N-08 / R-01）。"""
+    secrets = set()
     for section, key in _SECRET_CFG_KEYS:
         value = (cfg.get(section) or {}).get(key) if isinstance(cfg.get(section), dict) else None
         if not isinstance(value, str):
@@ -114,11 +115,11 @@ def sanitize_monitor_text(
         if (section, key) == ("monitor", "webhook_url"):
             text = redact_webhook_url(text, value, replacement=webhook_replacement)
             continue
-        stripped = value.strip()
-        if len(value) >= 4:
-            text = text.replace(value, "***")
-        if stripped != value and len(stripped) >= 4:
-            text = text.replace(stripped, "***")
+        if value.strip():
+            secrets.update((value, value.strip()))
+    # 短密钥也可能被异常回显。先处理 URL 和长值，避免短值破坏后续匹配。
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "***")
     if limit is not None and len(text) > limit:
         return text[:limit] + "…"
     return text

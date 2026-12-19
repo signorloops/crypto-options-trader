@@ -121,3 +121,18 @@ def test_fresh_and_rejected_lock_remain_bind_only():
         assert mark_live_lock_history(path)
         assert live_history_exists()
     assert live_history_exists()
+
+
+def test_short_secret_not_echoed_in_send_failure(caplog):
+    cfg = {"monitor": {"webhook_url": "https://hooks.invalid/notify", "feishu_secret": "xyz"}}
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("echo=xyz")
+
+    assert not send_monitor_alert(cfg, MonitorReport(alerts=["risk"]), now=NOW, post=fail)
+    assert "xyz" not in caplog.text
+
+
+def test_short_secrets_in_monitor_errors():
+    cfg = {"deribit": {"api_key": "ab", "api_secret": "q"}, "monitor": {"feishu_secret": " xyz "}}
+    assert sanitize_monitor_text(cfg, "risk ab/q/xyz") == "risk ***/***/***"
