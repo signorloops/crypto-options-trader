@@ -4,6 +4,7 @@
 # 绝不触碰私有/下单接口、output/live/ 或 output/testnet/。
 #   COT_ARCHIVE_RETRIES      同日重试次数（默认 2，0 = 不重试）
 #   COT_ARCHIVE_RETRY_DELAY  重试前等待秒数（默认 900，给维护窗口留时间）
+# 归档进程退出码 3 = 聚合包损坏或混源（审计 B-20）：不重试，日志给出 --rebuild-from-daily 修复命令。
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -45,6 +46,11 @@ while :; do
     rc=$?
   fi
   log "归档 attempt $attempt 失败 (exit=$rc)" >&2
+  if (( rc == 3 )); then
+    # 审计 B-20：聚合包半写/损坏或与本次来源不一致，同日重试无效；需人工处理
+    log "归档目录完整性/来源校验失败，停止重试；修复：$PYTHON_BIN scripts/archive_deribit_snapshot.py --archive-dir \"$ARCHIVE_DIR\" --rebuild-from-daily" >&2
+    break
+  fi
   if (( attempt > 10#$RETRIES )); then
     break
   fi

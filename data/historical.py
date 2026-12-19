@@ -9,16 +9,29 @@
                               # 日 K 收盘价（当日 24:00 = 决策后 15 小时，前视）
       funding_8h.csv          # date, rate_8h
       delivery_prices.csv     # date, price  （按到期日指数交割价）
-      snapshots.parquet       # list[OptionChainSnapshot]（P2-26 从 pickle 迁入）
+      snapshots.pkl           # pickle 序列化的 list[OptionChainSnapshot]
 
 也可用 ``save_bundle`` / ``load_bundle`` 与 step1 cache 互转。
+
+写入完整性（审计 B-20）：``save_bundle`` 先把整代文件写进 ``.bundle-staging/`` 并校验，
+再原子写提交标记 ``.bundle-commit.json``，最后逐个原子替换到包目录（manifest 最后），
+完成后删除标记与暂存目录。中途中断时：标记之前 → 包目录仍是完整旧版；标记之后 →
+``load_bundle`` 只读地从暂存目录读出完整新版，下一次 ``save_bundle`` / ``recover_bundle``
+前滚完成。manifest 记录各数据文件 sha256（``files``），加载时校验，混用/半写即拒绝。
+未列入 manifest 的 funding / delivery CSV 视为保存后手工放入的文件照常加载（告警）；
+重新导出时空的辅助数据会删除旧 CSV，不再残留。
 Deribit 公开 API 通常给不出完整历史期权链；正式 research 用本目录接入
 Tardis/自建落盘，再用 ``data.source: historical`` 加载。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import pickle
+import shutil
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -26,7 +39,10 @@ from typing import Any
 import pandas as pd
 import yaml
 
+from io_durability import _fsync_parent_dir, atomic_replace, durable_fsync
 from models.symbols import OptionChainSnapshot
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -308,73 +324,232 @@ def _normalize_series(series: pd.Series) -> pd.Series:
     return out.astype(float)
 
 
-def save_bundle(bundle: HistoricalMarketBundle, path: Path | str) -> Path:
-    root = Path(path)
-    root.mkdir(parents=True, exist_ok=True)
-    bundle.underlying_close.to_csv(root / "underlying_close.csv")
+BUNDLE_FORMAT = 2
+CORE_FILES = ("underlying_close.csv", "snapshots.pkl")
+AUX_FILES = ("funding_8h.csv", "delivery_prices.csv")
+MANIFEST_FILE = "manifest.yaml"
+STAGING_DIR = ".bundle-staging"
+COMMIT_MARKER = ".bundle-commit.json"
+# manifest 中由 save_bundle 计算的键：加载时剥离，避免重存时旧值覆盖新计算值
+_COMPUTED_MANIFEST_KEYS = ("source", "n_days", "n_snapshots", "has_funding_8h", "has_delivery_prices", "bundle_format", "files")
+
+
+class BundleIntegrityError(RuntimeError):
+    """数据包文件缺失、半写、校验和不符或与暂存代不一致（审计 B-20）。"""
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _bundle_payloads(bundle: HistoricalMarketBundle) -> dict[str, bytes]:
+    """数据文件内容（不含 manifest）；空的 funding / delivery 不产出文件。"""
+    payloads = {
+        "underlying_close.csv": bundle.underlying_close.to_csv().encode("utf-8"),
+        "snapshots.pkl": pickle.dumps(bundle.snapshots),
+    }
     funding = _normalize_series(bundle.funding_8h) if not bundle.funding_8h.empty else pd.Series(dtype=float)
     if not funding.empty:
-        funding.to_frame("rate_8h").to_csv(root / "funding_8h.csv")
+        payloads["funding_8h.csv"] = funding.to_frame("rate_8h").to_csv().encode("utf-8")
     delivery = _normalize_series(bundle.delivery_prices) if not bundle.delivery_prices.empty else pd.Series(dtype=float)
     if not delivery.empty:
-        delivery.to_frame("price").to_csv(root / "delivery_prices.csv")
-    with open(root / "snapshots.pkl", "wb") as fh:
-        pickle.dump(bundle.snapshots, fh)
+        payloads["delivery_prices.csv"] = delivery.to_frame("price").to_csv().encode("utf-8")
+    return payloads
+
+
+def _manifest_payload(bundle: HistoricalMarketBundle, files: dict[str, str]) -> bytes:
     manifest = {
         "source": bundle.source,
+        **{k: v for k, v in bundle.metadata.items() if k not in _COMPUTED_MANIFEST_KEYS},
         "n_days": len(bundle.underlying_close),
         "n_snapshots": len(bundle.snapshots),
-        "has_funding_8h": not funding.empty,
-        "has_delivery_prices": not delivery.empty,
-        **bundle.metadata,
+        "has_funding_8h": "funding_8h.csv" in files,
+        "has_delivery_prices": "delivery_prices.csv" in files,
+        "bundle_format": BUNDLE_FORMAT,
+        "files": dict(files),
     }
-    with open(root / "manifest.yaml", "w", encoding="utf-8") as fh:
-        yaml.safe_dump(manifest, fh, allow_unicode=True, sort_keys=False)
+    return yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False).encode("utf-8")
+
+
+def _write_durable(path: Path, data: bytes) -> None:
+    with open(path, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        durable_fsync(fh.fileno())
+
+
+def _read_commit_marker(root: Path) -> dict | None:
+    marker_path = root / COMMIT_MARKER
+    if not marker_path.exists():
+        return None
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        if not isinstance(marker, dict) or not isinstance(marker.get("files"), dict):
+            raise ValueError("缺少 files")
+        return marker
+    except (OSError, ValueError) as exc:
+        raise BundleIntegrityError(f"{marker_path} 无法解析（{exc}）：数据包处于未知写入状态，请从源头重建") from exc
+
+
+def _verify_staged(root: Path, marker: dict) -> Path:
+    """提交标记所指的暂存代必须逐文件存在且校验和一致。"""
+    staging = root / STAGING_DIR
+    for name, digest in marker["files"].items():
+        path = staging / name
+        if not path.exists() or _sha256(path.read_bytes()) != digest:
+            raise BundleIntegrityError(
+                f"{root}: 提交标记存在但暂存文件 {name} 缺失或校验和不符，无法前滚；请从源头重建数据包"
+            )
+    return staging
+
+
+def recover_bundle(path: Path | str) -> bool:
+    """前滚上一次中断的 save_bundle（写方调用；读方 load_bundle 只读不改）。返回是否做了前滚。
+
+    - 有提交标记：校验暂存代后逐个原子替换到包目录（manifest 最后），删除陈旧辅助文件、标记与暂存目录；
+    - 只有暂存目录、无标记：上次写入在提交前中断，包目录仍是旧版——丢弃暂存目录。
+    """
+    root = Path(path)
+    marker = _read_commit_marker(root)
+    staging = root / STAGING_DIR
+    if marker is None:
+        if staging.exists():
+            logger.warning("%s: 发现未提交的暂存目录（上次写入在提交前中断），丢弃", root)
+            shutil.rmtree(staging)
+        return False
+    _verify_staged(root, marker)
+    order = [n for n in marker["files"] if n != MANIFEST_FILE] + ([MANIFEST_FILE] if MANIFEST_FILE in marker["files"] else [])
+    for name in order:
+        data = (staging / name).read_bytes()
+        atomic_replace(root / name, lambda fh, data=data: fh.write(data), rotate_backup=False)
+    for name in marker.get("remove", []):
+        (root / name).unlink(missing_ok=True)
+    _fsync_parent_dir(root / MANIFEST_FILE)
+    (root / COMMIT_MARKER).unlink()
+    _fsync_parent_dir(root / COMMIT_MARKER)
+    shutil.rmtree(staging, ignore_errors=True)
+    return True
+
+
+def save_bundle(bundle: HistoricalMarketBundle, path: Path | str) -> Path:
+    """分代写入（审计 B-20）：暂存整代 → 校验 → 原子写提交标记 → 逐文件原子切换 → 清理。"""
+    root = Path(path)
+    root.mkdir(parents=True, exist_ok=True)
+    recover_bundle(root)  # 先完成上一次被中断的写入，避免新旧两代交叉
+
+    payloads = _bundle_payloads(bundle)
+    files = {name: _sha256(data) for name, data in payloads.items()}
+    payloads[MANIFEST_FILE] = _manifest_payload(bundle, files)
+
+    staging = root / STAGING_DIR
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir()
+    for name, data in payloads.items():
+        _write_durable(staging / name, data)
+    _fsync_parent_dir(staging / MANIFEST_FILE)
+    _load_bundle_dir(staging, staging)  # 暂存代必须能完整读回（含校验和）
+
+    marker = {
+        "generation": uuid.uuid4().hex,
+        "files": {name: _sha256(data) for name, data in payloads.items()},
+        # 本代没有的辅助文件：切换时删除，防止重导空 funding / delivery 时读到旧 CSV
+        "remove": [name for name in AUX_FILES if name not in payloads],
+    }
+    atomic_replace(root / COMMIT_MARKER, lambda fh: fh.write(json.dumps(marker).encode("utf-8")), rotate_backup=False)
+    recover_bundle(root)
     return root
 
 
-def load_bundle(path: Path | str) -> HistoricalMarketBundle:
-    root = Path(path)
-    if not root.exists():
-        raise FileNotFoundError(f"历史数据包不存在: {root}")
-
-    close = pd.read_csv(root / "underlying_close.csv", index_col=0, parse_dates=True)
+def _read_close(path: Path) -> pd.DataFrame:
+    close = pd.read_csv(path, index_col=0, parse_dates=True)
     close.index = pd.DatetimeIndex(close.index).tz_localize(None).normalize()
+    return close
 
-    with open(root / "snapshots.pkl", "rb") as fh:
-        snapshots = pickle.load(fh)
+
+def read_series_csv(path: Path, preferred: str) -> pd.Series:
+    frame = pd.read_csv(path, index_col=0, parse_dates=True)
+    col = preferred if preferred in frame.columns else frame.columns[0]
+    return _normalize_series(frame[col])
+
+
+def _load_bundle_dir(root: Path, data_dir: Path) -> HistoricalMarketBundle:
+    """从 data_dir 读一代数据（root 仅用于报错信息）；format 2 校验 manifest 中的 sha256。"""
+    metadata: dict[str, Any] = {}
+    manifest_path = data_dir / MANIFEST_FILE
+    if manifest_path.exists():
+        try:
+            with open(manifest_path, encoding="utf-8") as fh:
+                metadata = yaml.safe_load(fh) or {}
+        except yaml.YAMLError as exc:
+            raise BundleIntegrityError(f"{root}/{MANIFEST_FILE} 无法解析: {exc}") from exc
+    files = metadata.get("files") if isinstance(metadata.get("files"), dict) else None
+
+    missing = [name for name in CORE_FILES if not (data_dir / name).exists()]
+    if missing:
+        raise BundleIntegrityError(f"{root}: 数据包核心文件缺失 {missing}（半写或被删）；归档目录可用 --rebuild-from-daily 重建")
+    if files is not None:
+        for name, digest in files.items():
+            path = data_dir / name
+            if not path.exists():
+                raise BundleIntegrityError(f"{root}: manifest 列出的 {name} 不存在（半写或被删）")
+            if _sha256(path.read_bytes()) != digest:
+                raise BundleIntegrityError(
+                    f"{root}: {name} 校验和与 manifest 不符（中途写坏或与其他数据包混用）；"
+                    "如属有意替换，请用 save_bundle 重新导出整包"
+                )
+
+    try:
+        close = _read_close(data_dir / "underlying_close.csv")
+        with open(data_dir / "snapshots.pkl", "rb") as fh:
+            snapshots = pickle.load(fh)
+    except (OSError, ValueError, EOFError, pickle.UnpicklingError, AttributeError, ImportError, IndexError) as exc:
+        raise BundleIntegrityError(f"{root}: 核心文件无法读取（{type(exc).__name__}: {exc}）；归档目录可用 --rebuild-from-daily 重建") from exc
     if not isinstance(snapshots, list):
         raise TypeError(f"{root}/snapshots.pkl 必须是 OptionChainSnapshot 列表")
 
-    funding = pd.Series(dtype=float)
-    funding_path = root / "funding_8h.csv"
-    if funding_path.exists():
-        frame = pd.read_csv(funding_path, index_col=0, parse_dates=True)
-        col = "rate_8h" if "rate_8h" in frame.columns else frame.columns[0]
-        funding = _normalize_series(frame[col])
+    aux: dict[str, pd.Series] = {}
+    for name, col in (("funding_8h.csv", "rate_8h"), ("delivery_prices.csv", "price")):
+        path = data_dir / name
+        if not path.exists():
+            aux[name] = pd.Series(dtype=float)
+            continue
+        if files is not None and name not in files:
+            logger.warning("%s: %s 不在 manifest 校验清单内（保存后手工放入），照常加载", root, name)
+        aux[name] = read_series_csv(path, col)
 
-    delivery = pd.Series(dtype=float)
-    delivery_path = root / "delivery_prices.csv"
-    if delivery_path.exists():
-        frame = pd.read_csv(delivery_path, index_col=0, parse_dates=True)
-        col = "price" if "price" in frame.columns else frame.columns[0]
-        delivery = _normalize_series(frame[col])
-
-    metadata: dict[str, Any] = {}
-    manifest_path = root / "manifest.yaml"
-    if manifest_path.exists():
-        with open(manifest_path, encoding="utf-8") as fh:
-            metadata = yaml.safe_load(fh) or {}
+    for key in _COMPUTED_MANIFEST_KEYS:
+        if key != "source":
+            metadata.pop(key, None)
     source = str(metadata.pop("source", "historical"))
 
     return HistoricalMarketBundle(
         underlying_close=close,
         snapshots=snapshots,
-        funding_8h=funding,
-        delivery_prices=delivery,
+        funding_8h=aux["funding_8h.csv"],
+        delivery_prices=aux["delivery_prices.csv"],
         source=source,
         metadata=metadata,
     )
+
+
+def load_bundle(path: Path | str) -> HistoricalMarketBundle:
+    """读数据包（只读，不做前滚）。存在提交标记时读暂存目录里已校验的完整新一代。"""
+    root = Path(path)
+    if not root.exists():
+        raise FileNotFoundError(f"历史数据包不存在: {root}")
+    marker = _read_commit_marker(root)
+    if marker is not None:
+        logger.warning("%s: 上次写入未完成切换，读取暂存目录中的完整新一代（下次写入时前滚）", root)
+        return _load_bundle_dir(root, _verify_staged(root, marker))
+    return _load_bundle_dir(root, root)
+
+
+def bundle_exists(path: Path | str) -> bool:
+    """目录里是否已有（哪怕不完整的）数据包痕迹——写方据此拒绝把残包当空目录初始化。"""
+    root = Path(path)
+    names = (*CORE_FILES, *AUX_FILES, MANIFEST_FILE, COMMIT_MARKER, STAGING_DIR)
+    return any((root / name).exists() for name in names)
 
 
 def bundle_from_cache(

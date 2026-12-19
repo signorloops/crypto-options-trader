@@ -9,13 +9,17 @@
 - **格式对齐**：直接复用 ``deribit/option_chain.py::fetch_deribit_option_chain`` 与
   ``data/historical.py::save_bundle``，产出目录可直接被 ``data.source: historical``
   与 ``run_walk_forward.py --bundle`` 加载。
-- **幂等增量**：每日落盘独立快照 ``daily/YYYY-MM-DD.pkl``，并合并更新顶层
-  ``HistoricalMarketBundle``；同日重跑覆盖当日快照而不重复。
+- **幂等增量**：每日落盘独立快照 ``daily/YYYY-MM-DD.pkl``（及同名 ``.json`` 记录抓取时刻与
+  spot），并合并更新顶层 ``HistoricalMarketBundle``；同日重跑覆盖当日快照而不重复。
+- **完整性**（审计 B-20）：聚合包经 ``save_bundle`` 分代写入；已有包须能完整加载（半写/
+  校验和不符即退出码 3，不再当空目录重新初始化），且来源、币种、主机须与本次一致才合并。
+  ``--rebuild-from-daily`` 离线从 daily 单日文件重建聚合包（不联网）。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import pickle
 from datetime import UTC, datetime
@@ -32,10 +36,14 @@ from data.deribit_history import (
     index_name_for,
 )
 from data.historical import (
+    BundleIntegrityError,
     HistoricalMarketBundle,
+    bundle_exists,
     load_bundle,
+    read_series_csv,
     save_bundle,
     select_decision_capture,
+    snapshot_capture_ts,
     snapshot_day,
     snapshot_max_delay_from_cfg,
     validate_spot_alignment,
@@ -50,6 +58,116 @@ logger = logging.getLogger(__name__)
 DEFAULT_HOST = "https://www.deribit.com"
 DEFAULT_ARCHIVE_DIR = OUTPUT_DIR / "historical" / "deribit_archive"
 TARGET_HOUR_UTC = 9  # 归档目标时刻 = 默认决策时刻（wheel.decision_hour_utc 默认值）
+ARCHIVE_SOURCE = "deribit_public_archive"
+EXIT_INTEGRITY = 3  # 聚合包损坏/混源：重试无用，需人工 --rebuild-from-daily 或换目录
+
+
+class ArchiveMismatchError(ValueError):
+    """既有数据包与本次归档的来源 / 币种 / 主机不一致（审计 B-20：禁止混源后重标来源）。"""
+
+
+def _check_existing_archive(existing: HistoricalMarketBundle, root: Path, *, currency: str, host: str, perp_symbol: str) -> None:
+    problems = []
+    if existing.source != ARCHIVE_SOURCE:
+        problems.append(f"source={existing.source!r}（应为 {ARCHIVE_SOURCE!r}）")
+    meta = existing.metadata
+    for key, want in (("currency", currency), ("host", host), ("perp_symbol", perp_symbol)):
+        have = meta.get(key)
+        if have is None:
+            problems.append(f"manifest 缺少 {key}")
+        elif str(have) != want:
+            problems.append(f"{key}={have!r}（本次 {want!r}）")
+    columns = existing.underlying_close.columns.tolist()
+    if columns != [currency]:
+        problems.append(f"underlying_close 列 {columns}（本次 {currency}）")
+    other = sorted({s.underlying for s in existing.snapshots if s.underlying != currency})
+    if other:
+        problems.append(f"快照含其他标的 {other}")
+    if problems:
+        raise ArchiveMismatchError(
+            f"{root} 不是同源的 Deribit 公开归档（{'; '.join(problems)}）：拒绝合并以免混合历史被重标为 {ARCHIVE_SOURCE}。"
+            "请换一个归档目录"
+        )
+
+
+def _daily_sidecar(daily_path: Path) -> Path:
+    return daily_path.with_suffix(".json")
+
+
+def rebuild_bundle_from_daily(
+    archive_dir: Path | str,
+    *,
+    currency: str = "BTC",
+    host: str = DEFAULT_HOST,
+    perp_symbol: str = "BTC-PERPETUAL",
+) -> HistoricalMarketBundle:
+    """从 ``daily/YYYY-MM-DD.pkl`` 重建聚合包（审计 B-20：聚合包半写/损坏后的恢复入口，不联网）。
+
+    收盘价优先取同名 ``.json`` 里记录的 spot（抓取时刻须与快照一致），否则回退快照
+    index_price 中位数（与抓取时 get_index_price 失败的回退同口径，并在 metadata 中列出）。
+    funding / delivery 尽力从包目录里仍可读的 CSV 保留，读不出则置空（下次归档按
+    --aux-backfill-days 补拉近期部分）。
+    """
+    root = Path(archive_dir)
+    paths = sorted((root / "daily").glob("????-??-??.pkl"))
+    if not paths:
+        raise RuntimeError(f"{root}/daily 下没有单日快照，无法重建")
+    snapshots: list[OptionChainSnapshot] = []
+    closes: dict[pd.Timestamp, float] = {}
+    proxied: list[str] = []
+    for path in paths:
+        with open(path, "rb") as fh:
+            snap = pickle.load(fh)
+        if not isinstance(snap, OptionChainSnapshot):
+            raise BundleIntegrityError(f"{path} 不是 OptionChainSnapshot")
+        if snap.underlying != currency:
+            raise ArchiveMismatchError(f"{path} 标的为 {snap.underlying}，本次重建 {currency}")
+        day = snapshot_day(snap)
+        if day != pd.Timestamp(path.stem):
+            raise BundleIntegrityError(f"{path} 的快照日期 {day.date()} 与文件名不符")
+        spot = None
+        sidecar = _daily_sidecar(path)
+        if sidecar.exists():
+            info = json.loads(sidecar.read_text(encoding="utf-8"))
+            if pd.Timestamp(info.get("captured_utc")) == snapshot_capture_ts(snap) and float(info.get("spot", 0)) > 0:
+                spot = float(info["spot"])
+        if spot is None:
+            prices = [float(q.index_price) for q in snap.quotes if q.index_price and q.index_price > 0]
+            if not prices:
+                raise BundleIntegrityError(f"{path} 无 spot 记录且快照无 index_price，无法重建收盘价")
+            spot = float(pd.Series(prices).median())
+            proxied.append(str(day.date()))
+        snapshots.append(snap)
+        closes[day] = spot
+
+    aux: dict[str, pd.Series] = {}
+    for name, col in (("funding_8h.csv", "rate_8h"), ("delivery_prices.csv", "price")):
+        try:
+            aux[name] = read_series_csv(root / name, col) if (root / name).exists() else pd.Series(dtype=float)
+        except (OSError, ValueError, KeyError, IndexError) as exc:
+            logger.warning("%s 无法读取，重建后置空: %s", root / name, exc)
+            aux[name] = pd.Series(dtype=float)
+
+    metadata: dict[str, Any] = {
+        "currency": currency,
+        "host": host,
+        "perp_symbol": perp_symbol,
+        "read_only": True,
+        "target_hour_utc": TARGET_HOUR_UTC,
+        "rebuilt_from_daily_utc": datetime.now(tz=UTC).isoformat(),
+    }
+    if proxied:
+        metadata["close_from_index_price_days"] = proxied
+    close = pd.DataFrame({currency: pd.Series(closes)}).sort_index()
+    close.index = pd.DatetimeIndex(close.index)
+    return HistoricalMarketBundle(
+        underlying_close=close,
+        snapshots=snapshots,
+        funding_8h=aux["funding_8h.csv"],
+        delivery_prices=aux["delivery_prices.csv"],
+        source=ARCHIVE_SOURCE,
+        metadata=metadata,
+    )
 
 
 def _strip_raw(snap: OptionChainSnapshot) -> OptionChainSnapshot:
@@ -142,9 +260,12 @@ def archive_public_snapshot(
     spot = _fetch_spot_price(client, currency, snap)
     day = ts_utc.tz_localize(None).normalize()
 
+    # 审计 B-20：目录里有任何数据包痕迹就必须完整加载（半写/校验和不符 → BundleIntegrityError），
+    # 不得因只剩一个核心文件就当作空目录重新初始化而丢掉历史；并须同源同币种同主机。
     existing: HistoricalMarketBundle | None = None
-    if (root / "underlying_close.csv").exists() and (root / "snapshots.pkl").exists():
+    if bundle_exists(root):
         existing = load_bundle(root)
+        _check_existing_archive(existing, root, currency=currency, host=host, perp_symbol=perp_symbol)
 
     # 审计 B-19：同日重试晚抓不得覆盖已有的准点快照（否则按日覆盖后研究会用晚间行情做 09:00 决策）。
     # 与研究解析同一选取规则：目标时刻 + 容许延迟之内取最晚，全部过晚取最早。
@@ -197,7 +318,7 @@ def archive_public_snapshot(
         snapshots=snapshots,
         funding_8h=funding,
         delivery_prices=delivery,
-        source="deribit_public_archive",
+        source=ARCHIVE_SOURCE,
         metadata={
             "currency": currency,
             "host": host,
@@ -216,6 +337,9 @@ def archive_public_snapshot(
     daily_path = daily_dir / f"{day.strftime('%Y-%m-%d')}.pkl"
     if not kept_existing:
         atomic_replace(daily_path, lambda fh: pickle.dump(snap, fh))
+        # 收盘价旁注：供 --rebuild-from-daily 还原同一 spot（抓取时刻用于核对与 pkl 同代）
+        sidecar = json.dumps({"captured_utc": ts_utc.isoformat(), "spot": float(spot), "currency": currency, "host": host})
+        atomic_replace(_daily_sidecar(daily_path), lambda fh: fh.write(sidecar.encode("utf-8")))
     save_bundle(bundle, root)
 
     result = {
@@ -255,18 +379,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fetch-tickers", action="store_true", help="逐合约拉 public/ticker 补全 Greeks（较慢）")
     parser.add_argument("--aux-backfill-days", type=int, default=30, help="同步补拉近 N 天交割价/funding（0=跳过）")
     parser.add_argument("--keep-raw", action="store_true", help="保留原始 REST JSON 到 snapshots.pkl")
+    parser.add_argument(
+        "--rebuild-from-daily", action="store_true",
+        help="离线从 daily/ 单日文件重建聚合包后退出（聚合包半写/损坏时使用；不联网、不抓新快照）",
+    )
     args = parser.parse_args(argv)
 
     log_setup()
-    archive_public_snapshot(
-        args.archive_dir,
-        host=args.host,
-        currency=args.currency,
-        perp_symbol=args.perp_symbol,
-        fetch_tickers=args.fetch_tickers,
-        aux_backfill_days=args.aux_backfill_days,
-        keep_raw=args.keep_raw,
-    )
+    try:
+        if args.rebuild_from_daily:
+            bundle = rebuild_bundle_from_daily(
+                args.archive_dir, currency=args.currency, host=args.host, perp_symbol=args.perp_symbol,
+            )
+            save_bundle(bundle, args.archive_dir)
+            logger.info("已从 daily 重建聚合包: %s | %s 天", args.archive_dir, len(bundle.snapshots))
+            return 0
+        archive_public_snapshot(
+            args.archive_dir,
+            host=args.host,
+            currency=args.currency,
+            perp_symbol=args.perp_symbol,
+            fetch_tickers=args.fetch_tickers,
+            aux_backfill_days=args.aux_backfill_days,
+            keep_raw=args.keep_raw,
+        )
+    except (BundleIntegrityError, ArchiveMismatchError) as exc:
+        logger.error("归档目录不可用（重试无效，需人工处理）: %s", exc)
+        return EXIT_INTEGRITY
     return 0
 
 

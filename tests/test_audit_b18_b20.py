@@ -5,6 +5,9 @@
   日子显式标为回退；NavTracker 与最终回测同口径。
 - B-19：研究入口校验快照实际采集时刻（决策时刻 + data.snapshot_max_delay_minutes）；同日多份
   快照与列表顺序无关地选取并收口为一份；公开归档的同日晚抓重试不覆盖准点快照。
+- B-20：聚合包分代写入（暂存 → 提交标记 → 切换）+ manifest 校验和；半写中断可读、可前滚；
+  重导空辅助数据删除旧 CSV；归档拒绝混源 / 异币种 / 异主机，残包不再被当空目录初始化；
+  可离线从 daily 单日文件重建。
 """
 
 from __future__ import annotations
@@ -27,16 +30,21 @@ from accounting.portfolio import PositionBook
 from backtest.engine import BacktestEngine, NavTracker, _RunState
 from backtest.research.backtest import build_mark_matrix
 from data.historical import (
+    COMMIT_MARKER,
+    STAGING_DIR,
+    BundleIntegrityError,
     HistoricalMarketBundle,
     SnapshotTimingError,
     load_bundle,
     prepare_research_bundle_from_cfg,
+    recover_bundle,
     save_bundle,
     select_decision_capture,
     validate_snapshot_timing,
 )
 from models.instruments import PERP_COL
-from scripts.archive_deribit_snapshot import archive_public_snapshot
+from scripts.archive_deribit_snapshot import ArchiveMismatchError, archive_public_snapshot
+from scripts.archive_deribit_snapshot import main as archive_main
 from step1_data import _load_historical_bundle
 from strategy.tail_engine.orchestrator import resolve_decision_snapshot
 
@@ -268,6 +276,193 @@ class B19ArchiveRetryTest(unittest.TestCase):
             self.assertFalse(result["kept_existing_snapshot"])
             with self.assertRaises(SnapshotTimingError):
                 validate_snapshot_timing(load_bundle(root), decision_hour_utc=9, max_delay_minutes=60)
+
+
+def _daily_bundle(days: list[int], *, funding: bool = True, delivery: bool = True, source: str = "synthetic") -> HistoricalMarketBundle:
+    idx = [pd.Timestamp(f"2026-12-{d}") for d in days]
+    return HistoricalMarketBundle(
+        underlying_close=pd.DataFrame({"BTC": [90_000.0 + d for d in days]}, index=idx),
+        snapshots=[_make_snapshot(_at(d, 9), 90_000.0 + d) for d in days],
+        funding_8h=pd.Series([0.0001] * len(days), index=idx) if funding else pd.Series(dtype=float),
+        delivery_prices=pd.Series([89_000.0] * len(days), index=idx) if delivery else pd.Series(dtype=float),
+        source=source,
+        metadata={"note": "keep"},
+    )
+
+
+class _Crash(RuntimeError):
+    pass
+
+
+class B20BundleWriteIntegrityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "bundle"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _crash_on_nth_replace(self, n: int):
+        """在第 n 次原子替换（包目录内）时模拟进程被杀。"""
+        import data.historical as hist
+
+        real = hist.atomic_replace
+        calls = {"n": 0}
+
+        def flaky(path, writer, **kw):
+            calls["n"] += 1
+            if calls["n"] == n:
+                raise _Crash(f"killed while replacing {Path(path).name}")
+            return real(path, writer, **kw)
+
+        return patch.object(hist, "atomic_replace", flaky)
+
+    def test_roundtrip_records_checksums_and_drops_stale_computed_keys(self) -> None:
+        save_bundle(_daily_bundle([11, 12]), self.root)
+        loaded = load_bundle(self.root)
+        self.assertEqual(len(loaded.snapshots), 2)
+        self.assertEqual(loaded.metadata, {"note": "keep"})
+        self.assertFalse((self.root / COMMIT_MARKER).exists())
+        self.assertFalse((self.root / STAGING_DIR).exists())
+        save_bundle(replace_snapshots(loaded, [11, 12, 13]), self.root)
+        import yaml
+
+        manifest = yaml.safe_load((self.root / "manifest.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["n_snapshots"], 3, "重存已加载的包时计算字段不被旧 manifest 值覆盖")
+        self.assertEqual(set(manifest["files"]), {"underlying_close.csv", "snapshots.pkl", "funding_8h.csv", "delivery_prices.csv"})
+
+    def test_crash_mid_switch_reads_complete_new_generation_and_rolls_forward(self) -> None:
+        save_bundle(_daily_bundle([11]), self.root)
+        # 第 1 次替换 = 提交标记；第 2 次 = 第一个数据文件；第 3 次中断 → 包目录新旧混杂
+        with self._crash_on_nth_replace(3), self.assertRaises(_Crash):
+            save_bundle(_daily_bundle([11, 12]), self.root)
+        self.assertTrue((self.root / COMMIT_MARKER).exists())
+        mid = load_bundle(self.root)
+        self.assertEqual(len(mid.snapshots), 2, "读方看到的是完整新一代，而不是半新半旧")
+        self.assertEqual(len(mid.underlying_close), 2)
+        self.assertTrue((self.root / COMMIT_MARKER).exists(), "load_bundle 只读，不前滚")
+        self.assertTrue(recover_bundle(self.root))
+        self.assertFalse((self.root / COMMIT_MARKER).exists())
+        done = load_bundle(self.root)
+        self.assertEqual(len(done.snapshots), 2)
+
+    def test_crash_before_commit_keeps_old_generation(self) -> None:
+        save_bundle(_daily_bundle([11]), self.root)
+        with self._crash_on_nth_replace(1), self.assertRaises(_Crash):
+            save_bundle(_daily_bundle([11, 12]), self.root)
+        self.assertTrue((self.root / STAGING_DIR).exists())
+        self.assertEqual(len(load_bundle(self.root).snapshots), 1, "提交前中断：旧版完整可读")
+        save_bundle(_daily_bundle([11, 12, 13]), self.root)  # 下一次写入丢弃残留暂存并正常完成
+        self.assertEqual(len(load_bundle(self.root).snapshots), 3)
+        self.assertFalse((self.root / STAGING_DIR).exists())
+
+    def test_empty_aux_reexport_removes_stale_csv(self) -> None:
+        save_bundle(_daily_bundle([11, 12]), self.root)
+        save_bundle(_daily_bundle([11, 12], funding=False, delivery=False), self.root)
+        self.assertFalse((self.root / "funding_8h.csv").exists())
+        self.assertFalse((self.root / "delivery_prices.csv").exists())
+        loaded = load_bundle(self.root)
+        self.assertTrue(loaded.funding_8h.empty)
+        self.assertTrue(loaded.delivery_prices.empty)
+
+    def test_manual_aux_dropin_after_save_still_loads(self) -> None:
+        save_bundle(_daily_bundle([11, 12], funding=False), self.root)
+        pd.Series([0.0002], index=[pd.Timestamp("2026-12-11")], name="rate_8h").to_csv(self.root / "funding_8h.csv")
+        self.assertAlmostEqual(float(load_bundle(self.root).funding_8h.iloc[0]), 0.0002)
+
+    def test_mixed_files_fail_checksum(self) -> None:
+        save_bundle(_daily_bundle([11, 12]), self.root)
+        other = Path(self._tmp.name) / "other"
+        save_bundle(_daily_bundle([1, 2, 3]), other)
+        (self.root / "snapshots.pkl").write_bytes((other / "snapshots.pkl").read_bytes())
+        with self.assertRaisesRegex(BundleIntegrityError, "校验和"):
+            load_bundle(self.root)
+
+    def test_half_written_legacy_bundle_raises_integrity_error(self) -> None:
+        save_bundle(_daily_bundle([11, 12]), self.root)
+        data = (self.root / "snapshots.pkl").read_bytes()
+        (self.root / "manifest.yaml").unlink()  # 旧格式：无校验和
+        (self.root / "snapshots.pkl").write_bytes(data[: len(data) // 2])
+        with self.assertRaises(BundleIntegrityError):
+            load_bundle(self.root)
+        (self.root / "snapshots.pkl").unlink()
+        with self.assertRaisesRegex(BundleIntegrityError, "核心文件缺失"):
+            load_bundle(self.root)
+
+
+def replace_snapshots(bundle: HistoricalMarketBundle, days: list[int]) -> HistoricalMarketBundle:
+    fresh = _daily_bundle(days)
+    fresh.metadata = dict(bundle.metadata)
+    return fresh
+
+
+class B20ArchiveIntegrityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "archive"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _archive(self, ts: datetime, spot: float, **kw) -> dict:
+        with patch("scripts.archive_deribit_snapshot.fetch_deribit_option_chain", return_value=_make_snapshot(ts, spot)):
+            return archive_public_snapshot(self.root, rest=_PublicOnlyRest(spot), **kw)
+
+    def _two_days(self) -> None:
+        self._archive(_at(11, 9, 1), 90_000.0)
+        self._archive(_at(12, 9, 2), 91_000.0)
+
+    def test_half_written_bundle_fails_closed_and_rebuilds_from_daily(self) -> None:
+        self._two_days()
+        data = (self.root / "snapshots.pkl").read_bytes()
+        (self.root / "snapshots.pkl").write_bytes(data[: len(data) // 3])  # 旧写法中途被杀
+        with self.assertRaises(BundleIntegrityError):
+            self._archive(_at(13, 9, 3), 92_000.0)
+        with patch("scripts.archive_deribit_snapshot.log_setup"):
+            self.assertEqual(archive_main(["--archive-dir", str(self.root)]), 3, "CLI 以退出码 3 报告")
+            self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
+        rebuilt = load_bundle(self.root)
+        self.assertEqual([_cap(s) for s in rebuilt.snapshots], [_at(11, 9, 1), _at(12, 9, 2)])
+        self.assertEqual(rebuilt.underlying_close["BTC"].tolist(), [90_000.0, 91_000.0], "收盘价取 daily 旁注 spot")
+        self.assertNotIn("close_from_index_price_days", rebuilt.metadata)
+        self.assertEqual(len(rebuilt.funding_8h), 1, "仍可读的辅助 CSV 被保留")
+        self.assertEqual(rebuilt.source, "deribit_public_archive")
+        result = self._archive(_at(13, 9, 3), 92_000.0)  # 重建后照常增量归档
+        self.assertEqual(result["total_days"], 3)
+
+    def test_rebuild_without_sidecar_uses_index_price_and_marks_it(self) -> None:
+        self._two_days()
+        (self.root / "daily" / "2026-12-11.json").unlink()
+        with patch("scripts.archive_deribit_snapshot.log_setup"):
+            self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
+        rebuilt = load_bundle(self.root)
+        self.assertAlmostEqual(float(rebuilt.underlying_close["BTC"].iloc[0]), 90_000.0 * 1.001)
+        self.assertEqual(rebuilt.metadata["close_from_index_price_days"], ["2026-12-11"])
+
+    def test_single_leftover_core_file_is_not_reinitialized(self) -> None:
+        self._two_days()
+        (self.root / "snapshots.pkl").unlink()
+        with self.assertRaisesRegex(BundleIntegrityError, "核心文件缺失"):
+            self._archive(_at(13, 9, 3), 92_000.0)
+        self.assertTrue((self.root / "underlying_close.csv").exists(), "历史收盘价未被新包覆盖")
+        self.assertEqual(len(pd.read_csv(self.root / "underlying_close.csv")), 2)
+
+    def test_refuses_to_merge_into_synthetic_bundle(self) -> None:
+        bundle = _daily_bundle([11], source="synthetic")
+        bundle.metadata = {"currency": "BTC", "host": "https://www.deribit.com", "perp_symbol": "BTC-PERPETUAL"}
+        save_bundle(bundle, self.root)
+        with self.assertRaisesRegex(ArchiveMismatchError, "source='synthetic'"):
+            self._archive(_at(12, 9, 2), 91_000.0)
+        self.assertEqual(load_bundle(self.root).source, "synthetic", "未被重标为 deribit_public_archive")
+
+    def test_refuses_other_currency_or_host(self) -> None:
+        self._two_days()
+        eth_chain = patch("scripts.archive_deribit_snapshot.fetch_deribit_option_chain", return_value=_make_snapshot(_at(13, 9), 3_000.0))
+        with self.assertRaisesRegex(ArchiveMismatchError, "currency='BTC'"), eth_chain:
+            archive_public_snapshot(self.root, rest=_PublicOnlyRest(3_000.0), currency="ETH", perp_symbol="ETH-PERPETUAL")
+        with self.assertRaisesRegex(ArchiveMismatchError, "host="):
+            self._archive(_at(13, 9, 3), 92_000.0, host="https://test.deribit.com")
+        self.assertEqual(len(load_bundle(self.root).snapshots), 2)
 
 
 if __name__ == "__main__":
