@@ -33,6 +33,7 @@ import pickle
 import shutil
 import uuid
 from dataclasses import dataclass, field, replace
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -514,7 +515,7 @@ def _read_close(path: Path) -> pd.DataFrame:
     return close
 
 
-def read_series_csv(path: Path, preferred: str) -> pd.Series:
+def read_series_csv(path: Path | BytesIO, preferred: str) -> pd.Series:
     frame = pd.read_csv(path, index_col=0, parse_dates=True)
     col = preferred if preferred in frame.columns else frame.columns[0]
     return _normalize_series(frame[col])

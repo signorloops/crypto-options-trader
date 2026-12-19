@@ -19,10 +19,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import pickle
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -199,25 +201,17 @@ def rebuild_bundle_from_daily(
             )
             aux[name] = pd.Series(dtype=float)
             continue
-        if name in old_manifest_files:
-            import hashlib
-
-            expected = old_manifest_files[name]
-            try:
-                actual_digest = hashlib.sha256(aux_path.read_bytes()).hexdigest()
-            except OSError as exc:
-                logger.warning("%s 无法读取，重建后置空: %s", aux_path, exc)
-                aux[name] = pd.Series(dtype=float)
-                continue
-            if not isinstance(expected, str) or not expected or actual_digest != expected:
+        try:
+            # 校验和解析必须使用同一份字节，防止两次打开之间路径被替换。
+            data = aux_path.read_bytes()
+            if name in old_manifest_files and hashlib.sha256(data).hexdigest() != old_manifest_files[name]:
                 logger.warning(
                     "%s 校验和与旧 manifest 不符（疑似截断或混源），重建后置空（待下次归档补拉）",
                     aux_path,
                 )
                 aux[name] = pd.Series(dtype=float)
                 continue
-        try:
-            aux[name] = read_series_csv(aux_path, col)
+            aux[name] = read_series_csv(BytesIO(data), col)
         except (OSError, ValueError, KeyError, IndexError) as exc:
             logger.warning("%s 无法读取，重建后置空: %s", aux_path, exc)
             aux[name] = pd.Series(dtype=float)

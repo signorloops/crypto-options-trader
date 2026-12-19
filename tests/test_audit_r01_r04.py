@@ -374,6 +374,30 @@ class TestR04RebuildBundleAuxManifestVerification(unittest.TestCase):
             self.assertEqual(rebuilt.funding_8h.tolist(), [0.0001])
             self.assertEqual(rebuilt.delivery_prices.tolist(), [89_500.0])
 
+    def test_rebuild_parses_verified_bytes_even_if_csv_is_replaced(self) -> None:
+        from data.historical import load_bundle, read_series_csv
+        from scripts.archive_deribit_snapshot import main as archive_main
+
+        self._make_archive_two_days()
+        funding = self.root / "funding_8h.csv"
+
+        def swap_before_parse(source, column):
+            if column == "rate_8h":
+                replacement = self.root / "replacement.csv"
+                replacement.write_text(",rate_8h\n2026-12-11,0.9999\n")
+                replacement.replace(funding)
+            return read_series_csv(source, column)
+
+        with (
+            patch("scripts.archive_deribit_snapshot.log_setup"),
+            patch("scripts.archive_deribit_snapshot.read_series_csv", side_effect=swap_before_parse) as parse,
+        ):
+            self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
+            self.assertEqual(parse.call_count, 2)
+        rebuilt = load_bundle(self.root)
+        self.assertEqual(rebuilt.funding_8h.tolist(), [0.0001])
+        self.assertEqual(rebuilt.delivery_prices.tolist(), [89_500.0])
+
     def test_corrupt_or_nondict_manifest_discards_unverified_aux_csvs(self) -> None:
         import pandas as pd
 
