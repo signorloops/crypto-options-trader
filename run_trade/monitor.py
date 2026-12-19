@@ -69,6 +69,7 @@ from models.option_math import (
 )
 from models.perp import get_perp_spec, get_perp_symbol
 from models.symbols import OptionQuote
+from run_trade.alerts import sanitize_monitor_text
 from strategy.tail_engine.state import _primary_wing
 
 logger = logging.getLogger(__name__)
@@ -372,21 +373,11 @@ def _fetch_position_quotes(
 
 
 MONITOR_FAILURE_EXIT_CODE = 1
-_SECRET_CFG_KEYS = (
-    ("deribit", "api_key"), ("deribit", "api_secret"),
-    ("monitor", "webhook_url"), ("monitor", "feishu_secret"), ("monitor", "telegram_chat_id"),
-)
 
 
 def _sanitize_text(cfg: dict, text: str, *, limit: int | None = None) -> str:
-    """抹除文本中的配置凭据 / webhook / 通知标识原文（审计 B-16 / N-08），可选截断。"""
-    for section, key in _SECRET_CFG_KEYS:
-        value = (cfg.get(section) or {}).get(key) if isinstance(cfg.get(section), dict) else None
-        if isinstance(value, str) and len(value) >= 4:
-            text = text.replace(value, "***")
-    if limit is not None and len(text) > limit:
-        return text[:limit] + "…"
-    return text
+    """抹除文本中的配置凭据 / webhook（含相对路径）/ 通知标识原文（审计 B-16 / N-08 / R-01）。"""
+    return sanitize_monitor_text(cfg, text, limit=limit)
 
 
 def _sanitized_error(cfg: dict, exc: BaseException, *, limit: int = 300) -> str:
@@ -417,6 +408,7 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         except Exception as send_exc:  # 发送本身已脱敏记录；这里只保证退出码
             logger.error(f"[monitor] 巡检失败告警发送异常: {type(send_exc).__name__}")
         return MONITOR_FAILURE_EXIT_CODE
+    report.alerts = [_sanitize_text(cfg, line) for line in report.alerts]
     for line in report.info:
         logger.info(f"[monitor] {line}")
     for line in report.alerts:

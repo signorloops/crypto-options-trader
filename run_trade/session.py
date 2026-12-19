@@ -36,6 +36,7 @@ from execution.live_state import (
     resolve_state_path,
     unacknowledged_emergency_events,
 )
+from execution.lock import mark_live_lock_history
 from execution.strategy_state import rebuild_premium_pool, strategy_from_dict, strategy_to_dict
 from models.instruments import PERP_COL
 from models.perp import get_perp_symbol
@@ -766,6 +767,7 @@ def adopt_live_state(cfg: dict) -> int:
         audit=adopt_audit,
         manual_review_required=False,
     )
+    mark_live_lock_history()
     if pending_emergency:
         # 复审 R6：写后回读核对成功才向独立降风险日志追加确认记录。
         verified = LiveExecutionState.load()

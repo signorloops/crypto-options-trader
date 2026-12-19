@@ -35,6 +35,7 @@ from execution.live_state import (
     resolve_state_path,
     unacknowledged_emergency_events,
 )
+from execution.lock import mark_live_lock_history
 from execution.orders import fill_average_price
 from execution.strategy_state import (
     UnrepresentablePositionsError,
@@ -1156,6 +1157,9 @@ def run_strategy(cfg: dict, execute: bool) -> int:
             logger.error(f"{too_early}，拒绝执行")
             return 1
         logger.warning(f"{too_early}；plan 结果中当日到期腿的结算状态不可信")
+    if execute:
+        # 审计 R-02：已通过环境绑定、账户前置检查与决策时刻检查，目录锁晋升为实盘历史
+        mark_live_lock_history()
     try:
         target_dict, phase, regime, proposed_strategy = _resolve_strategy_target(
             cfg,

@@ -34,6 +34,7 @@ from execution.live_state import (
     resolve_state_path,
     unacknowledged_emergency_events,
 )
+from execution.lock import mark_live_lock_history
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
 from models.margin import ShortLegRef, margin_config_from_dict, stress_legs_from_positions
@@ -321,10 +322,14 @@ def main() -> int:
         if args.adopt_state or args.execute:
             if args.execute and not confirm_mainnet(cfg.get("deribit", {}), assume_yes=args.yes_mainnet):
                 return 1
-            # 审计 B-14：目录锁 + 账户级锁；持锁后核对（全新目录在此绑定）输出目录的环境
-            with live_command_locks(cfg):
+            # 审计 B-14 / R-02：目录锁 + 账户级锁；初始不覆盖预绑定标签，
+            # 待环境核对与前置校验通过后再由执行/采纳路径（或成功返回）晋升为实盘历史
+            with live_command_locks(cfg, record_history=False):
                 check_live_environment(cfg, bind=True)
-                return adopt_live_state(cfg) if args.adopt_state else run_strategy(cfg, execute=True)
+                rc = adopt_live_state(cfg) if args.adopt_state else run_strategy(cfg, execute=True)
+                if rc == 0:
+                    mark_live_lock_history()
+                return rc
         # 只读命令（--status / --account / --plan）：绑定冲突拒绝；旧目录未绑定只告警
         try:
             check_live_environment(cfg)
