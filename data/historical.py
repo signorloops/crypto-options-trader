@@ -330,6 +330,9 @@ AUX_FILES = ("funding_8h.csv", "delivery_prices.csv")
 MANIFEST_FILE = "manifest.yaml"
 STAGING_DIR = ".bundle-staging"
 COMMIT_MARKER = ".bundle-commit.json"
+_ALLOWED_DATA_FILES = frozenset({*CORE_FILES, *AUX_FILES})
+_ALLOWED_BUNDLE_FILES = frozenset({*CORE_FILES, *AUX_FILES, MANIFEST_FILE})
+_ALLOWED_REMOVE_FILES = frozenset(AUX_FILES)
 # manifest 中由 save_bundle 计算的键：加载时剥离，避免重存时旧值覆盖新计算值
 _COMPUTED_MANIFEST_KEYS = ("source", "n_days", "n_snapshots", "has_funding_8h", "has_delivery_prices", "bundle_format", "files")
 
@@ -378,21 +381,41 @@ def _write_durable(path: Path, data: bytes) -> None:
         durable_fsync(fh.fileno())
 
 
+def _validate_commit_marker(root: Path, marker: Any) -> dict:
+    """校验提交标记结构与文件名白名单（防路径穿越与越界删除，审计 N-05）。"""
+    if not isinstance(marker, dict):
+        raise BundleIntegrityError(f"{root}/{COMMIT_MARKER}: 顶层必须是 JSON 对象")
+    files = marker.get("files")
+    if not isinstance(files, dict) or not files:
+        raise BundleIntegrityError(f"{root}/{COMMIT_MARKER}: 缺少合法的 files 校验清单")
+    for name, digest in files.items():
+        if not isinstance(name, str) or name not in _ALLOWED_BUNDLE_FILES:
+            raise BundleIntegrityError(f"{root}/{COMMIT_MARKER}: files 包含非法文件名 {name!r}")
+        if not isinstance(digest, str) or not digest:
+            raise BundleIntegrityError(f"{root}/{COMMIT_MARKER}: files[{name!r}] 校验和非法")
+    remove = marker.get("remove", [])
+    if not isinstance(remove, list):
+        raise BundleIntegrityError(f"{root}/{COMMIT_MARKER}: remove 必须是列表")
+    for name in remove:
+        if not isinstance(name, str) or name not in _ALLOWED_REMOVE_FILES:
+            raise BundleIntegrityError(f"{root}/{COMMIT_MARKER}: remove 包含非法文件名 {name!r}")
+    return marker
+
+
 def _read_commit_marker(root: Path) -> dict | None:
     marker_path = root / COMMIT_MARKER
     if not marker_path.exists():
         return None
     try:
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        if not isinstance(marker, dict) or not isinstance(marker.get("files"), dict):
-            raise ValueError("缺少 files")
-        return marker
     except (OSError, ValueError) as exc:
         raise BundleIntegrityError(f"{marker_path} 无法解析（{exc}）：数据包处于未知写入状态，请从源头重建") from exc
+    return _validate_commit_marker(root, marker)
 
 
 def _verify_staged(root: Path, marker: dict) -> Path:
     """提交标记所指的暂存代必须逐文件存在且校验和一致。"""
+    marker = _validate_commit_marker(root, marker)
     staging = root / STAGING_DIR
     for name, digest in marker["files"].items():
         path = staging / name
@@ -423,6 +446,8 @@ def recover_bundle(path: Path | str) -> bool:
         data = (staging / name).read_bytes()
         atomic_replace(root / name, lambda fh, data=data: fh.write(data), rotate_backup=False)
     for name in marker.get("remove", []):
+        if name not in _ALLOWED_REMOVE_FILES:
+            raise BundleIntegrityError(f"{root}/{COMMIT_MARKER}: remove 包含非法文件名 {name!r}")
         (root / name).unlink(missing_ok=True)
     _fsync_parent_dir(root / MANIFEST_FILE)
     (root / COMMIT_MARKER).unlink()
@@ -431,11 +456,32 @@ def recover_bundle(path: Path | str) -> bool:
     return True
 
 
-def save_bundle(bundle: HistoricalMarketBundle, path: Path | str) -> Path:
-    """分代写入（审计 B-20）：暂存整代 → 校验 → 原子写提交标记 → 逐文件原子切换 → 清理。"""
+def save_bundle(
+    bundle: HistoricalMarketBundle,
+    path: Path | str,
+    *,
+    discard_broken_staging: bool = False,
+) -> Path:
+    """分代写入（审计 B-20）：暂存整代 → 校验 → 原子写提交标记 → 逐文件原子切换 → 清理。
+
+    ``discard_broken_staging=True`` 仅供离线重建入口（如 ``--rebuild-from-daily``，审计 N-01）
+    在已有提交标记或暂存目录损坏时显式传入：清理坏标记与暂存目录后直接写入权威重建代，
+    避免修复命令在 ``recover_bundle`` 上自锁。
+    """
     root = Path(path)
     root.mkdir(parents=True, exist_ok=True)
-    recover_bundle(root)  # 先完成上一次被中断的写入，避免新旧两代交叉
+    if discard_broken_staging:
+        marker_path = root / COMMIT_MARKER
+        if marker_path.exists():
+            logger.warning("%s: 重建模式丢弃残留提交标记 %s", root, COMMIT_MARKER)
+            marker_path.unlink()
+            _fsync_parent_dir(marker_path)
+        broken_staging = root / STAGING_DIR
+        if broken_staging.exists():
+            logger.warning("%s: 重建模式丢弃残留暂存目录 %s", root, STAGING_DIR)
+            shutil.rmtree(broken_staging)
+    else:
+        recover_bundle(root)  # 先完成上一次被中断的写入，避免新旧两代交叉
 
     payloads = _bundle_payloads(bundle)
     files = {name: _sha256(data) for name, data in payloads.items()}
@@ -480,10 +526,42 @@ def _load_bundle_dir(root: Path, data_dir: Path) -> HistoricalMarketBundle:
     if manifest_path.exists():
         try:
             with open(manifest_path, encoding="utf-8") as fh:
-                metadata = yaml.safe_load(fh) or {}
-        except yaml.YAMLError as exc:
+                loaded_manifest = yaml.safe_load(fh)
+        except (OSError, yaml.YAMLError) as exc:
             raise BundleIntegrityError(f"{root}/{MANIFEST_FILE} 无法解析: {exc}") from exc
-    files = metadata.get("files") if isinstance(metadata.get("files"), dict) else None
+        if loaded_manifest is None:
+            metadata = {}
+        elif isinstance(loaded_manifest, dict):
+            metadata = loaded_manifest
+        else:
+            raise BundleIntegrityError(
+                f"{root}/{MANIFEST_FILE} 顶层必须是 mapping，实为 {type(loaded_manifest).__name__}"
+            )
+    bundle_format = metadata.get("bundle_format")
+    raw_files = metadata.get("files")
+    if bundle_format is not None:
+        if isinstance(bundle_format, bool) or not isinstance(bundle_format, int):
+            raise BundleIntegrityError(f"{root}/{MANIFEST_FILE}: bundle_format 非法（{bundle_format!r}）")
+        if bundle_format >= 2:
+            if not isinstance(raw_files, dict):
+                raise BundleIntegrityError(
+                    f"{root}/{MANIFEST_FILE}: bundle_format={bundle_format} 缺少合法的 files 校验清单"
+                )
+            missing_in_manifest = [name for name in CORE_FILES if name not in raw_files]
+            if missing_in_manifest:
+                raise BundleIntegrityError(
+                    f"{root}/{MANIFEST_FILE}: files 清单缺少核心文件 {missing_in_manifest}"
+                )
+    if raw_files is not None and not isinstance(raw_files, dict):
+        raise BundleIntegrityError(f"{root}/{MANIFEST_FILE}: files 字段必须是 mapping")
+    files: dict[str, str] | None = None
+    if isinstance(raw_files, dict):
+        for name, digest in raw_files.items():
+            if not isinstance(name, str) or name not in _ALLOWED_DATA_FILES:
+                raise BundleIntegrityError(f"{root}/{MANIFEST_FILE}: files 包含非法文件名 {name!r}")
+            if not isinstance(digest, str) or not digest:
+                raise BundleIntegrityError(f"{root}/{MANIFEST_FILE}: files[{name!r}] 校验和非法")
+        files = raw_files
 
     missing = [name for name in CORE_FILES if not (data_dir / name).exists()]
     if missing:
@@ -516,7 +594,12 @@ def _load_bundle_dir(root: Path, data_dir: Path) -> HistoricalMarketBundle:
             continue
         if files is not None and name not in files:
             logger.warning("%s: %s 不在 manifest 校验清单内（保存后手工放入），照常加载", root, name)
-        aux[name] = read_series_csv(path, col)
+        try:
+            aux[name] = read_series_csv(path, col)
+        except Exception as exc:
+            raise BundleIntegrityError(
+                f"{root}: 辅助文件 {name} 无法读取（{type(exc).__name__}: {exc}）；归档目录可用 --rebuild-from-daily 重建"
+            ) from exc
 
     for key in _COMPUTED_MANIFEST_KEYS:
         if key != "source":

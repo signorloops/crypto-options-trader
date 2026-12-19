@@ -240,5 +240,166 @@ class TestN03BindMonitorAndSameDayAdopt(unittest.TestCase):
         self.assertEqual(report.alerts, [])
 
 
+class TestN01AndN05BundleRebuildAndIntegrity(unittest.TestCase):
+    def setUp(self) -> None:
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "archive"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_archive_two_days(self) -> None:
+        from datetime import UTC, datetime
+
+        from models.symbols import OptionChainSnapshot, OptionQuote
+        from scripts.archive_deribit_snapshot import archive_public_snapshot
+
+        def _snap(day: int, spot: float) -> OptionChainSnapshot:
+            ts = datetime(2026, 12, day, 9, 1, tzinfo=UTC)
+            q = OptionQuote(
+                raw_symbol="BTC-25DEC26-90000-P",
+                underlying="BTC",
+                expiry_str="25DEC26",
+                strike=90_000.0,
+                option_type="P",
+                bid_price=0.02,
+                ask_price=0.022,
+                mark_price=0.021,
+                mark_iv=0.6,
+                delta=-0.25,
+                index_price=spot,
+                timestamp=ts,
+            )
+            return OptionChainSnapshot(exchange="Deribit", underlying="BTC", timestamp=ts, quotes=[q])
+
+        class _Rest:
+            def __init__(self, spot: float) -> None:
+                self.spot = spot
+
+            def public_get(self, method: str, _params: dict):
+                if method == "public/get_index_price":
+                    return {"index_price": self.spot}
+                if method == "public/get_delivery_prices":
+                    return {"data": [{"date": "2026-12-11", "delivery_price": 89_500.0}]}
+                if method == "public/get_funding_rate_history":
+                    ts_ms = int(datetime(2026, 12, 11, 8, 0, tzinfo=UTC).timestamp() * 1000)
+                    return [{"timestamp": ts_ms, "interest_8h": 0.0001}]
+                raise AssertionError(method)
+
+        for day, spot in ((11, 90_000.0), (12, 91_000.0)):
+            with patch(
+                "scripts.archive_deribit_snapshot.fetch_deribit_option_chain",
+                return_value=_snap(day, spot),
+            ):
+                archive_public_snapshot(self.root, rest=_Rest(spot))
+
+    def test_n01_rebuild_recovers_from_corrupt_commit_marker_and_broken_staging(self) -> None:
+        from data.historical import COMMIT_MARKER, STAGING_DIR, load_bundle
+        from scripts.archive_deribit_snapshot import main as archive_main
+
+        self._make_archive_two_days()
+
+        # 场景 1：.bundle-commit.json 损坏无法解析
+        (self.root / COMMIT_MARKER).write_text("{corrupt-json", encoding="utf-8")
+        with patch("scripts.archive_deribit_snapshot.log_setup"):
+            self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
+        self.assertFalse((self.root / COMMIT_MARKER).exists())
+        self.assertEqual(len(load_bundle(self.root).snapshots), 2)
+
+        # 场景 2：.bundle-commit.json 合法但 .bundle-staging/ 缺失
+        (self.root / COMMIT_MARKER).write_text(
+            json.dumps({"generation": "g1", "files": {"snapshots.pkl": "deadbeef"}, "remove": []}),
+            encoding="utf-8",
+        )
+        (self.root / STAGING_DIR).mkdir(exist_ok=True)
+        with patch("scripts.archive_deribit_snapshot.log_setup"):
+            self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
+        self.assertFalse((self.root / COMMIT_MARKER).exists())
+        self.assertFalse((self.root / STAGING_DIR).exists())
+        self.assertEqual(len(load_bundle(self.root).snapshots), 2)
+
+    def test_n01_rebuild_rejects_tampered_aux_csv_instead_of_resigning(self) -> None:
+        import pandas as pd
+
+        from data.historical import BundleIntegrityError, load_bundle
+        from scripts.archive_deribit_snapshot import main as archive_main
+
+        self._make_archive_two_days()
+        # 篡改 funding_8h.csv：原包 sha256 校验必败
+        pd.Series([0.9999], index=[pd.Timestamp("2026-12-11")], name="rate_8h").to_csv(
+            self.root / "funding_8h.csv"
+        )
+        with self.assertRaises(BundleIntegrityError):
+            load_bundle(self.root)
+
+        with patch("scripts.archive_deribit_snapshot.log_setup"):
+            self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
+
+        rebuilt = load_bundle(self.root)
+        self.assertTrue(rebuilt.funding_8h.empty, "被篡改的 funding_8h.csv 不得重签洗白")
+        self.assertEqual(len(rebuilt.delivery_prices), 1, "未篡改且通过旧 manifest 校验的 delivery_prices.csv 应保留")
+
+    def test_n05_manifest_type_format2_files_aux_csv_and_recover_whitelist(self) -> None:
+        import yaml
+
+        from data.historical import COMMIT_MARKER, BundleIntegrityError, load_bundle, recover_bundle
+        from scripts.archive_deribit_snapshot import EXIT_INTEGRITY, main as archive_main
+
+        self._make_archive_two_days()
+
+        # 1) 非 dict manifest.yaml 必须抛 BundleIntegrityError 且 CLI 返回退出码 3
+        manifest_path = self.root / "manifest.yaml"
+        orig_manifest = manifest_path.read_text(encoding="utf-8")
+        for bad_yaml in ("- a\n- b\n", "just-a-scalar\n"):
+            with self.subTest(bad_yaml=bad_yaml):
+                manifest_path.write_text(bad_yaml, encoding="utf-8")
+                with self.assertRaises(BundleIntegrityError):
+                    load_bundle(self.root)
+                with patch("scripts.archive_deribit_snapshot.log_setup"):
+                    self.assertEqual(archive_main(["--archive-dir", str(self.root)]), EXIT_INTEGRITY)
+
+        # 2) bundle_format: 2 缺 files / files: null / 漏列核心文件不得跳过校验和
+        parsed = yaml.safe_load(orig_manifest)
+        for bad_files in (None, {}, {"underlying_close.csv": parsed["files"]["underlying_close.csv"]}):
+            with self.subTest(bad_files=bad_files):
+                tampered = dict(parsed, files=bad_files)
+                manifest_path.write_text(yaml.safe_dump(tampered), encoding="utf-8")
+                with self.assertRaises(BundleIntegrityError):
+                    load_bundle(self.root)
+        manifest_path.write_text(orig_manifest, encoding="utf-8")
+
+        # 3) 损坏的手工辅助 CSV 必须包装为 BundleIntegrityError
+        bad_aux_root = Path(self._tmp.name) / "bad_aux"
+        import shutil
+
+        shutil.copytree(self.root, bad_aux_root)
+        parsed2 = yaml.safe_load((bad_aux_root / "manifest.yaml").read_text(encoding="utf-8"))
+        parsed2["files"].pop("funding_8h.csv", None)
+        (bad_aux_root / "manifest.yaml").write_text(yaml.safe_dump(parsed2), encoding="utf-8")
+        (bad_aux_root / "funding_8h.csv").write_text(",rate_8h\nnot-a-date,abc\n", encoding="utf-8")
+        with self.assertRaises(BundleIntegrityError):
+            load_bundle(bad_aux_root)
+
+        # 4) recover_bundle 拒绝路径穿越（files / remove 白名单）
+        victim = self.root.parent / "outside_victim.txt"
+        victim.write_text("do-not-delete", encoding="utf-8")
+        (self.root / COMMIT_MARKER).write_text(
+            json.dumps({"generation": "evil", "files": {"snapshots.pkl": "deadbeef"}, "remove": ["../outside_victim.txt"]}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(BundleIntegrityError):
+            recover_bundle(self.root)
+        self.assertTrue(victim.exists(), "不得越界删除包目录外文件")
+        (self.root / COMMIT_MARKER).write_text(
+            json.dumps({"generation": "evil2", "files": {"../outside_victim.txt": "deadbeef"}, "remove": []}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(BundleIntegrityError):
+            recover_bundle(self.root)
+        self.assertTrue(victim.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
