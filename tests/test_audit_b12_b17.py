@@ -308,7 +308,7 @@ class B15LegacyDefaultYamlTest(unittest.TestCase):
                 patch("run_trade.cli.ensure_output_dirs"),
                 patch("run_trade.cli.log_setup"),
                 patch("run_trade.cli.confirm_mainnet", return_value=True),
-                patch("run_trade.cli.live_execution_lock"),
+                patch("run_trade.cli.live_command_locks"),
                 patch(target, return_value=0) as called,
             ):
                 rc = main()

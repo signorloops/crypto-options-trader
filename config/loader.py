@@ -23,7 +23,8 @@ def live_config_json(cfg: dict) -> str:
     public = {key: cfg[key] for key in (
         "universe", "perp", "factor", "margin", "risk", "wheel", "tail", "execution", "backtest", "data",
     ) if key in cfg}
-    public["deribit"] = {k: v for k, v in cfg.get("deribit", {}).items() if k in {"currency", "perp_symbol", "testnet"}}
+    # 审计 B-14：host 进摘要（换主机即视为配置变化）；账户身份由输出目录的环境绑定强制核对，不进摘要
+    public["deribit"] = {k: v for k, v in cfg.get("deribit", {}).items() if k in {"currency", "perp_symbol", "testnet", "host"}}
     return json.dumps(public, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 

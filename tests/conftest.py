@@ -38,6 +38,8 @@ def _isolate_default_live_state_path(tmp_path, monkeypatch):
     monkeypatch.setattr("execution.live_state.LIVE_STATE_PATH", tmp_path / "live" / "execution_state.json")
     # 审计 B-17：巡检按锁文件是否存在判断「此前跑过实盘」，不得读到仓库 output/live/ 下的真实锁文件。
     monkeypatch.setattr("config.paths.LIVE_LOCK_PATH", tmp_path / "live" / "execution.lock")
+    # 审计 B-14：账户级锁目录在仓库外（~/.crypto-options-trader/locks），测试一律指向临时目录。
+    monkeypatch.setattr("config.paths.ACCOUNT_LOCK_DIR", tmp_path / "account-locks")
 
 # 共享时间戳：各 audit 回归文件历史 NOW 的同一值（2026-07-10 09:00 UTC）
 SHARED_NOW = datetime(2026, 7, 10, 9, 0, tzinfo=UTC)

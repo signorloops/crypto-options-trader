@@ -24,7 +24,9 @@ def save_cache(
     delivery_prices: pd.Series | None = None,
     iv_history: pd.Series | None = None,
     data_source: str | None = None,
+    environment: dict | None = None,
 ) -> Path:
+    """environment：实盘 cache 的网络标签（审计 B-14，``config.environment.market_environment``）。"""
     ensure_output_dirs()
     cache: dict = {"underlying_close": underlying_close, "snapshots": snapshots}
     if funding_8h is not None and len(funding_8h) > 0:
@@ -35,6 +37,8 @@ def save_cache(
         cache["iv_history"] = iv_history
     if data_source:
         cache["data_source"] = data_source
+    if environment:
+        cache["environment"] = dict(environment)
     # 原子写协议（tmp + fsync + .bak 轮转 + 目录 fsync）见 io_durability.atomic_replace，
     # 与 execution/live_state.py 共用同一骨架（审计：此前两份手写逐行等价靠人肉比对）。
     atomic_replace(path, lambda fh: pickle.dump(cache, fh))

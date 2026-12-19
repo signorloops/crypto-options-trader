@@ -96,6 +96,8 @@ def main() -> int:
 def _run(args: argparse.Namespace, out_dir: Path) -> int:
     # 必须在导入项目模块之前设置：config.paths 在导入时读取输出目录
     os.environ["CRYPTO_OPTIONS_OUTPUT_DIR"] = str(out_dir)
+    # 审计 B-14：账户级锁默认在 ~/.crypto-options-trader/locks；模拟账户的锁留在模拟目录内
+    os.environ["CRYPTO_OPTIONS_LOCK_DIR"] = str(out_dir / "account-locks")
     sys.path.insert(0, str(ROOT))
 
     from config.loader import load_config, load_strategy_config, validate_config

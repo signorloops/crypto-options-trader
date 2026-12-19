@@ -1,6 +1,6 @@
 """输出/配置路径常量与目录引导（审计 #33 自 common.py 拆出）。
 
-环境变量：CRYPTO_OPTIONS_CONFIG_DIR / CRYPTO_OPTIONS_OUTPUT_DIR
+环境变量：CRYPTO_OPTIONS_CONFIG_DIR / CRYPTO_OPTIONS_OUTPUT_DIR / CRYPTO_OPTIONS_LOCK_DIR
 可重定向（测试隔离用）。
 """
 
@@ -25,6 +25,10 @@ STRATEGY_LEDGER_PATH = OUTPUT_DIR / "substrat" / "strategy_ledger.csv"
 LIVE_STATE_PATH = OUTPUT_DIR / "live" / "execution_state.json"
 LIVE_LOCK_PATH = OUTPUT_DIR / "live" / "execution.lock"
 LIVE_LOG_PATH = OUTPUT_DIR / "live" / "trade.log"
+# 账户级锁目录（审计 B-14）：与输出目录无关的本机固定位置，同一账户的不同输出目录据此互斥
+ACCOUNT_LOCK_DIR = Path(
+    os.environ.get("CRYPTO_OPTIONS_LOCK_DIR", Path.home() / ".crypto-options-trader" / "locks")
+).expanduser()
 PNL_PATH = OUTPUT_DIR / "backtest" / "pnl.csv"
 LEDGER_PATH = OUTPUT_DIR / "backtest" / "ledger.csv"
 DEFAULT_CONFIG_PATH = PROJECT_DIR / "config" / "default.yaml"

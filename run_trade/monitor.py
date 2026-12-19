@@ -160,6 +160,7 @@ def evaluate_monitor(
     strategy_blockers: list[str] | None = None,
     account_error: str = "",
     live_history: bool = False,
+    environment_error: str = "",
 ) -> MonitorReport:
     """纯函数：给定账户/状态快照，产出告警（便于单测，不碰网络）。
 
@@ -168,6 +169,8 @@ def evaluate_monitor(
     False = 首次部署，本地无状态时豁免漏跑检测（审计 B-17）。
     """
     report = MonitorReport()
+    if environment_error:
+        report.alerts.append(environment_error)
     if state_error:
         report.alerts.append(state_error)
     if live_state and live_state.recovered_from_backup:
@@ -437,9 +440,16 @@ def _collect_monitor_report(cfg: dict, *, now: pd.Timestamp) -> MonitorReport:
     from data.deribit_history import index_name_for
     from deribit.executor import OptionsRebalancer
     from deribit.perp import PerpExecutor
+    from execution.environment import LiveEnvironmentUnbound, check_live_environment
     from execution.lock import live_execution_lock_age
     from run_trade.session import _actual_positions
 
+    # 审计 B-14：目录绑定的环境与当前配置冲突 → 抛出（走 B-16 巡检失败告警）；旧目录未绑定只告警、继续巡检
+    environment_error = ""
+    try:
+        check_live_environment(cfg)
+    except LiveEnvironmentUnbound as exc:
+        environment_error = f"输出目录未绑定实盘环境，执行与采纳将被拒绝: {exc}"
     running = live_execution_lock_age()  # 先探测：执行进程若在读取途中结束，至多漏一次豁免
     rebalancer = OptionsRebalancer(cfg)
     perp = PerpExecutor(rebalancer.rest, get_perp_symbol(cfg), cfg)
@@ -484,4 +494,5 @@ def _collect_monitor_report(cfg: dict, *, now: pd.Timestamp) -> MonitorReport:
         quotes=quotes, state_error=state_error,
         strategy_blockers=strategy_blockers, account_error=account_error,
         live_history=live_history_exists(),
+        environment_error=environment_error,
     )

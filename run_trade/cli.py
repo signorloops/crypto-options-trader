@@ -20,6 +20,13 @@ from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import portfolio_risk_btc
 from deribit.rest import DeribitRest
+from execution.environment import (
+    LiveEnvironmentUnbound,
+    bind_live_environment,
+    check_live_environment,
+    live_artifacts,
+    live_command_locks,
+)
 from execution.live_state import (
     LiveExecutionState,
     emergency_journal_path,
@@ -27,7 +34,6 @@ from execution.live_state import (
     resolve_state_path,
     unacknowledged_emergency_events,
 )
-from execution.lock import live_execution_lock
 from execution.strategy_state import strategy_from_dict
 from models.instruments import PERP_COL
 from models.margin import ShortLegRef, margin_config_from_dict, stress_legs_from_positions
@@ -251,6 +257,23 @@ def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None) -> bool:
     return True
 
 
+def _bind_environment(cfg: dict, *, assume_yes: bool) -> int:
+    """--bind-environment（审计 B-14）：持锁把输出目录显式绑定到当前环境。主网须与 --execute 同样确认。"""
+    from config.environment import live_environment
+
+    env = live_environment(cfg)
+    logger.warning(f"即将把输出目录绑定到 {env.describe()}；现有实盘文件: {[p.name for p in live_artifacts()] or '无'}")
+    logger.warning("请确认这些文件（状态、fills、权利金池、执行日志、cache）确实属于该网络与账户")
+    if not confirm_mainnet(cfg.get("deribit", {}), assume_yes=assume_yes):
+        return 1
+    with live_command_locks(cfg):
+        env, previous = bind_live_environment(cfg)
+    if previous:
+        logger.warning(f"已改绑：原账户指纹 {previous.get('account')} → {env.account}")
+    logger.info(f"输出目录已绑定 {env.describe()}")
+    return 0
+
+
 def main() -> int:
     ensure_output_dirs()
     log_setup(log_file=LIVE_LOG_PATH)
@@ -266,13 +289,17 @@ def main() -> int:
         "--monitor", action="store_true",
         help="只读风控巡检：有告警时退出码 2（供 cron 每 15 分钟运行并按退出码报警）",
     )
+    g.add_argument(
+        "--bind-environment", action="store_true",
+        help="把输出目录显式绑定到当前网络 / 主机 / 币种 / 账户（升级前的旧目录迁移、同账户 API key 轮换）",
+    )
     parser.add_argument(
         "--yes-mainnet", action="store_true",
         help="无人值守确认主网 --execute（cron 必需；交互终端可改为键入 MAINNET）",
     )
     args = parser.parse_args()
     cfg = load_config()
-    if args.execute or args.adopt_state:
+    if args.execute or args.adopt_state or args.bind_environment:
         # 审计 B-15：旧环境 default.yaml 被忽略后合并结果改用包内默认值；有效差异未迁移时拒绝
         # 会下单 / 改写状态的入口（只读命令只告警）。
         drift = legacy_config_drift(cfg)
@@ -285,21 +312,28 @@ def main() -> int:
             return 1
     try:
         if args.monitor:
-            return run_monitor(cfg)
+            return run_monitor(cfg)  # 环境核对在巡检采集内（失败走 B-16 巡检失败告警）
+        if args.chain:
+            show_chain(cfg)
+            return 0
+        if args.bind_environment:
+            return _bind_environment(cfg, assume_yes=args.yes_mainnet)
+        if args.adopt_state or args.execute:
+            if args.execute and not confirm_mainnet(cfg.get("deribit", {}), assume_yes=args.yes_mainnet):
+                return 1
+            # 审计 B-14：目录锁 + 账户级锁；持锁后核对（全新目录在此绑定）输出目录的环境
+            with live_command_locks(cfg):
+                check_live_environment(cfg, bind=True)
+                return adopt_live_state(cfg) if args.adopt_state else run_strategy(cfg, execute=True)
+        # 只读命令（--status / --account / --plan）：绑定冲突拒绝；旧目录未绑定只告警
+        try:
+            check_live_environment(cfg)
+        except LiveEnvironmentUnbound as exc:
+            logger.warning(f"{exc}（只读命令继续）")
         if args.status:
             show_status(cfg)
         elif args.account:
             show_account(cfg)
-        elif args.chain:
-            show_chain(cfg)
-        elif args.adopt_state:
-            with live_execution_lock():
-                return adopt_live_state(cfg)
-        elif args.execute:
-            if not confirm_mainnet(cfg.get("deribit", {}), assume_yes=args.yes_mainnet):
-                return 1
-            with live_execution_lock():
-                return run_strategy(cfg, execute=True)
         else:
             return run_strategy(cfg, execute=False)
     except Exception as exc:
