@@ -201,7 +201,24 @@ class TestN03BindMonitorAndSameDayAdopt(unittest.TestCase):
 
         def fake_propose(cfg_in, *, st, wings, decision_date, execute, cache):
             propose_calls.append(decision_date)
-            return {}, "cash", "normal", {"wheel": {"phase": "cash", "shorts": [], "perp_contracts": 0.0, "basis_strike": 0.0, "lots": [], "premium": {"balance_btc": 0.0, "total_earned_btc": 0.0, "total_spent_btc": 0.0, "overdraft_btc": 0.0, "ledger": []}}, "wings": {}}
+            empty_strategy = {
+                "wheel": {
+                    "phase": "cash",
+                    "shorts": [],
+                    "perp_contracts": 0.0,
+                    "basis_strike": 0.0,
+                    "lots": [],
+                    "premium": {
+                        "balance_btc": 0.0,
+                        "total_earned_btc": 0.0,
+                        "total_spent_btc": 0.0,
+                        "overdraft_btc": 0.0,
+                        "ledger": [],
+                    },
+                },
+                "wings": {},
+            }
+            return {}, "cash", "normal", empty_strategy
 
         with patch("run_trade.executor._propose_single_day", side_effect=fake_propose):
             target, phase, _regime, proposed = _resolve_strategy_target(
@@ -345,7 +362,8 @@ class TestN01AndN05BundleRebuildAndIntegrity(unittest.TestCase):
         import yaml
 
         from data.historical import COMMIT_MARKER, BundleIntegrityError, load_bundle, recover_bundle
-        from scripts.archive_deribit_snapshot import EXIT_INTEGRITY, main as archive_main
+        from scripts.archive_deribit_snapshot import EXIT_INTEGRITY
+        from scripts.archive_deribit_snapshot import main as archive_main
 
         self._make_archive_two_days()
 
@@ -403,7 +421,7 @@ class TestN01AndN05BundleRebuildAndIntegrity(unittest.TestCase):
 
 class TestN04NonUtcSnapshotDayAlignment(unittest.TestCase):
     def _bundle_crossing_utc_midnight(self):
-        from datetime import datetime, timedelta, timezone
+        from datetime import UTC, datetime, timedelta, timezone
 
         import pandas as pd
 
@@ -412,7 +430,7 @@ class TestN04NonUtcSnapshotDayAlignment(unittest.TestCase):
 
         tz_plus8 = timezone(timedelta(hours=8))
         ts_day1 = datetime(2026, 12, 16, 0, 30, tzinfo=tz_plus8)  # 2026-12-15 16:30 UTC
-        ts_day2 = datetime(2026, 12, 16, 16, 10, tzinfo=timezone.utc)  # 2026-12-16 16:10 UTC
+        ts_day2 = datetime(2026, 12, 16, 16, 10, tzinfo=UTC)  # 2026-12-16 16:10 UTC
 
         def _snap(ts: datetime, spot: float, mark: float) -> OptionChainSnapshot:
             q = OptionQuote(
@@ -491,6 +509,220 @@ class TestN04NonUtcSnapshotDayAlignment(unittest.TestCase):
             )
         self.assertEqual(list(combined_close.index), [pd.Timestamp("2026-12-15"), pd.Timestamp("2026-12-16")])
         self.assertEqual(len(combined_snaps), 2)
+
+
+class TestN06N07N08TailSettleAdoptTemplateAndSanitizedTrace(unittest.TestCase):
+    def test_n06_redo_converge_preserves_same_day_tail_settle_credit(self) -> None:
+        from datetime import UTC, datetime
+
+        import pandas as pd
+
+        from execution.strategy_state import converge_partial_strategy, strategy_to_dict
+        from models.instruments import PERP_COL
+        from models.symbols import OptionQuote
+        from strategy.wheel import PremiumPool, ShortLeg, WheelState
+
+        # partial 当日（2026-12-18）08:00 UTC 同时到期：
+        # 1) 实值短 Put（需转 perp 但 perp 未成交 → 次日 p_perp == s0.perp_contracts 走 redo=True）
+        # 2) 实值保护翼 Put（08:00 UTC 已现金交割，tail_settle 贷记 +0.0222 BTC 记在 s1.premium）
+        ts_prev = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
+        exp_put = OptionQuote(
+            raw_symbol="BTC-18DEC26-95000-P",
+            underlying="BTC",
+            expiry_str="18DEC26",
+            strike=95_000.0,
+            option_type="P",
+            mark_price=0.05,
+            mark_iv=0.6,
+            delta=-0.6,
+            index_price=90_000.0,
+            timestamp=ts_prev,
+        )
+        exp_wing = OptionQuote(
+            raw_symbol="BTC-18DEC26-92000-P",
+            underlying="BTC",
+            expiry_str="18DEC26",
+            strike=92_000.0,
+            option_type="P",
+            mark_price=0.025,
+            mark_iv=0.6,
+            delta=-0.4,
+            index_price=90_000.0,
+            timestamp=ts_prev,
+        )
+        s0 = WheelState(
+            shorts=[ShortLeg(exp_put, 0.02, "weekly", "P", 1.0)],
+            perp_contracts=-9000.0,
+            basis_strike=90_000.0,
+            premium=PremiumPool(),
+        )
+        s0.premium.credit(0.02, "live fill sell BTC-18DEC26-95000-P", "2026-12-17")
+        w0 = {"P": (exp_wing, 1.0)}
+
+        s1 = WheelState(
+            shorts=[],
+            perp_contracts=0.0,  # 目标平掉 perp，但实际未成交
+            basis_strike=0.0,
+            premium=PremiumPool(),
+        )
+        s1.premium.credit(0.02, "live fill sell BTC-18DEC26-95000-P", "2026-12-17")
+        s1.premium.force_debit(0.0556, "到期结算 BTC-18DEC26-95000-P", "2026-12-18", event_id="settle:2026-12-18:BTC-18DEC26-95000-P:1.0")
+        s1.premium.credit(0.0222, "尾部到期结算 BTC-18DEC26-92000-P", "2026-12-18", event_id="tail_settle:2026-12-18:BTC-18DEC26-92000-P:1.0")
+        w1: dict = {}
+
+        fills = [
+            {
+                "instrument": "BTC-18DEC26-95000-P",
+                "action": "sell",
+                "order_id": "ord-open-1",
+                "filled_amount": 1.0,
+                "average_price": 0.02,
+                "fee": 0.0,
+            }
+        ]
+        st, _wings, audit = converge_partial_strategy(
+            strategy_to_dict(s0, w0),
+            strategy_to_dict(s1, w1),
+            actual={PERP_COL: -9000.0},
+            recorded={PERP_COL: -9000.0},
+            fills=fills,
+            decision_date="2026-12-19",
+            decision_ts=pd.Timestamp("2026-12-19 09:00", tz="UTC"),
+            partial_decision_ts=pd.Timestamp("2026-12-18 09:00", tz="UTC"),
+            quote_for=lambda _sym: None,
+            spot=90_000.0,
+        )
+        self.assertEqual(audit["base"], "committed")
+        self.assertEqual(audit["redo_settlement"], ["BTC-18DEC26-95000-P"])
+        tail_entries = [e for e in st.premium.ledger if str(e.get("event_id") or "").startswith("tail_settle:")]
+        self.assertEqual(len(tail_entries), 1, "redo=True 时不得丢掉同日已到期保护翼的 tail_settle 贷记")
+        self.assertAlmostEqual(float(tail_entries[0]["amount"]), 0.0222)
+        self.assertAlmostEqual(st.premium.balance_btc, 0.02 + 0.0222, places=6)
+        short_settle_entries = [e for e in st.premium.ledger if str(e.get("event_id") or "").startswith("settle:")]
+        self.assertEqual(short_settle_entries, [], "短腿 settle: 留给本次 propose 重做，不应提前带入")
+
+    def test_n07_adopt_first_run_gap_error_includes_valid_partial_v2_skeleton(self) -> None:
+        import pandas as pd
+
+        from execution.intent_journal import append_execution_intent
+        from execution.live_state import LiveExecutionState, StateReadError
+        from run_trade.session import adopt_live_state
+
+        cfg = _base_cfg(testnet=True, host=TESTNET_HOST, api_key=KEY_A)
+        state_path = default_state_path()
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        append_execution_intent(
+            decision_date="2026-12-19",
+            orders=[{"instrument": "BTC-25DEC26-90000-P", "action": "sell", "amount": 0.1, "label": "cot-20261219-01"}],
+            state_path=state_path,
+        )
+
+        class _Rest:
+            def private_get(self, method, _params):
+                if method == "private/get_order_history_by_instrument":
+                    return [
+                        {
+                            "order_id": "exch-1",
+                            "instrument_name": "BTC-25DEC26-90000-P",
+                            "direction": "sell",
+                            "label": "cot-20261219-01",
+                            "filled_amount": 0.1,
+                            "average_price": 0.02,
+                            "commission": 0.00003,
+                            "creation_timestamp": int(pd.Timestamp.now(tz="UTC").timestamp() * 1000) + 1000,
+                            "last_update_timestamp": int(pd.Timestamp.now(tz="UTC").timestamp() * 1000) + 1000,
+                        }
+                    ]
+                return []
+
+            def public_get(self, _m, _p):
+                return {"index_price": 90_000.0}
+
+        class _Reb:
+            rest = _Rest()
+            currency = "BTC"
+
+            def get_open_orders(self):
+                return []
+
+        class _Perp:
+            symbol = "BTC-PERPETUAL"
+
+        with (
+            patch("run_trade.session._prepare_live_context", return_value=(_Reb(), _Perp(), None, {"BTC-25DEC26-90000-P": -0.1})),
+            self.assertRaises(StateReadError) as ctx,
+        ):
+            adopt_live_state(cfg)
+
+        msg = str(ctx.exception)
+        self.assertIn('"version": 2', msg)
+        self.assertIn('"status": "partial"', msg)
+        self.assertIn("gross_option_cashflow_btc", msg)
+
+        # 按提示骨架落盘首次主状态文件后，应通过 LiveExecutionState.load() 且 --adopt-state 成功闭合意图
+        skeleton = {
+            "version": 2,
+            "decision_date": "2026-12-19",
+            "status": "partial",
+            "desired_positions": {},
+            "actual_positions": {},
+            "fills": [
+                {
+                    "instrument": "BTC-25DEC26-90000-P",
+                    "action": "sell",
+                    "order_id": "exch-1",
+                    "filled_amount": 0.1,
+                    "average_price": 0.02,
+                    "fee": 0.00003,
+                }
+            ],
+            "gross_option_cashflow_btc": 0.1 * 0.02 - 0.00003,
+            "phase": "adopted",
+            "regime": "normal",
+            "strategy": None,
+            "manual_review_required": False,
+        }
+        state_path.write_text(json.dumps(skeleton), encoding="utf-8")
+        loaded = LiveExecutionState.load(state_path)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.status, "partial")
+
+        with patch("run_trade.session._prepare_live_context", return_value=(_Reb(), _Perp(), None, {"BTC-25DEC26-90000-P": -0.1})):
+            self.assertEqual(adopt_live_state(cfg), 0)
+
+    def test_n08_monitor_failure_local_log_sanitizes_traceback_secrets(self) -> None:
+        import pandas as pd
+
+        from run_trade.monitor import MONITOR_FAILURE_EXIT_CODE, run_monitor
+
+        secret_key = "SUPER_SECRET_API_KEY_9988"
+        secret_tok = "SUPER_SECRET_API_SECRET_7766"
+        secret_hook = "https://hooks.example.invalid/secret-token-5544"
+        cfg = _base_cfg(testnet=True, host=TESTNET_HOST, api_key=secret_key)
+        cfg["deribit"]["api_secret"] = secret_tok
+        cfg["monitor"]["webhook_url"] = secret_hook
+
+        def _boom(_cfg, *, now):
+            raise RuntimeError(f"auth failed for key={secret_key} secret={secret_tok} hook={secret_hook}")
+
+        with (
+            patch("run_trade.monitor._collect_monitor_report", side_effect=_boom),
+            patch("run_trade.alerts.send_monitor_alert") as send,
+            self.assertLogs("run_trade.monitor", level="ERROR") as logs,
+        ):
+            rc = run_monitor(cfg, now=pd.Timestamp("2026-12-19 10:00", tz="UTC"))
+
+        self.assertEqual(rc, MONITOR_FAILURE_EXIT_CODE)
+        send.assert_called_once()
+        # 检查完整日志记录（含格式化后的 exc_info，如果有）绝不含明文凭据
+        rendered = "\n".join(
+            f"{rec.getMessage()}\n{rec.exc_text or ''}"
+            + ("" if not rec.exc_info else str(rec.exc_info[1]))
+            for rec in logs.records
+        )
+        for secret in (secret_key, secret_tok, secret_hook):
+            self.assertNotIn(secret, rendered, f"本地日志不应泄露敏感信息 {secret}")
+        self.assertIn("Traceback", rendered, "本地日志应仍保留脱敏后的堆栈信息")
 
 
 if __name__ == "__main__":

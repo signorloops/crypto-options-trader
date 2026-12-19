@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import math
+import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -377,14 +378,20 @@ _SECRET_CFG_KEYS = (
 )
 
 
-def _sanitized_error(cfg: dict, exc: BaseException, *, limit: int = 300) -> str:
-    """巡检失败原因（脱敏、截断）：去掉配置里的凭据 / webhook / 通知标识原文。"""
-    text = f"{type(exc).__name__}: {exc}"
+def _sanitize_text(cfg: dict, text: str, *, limit: int | None = None) -> str:
+    """抹除文本中的配置凭据 / webhook / 通知标识原文（审计 B-16 / N-08），可选截断。"""
     for section, key in _SECRET_CFG_KEYS:
         value = (cfg.get(section) or {}).get(key) if isinstance(cfg.get(section), dict) else None
         if isinstance(value, str) and len(value) >= 4:
             text = text.replace(value, "***")
-    return text if len(text) <= limit else text[:limit] + "…"
+    if limit is not None and len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _sanitized_error(cfg: dict, exc: BaseException, *, limit: int = 300) -> str:
+    """巡检失败原因（脱敏、截断）：去掉配置里的凭据 / webhook / 通知标识原文。"""
+    return _sanitize_text(cfg, f"{type(exc).__name__}: {exc}", limit=limit)
 
 
 def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
@@ -402,7 +409,8 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         report = _collect_monitor_report(cfg, now=now)
     except Exception as exc:
         reason = _sanitized_error(cfg, exc)
-        logger.error(f"[monitor][ALERT] 巡检自身失败，未完成风险评估: {reason}", exc_info=True)
+        sanitized_tb = _sanitize_text(cfg, traceback.format_exc(), limit=4000).rstrip()
+        logger.error(f"[monitor][ALERT] 巡检自身失败，未完成风险评估: {reason}\n{sanitized_tb}")
         failure = MonitorReport(alerts=[f"巡检自身失败，未完成风险评估（账户风险未知）: {reason}"])
         try:
             send_monitor_alert(cfg, failure, now=now)
