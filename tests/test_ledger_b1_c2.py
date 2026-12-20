@@ -1,12 +1,17 @@
 """常规提交与手工补录的账本闭环。"""
 
 import json
+from functools import partial
+from unittest.mock import Mock, patch
 
+import pandas as pd
 import pytest
 
 from execution.live_state import LiveExecutionState, StateReadError, default_state_path, load_emergency_events
-from run_trade.executor import _resolve_strategy_target
+from run_trade.emergency import emergency_reduce_on_refusal
+from run_trade.executor import _resolve_strategy_target, run_strategy
 from run_trade.session import _new_unique_fills, _persist_live_state, persist_emergency_fills
+from run_trade.state_errors import StateConsistencyError
 
 DATE = "2026-12-21"
 FILL = {
@@ -28,10 +33,39 @@ def test_divergence_blocks_execution_and_confirmed_write(fills, gross):
         decision_date=DATE, status="confirmed", phase="cash", fills=fills, gross_option_cashflow_btc=gross,
     ).save()
     before = default_state_path().read_bytes()
-    with pytest.raises(StateReadError, match=r"gross_option_cashflow_btc.*fills.*--adopt-state"):
+    with pytest.raises(StateConsistencyError, match=r"gross_option_cashflow_btc.*fills.*--adopt-state") as exc:
         _resolve_strategy_target({"execution": {}}, execute=True, actual={}, decision_date=DATE)
+    assert isinstance(exc.value.__cause__, StateReadError)
     with pytest.raises(StateReadError, match="差额"):
         _save(fills=[dict(FILL, order_id="new")])
+    assert default_state_path().read_bytes() == before
+
+
+def test_divergence_runs_emergency_assessment_without_orders_below_limit(caplog):
+    actual = {FILL["instrument"]: -0.1}
+    LiveExecutionState(decision_date=DATE, status="partial", actual_positions=actual, fills=[FILL]).save()
+    before = default_state_path().read_bytes()
+    now = pd.Timestamp(DATE, tz="UTC")
+    cache = {"underlying_close": pd.DataFrame({"BTC": [100_000.0]}, index=[now]), "snapshots": []}
+    rebalancer, perp = Mock(), Mock()
+    perp.spec = None
+    with (
+        patch("run_trade.executor._prepare_live_context", return_value=(rebalancer, perp, {"equity": 10.0}, actual)),
+        patch("run_trade.executor.run_step1", return_value=cache),
+        patch("run_trade.executor.decision_time_check", return_value=None),
+        patch("run_trade.executor.emergency_reduce_on_refusal", wraps=partial(emergency_reduce_on_refusal, now=now)) as emergency,
+        patch("run_trade.executor._execute_live_target") as execute_target,
+        caplog.at_level("INFO", logger="run_trade.emergency"),
+    ):
+        assert run_strategy({"data": {}, "execution": {}}, execute=True) == 1
+    emergency.assert_called_once()
+    assert emergency.call_args.kwargs["execute"] is True
+    assert emergency.call_args.kwargs["actual"] == actual
+    assert "StateConsistencyError: gross_option_cashflow_btc" in emergency.call_args.kwargs["reason"]
+    assert "未超线，不减仓" in caplog.text
+    execute_target.assert_not_called()
+    rebalancer.execute_rebalance.assert_not_called()
+    perp.execute_plan.assert_not_called()
     assert default_state_path().read_bytes() == before
 
 
@@ -66,6 +100,13 @@ def test_manual_fills_distinct_and_replay_safe(field):
     second = {**FILL, field: 2}
     assert _new_unique_fills([first], [second, dict(second)]) == [second]
     assert _new_unique_fills([], [first, second, first]) == [first, second]
+
+
+def test_manual_fills_same_timestamp_keep_distinct_prices_and_ignore_replays():
+    first = dict(FILL, timestamp=1_798_000_000_000)
+    second = dict(first, average_price=0.03)
+    assert _new_unique_fills([], [first, second, dict(first), dict(second)]) == [first, second]
+    assert _new_unique_fills([first, second], [dict(first), dict(second)]) == []
 
 
 def test_trade_id_conflicts_and_order_id_precedence():
