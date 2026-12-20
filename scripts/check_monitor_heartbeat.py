@@ -25,12 +25,13 @@ import json
 import logging
 import math
 import os
+import secrets
 import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,7 @@ from run_trade.monitor import (  # noqa: E402
     MONITOR_FAILURE_EXIT_CODE,
     MONITOR_HEARTBEAT_FILENAME,
     MONITOR_HEARTBEAT_VERSION,
+    MONITOR_RUN_ID_ENV,
     monitor_heartbeat_path,
 )
 
@@ -77,7 +79,6 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 300.0
 DEFAULT_HOOK_TIMEOUT_SECONDS = 30.0
 DEFAULT_WEBHOOK_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_OUTPUT_CHARS = 1200
-DEFAULT_VERIFY_CLOCK_TOLERANCE_SECONDS = 2.0
 
 _VALID_STATUS_BY_EXIT: dict[int, str] = {
     0: "ok",
@@ -374,6 +375,7 @@ def evaluate_heartbeat(
     env_label: str = "",
     sanitization_cfgs: Sequence[dict[str, Any]] = (),
     min_completed_at: datetime | None = None,
+    expected_run_id: str | None = None,
 ) -> HeartbeatCheckResult:
     """纯函数：校验 ``monitor_heartbeat.json`` 的存在性、完整性、时效性与最近巡检状态。"""
     max_age = _require_positive_finite("max_age_seconds", max_age_seconds)
@@ -444,6 +446,9 @@ def evaluate_heartbeat(
 
     alerts: list[str] = []
     info: list[str] = []
+
+    if expected_run_id is not None and data.get("run_id") != expected_run_id:
+        alerts.append("--monitor 本次运行未刷新心跳（运行标识缺失或不匹配）")
 
     version = data.get("version")
     if not _is_strict_int(version) or version != MONITOR_HEARTBEAT_VERSION:
@@ -849,13 +854,18 @@ def wrap_monitor_command(
     _require_nonnegative_finite("max_future_skew_seconds", max_future_skew_seconds)
 
     sanitization_cfgs = [*sanitization_cfgs, channels.as_sanitization_cfg()]
+    child_env = {k: v for k, v in os.environ.items() if not k.startswith("COT_FALLBACK_")}
+    if verify_heartbeat:
+        if heartbeat_path is None:
+            raise ValueError("--verify-heartbeat 需要有效心跳路径")
+        child_env[MONITOR_RUN_ID_ENV] = secrets.token_hex(16)
     started_at = datetime.now(UTC)
     raw_output = ""
     extra_reason = ""
     try:
         proc = subprocess.run(
             argv,
-            env={k: v for k, v in os.environ.items() if not k.startswith("COT_FALLBACK_")},
+            env=child_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -891,8 +901,6 @@ def wrap_monitor_command(
 
     if rc == 0:
         if verify_heartbeat:
-            if heartbeat_path is None:
-                raise ValueError("--verify-heartbeat 需要有效心跳路径")
             check = evaluate_heartbeat(
                 heartbeat_path,
                 now=finished_at,
@@ -902,7 +910,8 @@ def wrap_monitor_command(
                 expected_network=expected_network,
                 env_label=resolved_env,
                 sanitization_cfgs=sanitization_cfgs,
-                min_completed_at=started_at - timedelta(seconds=DEFAULT_VERIFY_CLOCK_TOLERANCE_SECONDS),
+                min_completed_at=started_at,
+                expected_run_id=child_env[MONITOR_RUN_ID_ENV],
             )
             if not check.ok:
                 dispatch = dispatch_secondary_alerts(
@@ -1106,7 +1115,7 @@ def _build_parser() -> argparse.ArgumentParser:
     wrap_p.add_argument(
         "--verify-heartbeat",
         action="store_true",
-        help="命令返回 0 后额外核验心跳文件已刷新且状态正常",
+        help="命令返回 0 后核验本次心跳（写入器须将环境变量 COT_MONITOR_RUN_ID 原样写入 run_id）",
     )
     wrap_p.add_argument(
         "--max-age-seconds",

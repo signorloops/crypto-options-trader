@@ -383,6 +383,7 @@ def _fetch_position_quotes(
 
 MONITOR_FAILURE_EXIT_CODE = 1
 MONITOR_HEARTBEAT_VERSION = 1
+MONITOR_RUN_ID_ENV = "COT_MONITOR_RUN_ID"
 MONITOR_HEARTBEAT_FILENAME = "monitor_heartbeat.json"
 MAX_HEARTBEAT_ALERTS = 20
 MAX_HEARTBEAT_ALERT_LEN = 500
@@ -501,6 +502,9 @@ def write_monitor_heartbeat(
         "environment": env,
         "pid": os.getpid(),
     }
+    run_id = os.environ.get(MONITOR_RUN_ID_ENV, "")
+    if len(run_id) == 32 and all(c in "0123456789abcdef" for c in run_id):
+        payload["run_id"] = run_id
     # 目标 inode 会被 replace；同目录独立锁文件始终保留，覆盖重读、判序、继承和替换。
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.with_name(target.name + ".lock").open("ab") as lock:

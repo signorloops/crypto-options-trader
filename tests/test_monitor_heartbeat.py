@@ -736,7 +736,7 @@ def test_wrap_verify_heartbeat_catches_silent_stale_zero_exit(tmp_path):
         tmp_path,
         "refresh.py",
         f"""
-import json
+import json, os
 from datetime import UTC, datetime
 from pathlib import Path
 ts = datetime.now(UTC).isoformat()
@@ -753,6 +753,7 @@ Path({str(hb_path)!r}).write_text(json.dumps({{
     "webhook_sent": None,
     "environment": {{"network": "testnet", "currency": "BTC", "account": ""}},
     "pid": 1,
+    "run_id": os.environ["COT_MONITOR_RUN_ID"],
 }}), encoding="utf-8")
 """,
     )
@@ -1180,3 +1181,40 @@ def test_hook_start_value_error_does_not_change_exit_code():
         [sys.executable, "-c", "raise SystemExit(2)"], channels=AlertChannelConfig(alert_command="bad\x00hook"),
     )
     assert result.exit_code == 2 and result.dispatch.command_sent is False
+
+
+@pytest.mark.parametrize("other_writer", [False, True])
+def test_verify_rejects_recent_unchanged_or_foreign_heartbeat(tmp_path, other_writer):
+    path = tmp_path / "hb.json"
+    write_monitor_heartbeat(_sample_cfg(), now=pd.Timestamp.now(tz="UTC"), exit_code=0, alerts=[], heartbeat_path=path)
+    code = "pass"
+    if other_writer:
+        code = f"""
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+p = Path({str(path)!r})
+data = json.loads(p.read_text())
+ts = datetime.now(UTC).isoformat()
+data.update(updated_at=ts, last_completed_at=ts, last_ok_at=ts, run_id="a"*32)
+p.write_text(json.dumps(data))
+"""
+    result = wrap_monitor_command(
+        [sys.executable, "-c", code], channels=AlertChannelConfig(), heartbeat_path=path, verify_heartbeat=True,
+    )
+    assert result.exit_code == 2
+    assert any("未刷新心跳" in alert for alert in result.alerts)
+
+
+def test_verify_accepts_own_writer_but_not_replay(tmp_path):
+    path = tmp_path / "hb.json"
+    code = f"""
+from pathlib import Path
+import pandas as pd
+from run_trade.monitor import write_monitor_heartbeat
+write_monitor_heartbeat({{"deribit": {{"testnet": True}}}}, now=pd.Timestamp.now(tz="UTC"), exit_code=0, alerts=[], heartbeat_path=Path({str(path)!r}))
+"""
+    result = wrap_monitor_command([sys.executable, "-c", code], channels=AlertChannelConfig(), heartbeat_path=path, verify_heartbeat=True)
+    assert result.exit_code == 0
+    replay = wrap_monitor_command([sys.executable, "-c", "pass"], channels=AlertChannelConfig(), heartbeat_path=path, verify_heartbeat=True)
+    assert replay.exit_code == 2
