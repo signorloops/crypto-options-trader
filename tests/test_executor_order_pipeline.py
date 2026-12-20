@@ -119,6 +119,19 @@ class ExecutionGuardTest(unittest.TestCase):
             plan = r.plan_rebalance({})
         self.assertEqual([o.phase for o in plan.orders], ["A"])
 
+    def test_phase_c_sale_requires_valid_mark_within_tail_band(self) -> None:
+        rest = _BaseRest(positions=[{"instrument_name": HEDGE, "size": 1}])
+        r = make_rebalancer(rest, wheel_spread=0.05, tail_spread=0.20)
+        for mark in (0.05, None):
+            with self.subTest(mark=mark):
+                rest.book = {"best_bid_price": 0.001, "best_ask_price": 0.051, "mark_price": mark}
+                plan = r.plan_rebalance({})
+                self.assertEqual(plan.orders, [])
+                self.assertTrue(any(f"跳过 {HEDGE} C 限价" in msg and "mark" in msg for msg in plan.messages))
+
+        rest.book = {"best_bid_price": 0.045, "best_ask_price": 0.051, "mark_price": 0.05}
+        self.assertEqual([(o.phase, o.reduce_only) for o in r.plan_rebalance({}).orders], [("C", True)])
+
     def test_missing_mark_does_not_bypass_guard(self) -> None:
         r = _rebalancer(_BaseRest(book={"best_bid_price": 0.049, "best_ask_price": 0.051}))
         self.assertFalse(r.plan_rebalance({HEDGE: 1}).orders)

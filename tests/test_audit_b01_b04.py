@@ -885,6 +885,30 @@ class AuditB04IntegerStepAndPostQuantizationTest(unittest.TestCase):
         plan_move = reb.plan_rebalance({SHORT_PUT_1: -1.1})
         self.assertEqual([(o.instrument, o.action, round(o.amount, 6)) for o in plan_move.orders], [(SHORT_PUT_1, "sell", 0.1)])
 
+    def test_only_unexecutable_reducing_legs_log_at_error(self) -> None:
+        cfg = _base_cfg()
+        current = {SHORT_PUT_1: -1.0}
+        target = {TAIL_PUT: 1.0}
+        rest = FakeDeribitRest(positions=[{"instrument_name": SHORT_PUT_1, "size": -1}], book={})
+        reb = make_rebalancer(rest, dry_run=True)
+        perp = PerpExecutor(rest, "BTC-PERPETUAL", cfg)
+        snap = OptionChainSnapshot("sim", "BTC", NOW_D1, [_quote(SHORT_PUT_1), _quote(TAIL_PUT)])
+        cache = {"snapshots": [snap], "underlying_close": pd.DataFrame({"BTC": [100_000.0]}, index=[pd.Timestamp(D1)])}
+        with (
+            patch("run_trade.executor._prepare_live_context", return_value=(reb, perp, {"equity": 1.0}, current)),
+            patch("run_trade.executor.run_step1", return_value=cache),
+            patch("run_trade.executor.decision_time_check", return_value=None),
+            patch("run_trade.executor._resolve_strategy_target", return_value=(target, "cash", "normal", None)),
+            patch("run_trade.executor._projected_margin_allowed", return_value=True),
+            patch("run_trade.executor._post_plan_risk_allowed", return_value=True),
+            self.assertLogs("run_trade.executor", level="INFO") as logs,
+        ):
+            self.assertEqual(run_strategy(cfg, execute=False), 0)
+        levels = {r.getMessage().strip(): r.levelname for r in logs.records}
+        self.assertEqual(levels[f"[买回短腿 不可执行: {SHORT_PUT_1}]"], "ERROR")
+        self.assertEqual(levels[f"[mandatory hedge 不可执行: {TAIL_PUT}]"], "ERROR")
+        self.assertEqual(levels[f"[跳过 {TAIL_PUT}: 无有效报价]"], "INFO")
+
     def test_protective_leg_quantized_down_rejected_by_post_plan_coverage_and_executor(self) -> None:
         """保护腿目标 0.19 按步长 0.1 向下取整为 0.1、短腿 D 保持 -0.2：重建可达组合后必须因覆盖不足被拒。"""
         rest = FakeDeribitRest(positions=[], instrument={"min_trade_amount": 0.1, "tick_size": 0.0005})

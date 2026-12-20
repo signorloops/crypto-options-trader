@@ -138,6 +138,26 @@ class PlanningGateTest(unittest.TestCase):
         self.assertEqual([o.instrument for o in plan.orders], [])
         self.assertIn(OLD_TAIL, plan.blocked_dependents)
 
+    def test_ticker_failure_keeps_other_buyback_and_blocks_both_sales(self) -> None:
+        other_short = "BTC-10JUL26-85000-P"
+
+        class TickerFailure(_BaseRest):
+            def public_get(self, method, params):
+                if method == "public/ticker" and params["instrument_name"] == OLD_SHORT:
+                    raise RuntimeError("ticker unavailable")
+                return super().public_get(method, params)
+
+        rest = TickerFailure(positions=[
+            {"instrument_name": OLD_SHORT, "size": -1},
+            {"instrument_name": other_short, "size": -1},
+            {"instrument_name": OLD_TAIL, "size": 1},
+        ])
+        plan = _rebalancer(rest).plan_rebalance({SHORT: -1})
+        self.assertIn(f"买回短腿 不可执行: {OLD_SHORT}", plan.planning_errors)
+        self.assertEqual(plan.unexecutable_instruments, [OLD_SHORT])
+        self.assertEqual([(o.instrument, o.phase) for o in plan.orders], [(other_short, "A")])
+        self.assertCountEqual(plan.blocked_dependents, [OLD_TAIL, SHORT])
+
     def test_dropped_buyback_blocks_new_short(self) -> None:
         """TP_RESELL：旧短腿买回无报价 → 新短腿（D）不得卖出。"""
         plan = self._plan({OLD_SHORT: -1.0}, {SHORT: -1.0}, no_quote={OLD_SHORT})

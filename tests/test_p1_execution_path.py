@@ -460,6 +460,60 @@ class PerpLandedFillsTest(unittest.TestCase):
             "steps": [{"action": "sell", "amount": 10.0, "reduce_only": False, "reason": "开仓"}],
         }
 
+    def test_recovery_at_target_does_not_submit(self) -> None:
+        rest = _ReversalPerpRest()
+        rest.pos = -100.0  # -10 张
+        note = _make_perp_executor(rest)._recover_reversal(self._plan(), "market", 0, confirmed_orders=[])
+        self.assertIn("无需恢复", note)
+        self.assertEqual(rest.placed, [])
+
+    def test_recovery_position_read_failure_does_not_submit(self) -> None:
+        rest = _ReversalPerpRest()
+        with (
+            patch.object(rest, "private_get", side_effect=RuntimeError("position unavailable")) as get,
+            self.assertRaisesRegex(RuntimeError, "position unavailable"),
+        ):
+            _make_perp_executor(rest)._recover_reversal(self._plan(), "market", 0, confirmed_orders=[])
+        get.assert_called_once_with("private/get_position", {"instrument_name": "BTC-PERPETUAL"})
+
+    def test_recovery_submit_failure_reconciles_with_and_without_fills(self) -> None:
+        class Rest(FakeDeribitRest):
+            def private_get(self, method, params):
+                if method == "private/sell":
+                    self.placed.append(params["contracts"])
+                    if self.landed:
+                        self.order_history_by_instrument = [{
+                            "order_id": "partial", "label": params["label"], "creation_timestamp": 10**14,
+                            "order_state": "cancelled", "filled_amount": 30.0, "average_price": 100_000,
+                        }]
+                    raise TransientError("timeout")
+                return super().private_get(method, params)
+
+        for landed in (False, True):
+            with self.subTest(landed=landed):
+                rest = Rest(perp_position={"size": -40}, placed=[], landed=landed)
+                orders = [{"order_id": "prior"}]
+                note = _make_perp_executor(rest)._recover_reversal(self._plan(), "market", 0, confirmed_orders=orders)
+                self.assertEqual(rest.placed, [6.0])  # 当前 -4 张，目标 -10 张
+                self.assertIn("补偿下单也失败", note)
+                self.assertNotIn("状态未知", note)
+                self.assertEqual("已落地成交 1 笔" in note, landed)
+                self.assertEqual([o["order_id"] for o in orders], ["prior", "partial"] if landed else ["prior"])
+                if landed:
+                    self.assertEqual((orders[-1]["direction"], orders[-1]["filled_amount"]), ("sell", 30.0))
+
+    def test_recovery_direction_conflict_preserves_raw_fill_only(self) -> None:
+        fill = {"order_id": "wrong", "order_state": "filled", "direction": "buy", "filled_amount": 100, "average_price": 100_000}
+        rest = FakeDeribitRest()
+        confirmed, unverified = [], []
+        with patch.object(rest, "private_get", side_effect=[{"size": 0}, {"order": fill}]):
+            note = _make_perp_executor(rest)._recover_reversal(
+                self._plan(), "market", 0, confirmed_orders=confirmed, unverified_orders=unverified,
+            )
+        self.assertIn("方向矛盾", note)
+        self.assertEqual(confirmed, [])
+        self.assertEqual(unverified, [fill])
+
     def test_truncated_history_blocks_reversal_recovery(self) -> None:
         import time
 

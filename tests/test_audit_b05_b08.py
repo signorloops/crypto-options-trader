@@ -536,6 +536,22 @@ class B07ExecutionIntentJournalTest(_IsolatedStateMixin, unittest.TestCase):
             self._adopt(broken)
         self.assertEqual(len(unresolved_execution_intents()), 1)
 
+    def test_unhashable_intent_kind_preserves_monitor_risk_alerts(self) -> None:
+        path = intent_journal_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for kind in ("[]", "{}"):
+            with self.subTest(kind=kind):
+                path.write_text(f'{{"version":1,"kind":{kind}}}\n', encoding="utf-8")
+                with self.assertRaisesRegex(StateReadError, "kind 非法"):
+                    load_intent_events()
+                report = evaluate_monitor(
+                    _review_cfg(), summary={"equity": 1.0, "maintenance_margin": 0.9}, actual={},
+                    live_state=None, spot=100_000.0, open_orders=0, now=pd.Timestamp(NOW_D2),
+                )
+                self.assertEqual(report.exit_code, 2)
+                self.assertTrue(any("执行意图日志不可用" in a and "kind 非法" in a for a in report.alerts))
+                self.assertTrue(any("维持保证金" in a and "超上限" in a for a in report.alerts))
+
     def test_corrupt_intent_journal_refuses_without_emergency_channel(self) -> None:
         self._seed_confirmed_d1()
         path = intent_journal_path()
