@@ -20,7 +20,7 @@ import pandas as pd
 import pytest
 
 from config.environment import account_fingerprint
-from execution.environment import LiveEnvironmentMismatch
+from execution.environment import LiveEnvironmentMismatch, LiveEnvironmentUnbound
 from run_trade.monitor import (
     ALERT_EXIT_CODE,
     MONITOR_FAILURE_EXIT_CODE,
@@ -1061,3 +1061,28 @@ def test_heartbeat_equal_timestamp_prefers_risk_then_failure(tmp_path):
     for code, expected in [(0, 0), (1, 1), (0, 1), (2, 2), (1, 2), (0, 2)]:
         write_monitor_heartbeat(_sample_cfg(), now=NOW, exit_code=code, alerts=[], heartbeat_path=path)
         assert json.loads(path.read_text())["exit_code"] == expected
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_unbound_protects_sentinel_even_if_collection_fails(tmp_path, failed):
+    path = tmp_path / "heartbeat.json"
+    path.write_bytes(b"sentinel")
+    with (
+        patch("execution.environment.check_live_environment", side_effect=LiveEnvironmentUnbound("legacy")),
+        patch("deribit.executor.OptionsRebalancer") as executor,
+        patch("run_trade.session._actual_positions", return_value={}),
+        patch("run_trade.alerts.send_monitor_alert", return_value=True) as send,
+    ):
+        account = executor.return_value
+        account.rest.private_get.return_value = []
+        account.rest.public_get.return_value = {"index_price": 90000}
+        account.strategy_position_problems.return_value = []
+        account.get_account_summary.return_value = {"equity": 1, "maintenance_margin": 0}
+        if failed:
+            account.get_account_summary.side_effect = RuntimeError("offline")
+        assert run_monitor(_sample_cfg(), now=NOW, heartbeat_path=path) == (1 if failed else 2)
+        account.get_account_summary.assert_called_once()
+        send.assert_called_once()
+        assert ("offline" if failed else "未绑定") in send.call_args.args[1].alerts[0]
+    assert path.read_bytes() == b"sentinel"
+    assert list(tmp_path.iterdir()) == [path]

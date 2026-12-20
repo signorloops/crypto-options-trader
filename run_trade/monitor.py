@@ -570,12 +570,21 @@ def run_monitor(
     采集异常发送脱敏的「巡检自身失败」告警并返回 1（与风险告警的 2 区分）；配置都加载
     不了或进程没启动，仍须由外部心跳覆盖。
     """
-    from execution.environment import LiveEnvironmentError
+    from execution.environment import LiveEnvironmentError, LiveEnvironmentUnbound, check_live_environment
     from run_trade.alerts import send_monitor_alert
 
     now = pd.Timestamp.now(tz="UTC") if now is None else now
+    # 仅通过目录检查才允许本轮写入。旧目录继续巡检，后续采集失败也不能解除禁写。
+    heartbeat_allowed = False
     try:
+        try:
+            check_live_environment(cfg)
+            heartbeat_allowed = True
+        except LiveEnvironmentUnbound as exc:
+            environment_error = f"输出目录未绑定实盘环境，执行与采纳将被拒绝: {exc}"
         report = _collect_monitor_report(cfg, now=now)
+        if not heartbeat_allowed:
+            report.alerts.insert(0, environment_error)
     except Exception as exc:
         reason = _sanitized_error(cfg, exc)
         sanitized_tb = _sanitize_text(cfg, traceback.format_exc(), limit=4000).rstrip()
@@ -586,7 +595,7 @@ def run_monitor(
             webhook_sent = bool(send_monitor_alert(cfg, failure, now=now))
         except Exception as send_exc:  # 发送本身已脱敏记录；这里只保证退出码
             logger.error(f"[monitor] 巡检失败告警发送异常: {type(send_exc).__name__}")
-        if isinstance(exc, LiveEnvironmentError):
+        if not heartbeat_allowed or isinstance(exc, LiveEnvironmentError):
             logger.warning("[monitor] 环境绑定异常，跳过写入心跳文件以避免污染目标目录")
         else:
             _record_monitor_heartbeat(
@@ -614,6 +623,8 @@ def run_monitor(
             logger.error(f"[monitor] 风险告警发送异常: {type(send_exc).__name__}")
     else:
         logger.info("[monitor] 正常")
+    if not heartbeat_allowed:
+        return report.exit_code
     _record_monitor_heartbeat(
         cfg,
         now=now,
@@ -658,16 +669,9 @@ def _collect_monitor_report(cfg: dict, *, now: pd.Timestamp) -> MonitorReport:
     from data.deribit_history import index_name_for
     from deribit.executor import OptionsRebalancer
     from deribit.perp import PerpExecutor
-    from execution.environment import LiveEnvironmentUnbound, check_live_environment
     from execution.lock import live_execution_lock_age
     from run_trade.session import _actual_positions
 
-    # 审计 B-14：目录绑定的环境与当前配置冲突 → 抛出（走 B-16 巡检失败告警）；旧目录未绑定只告警、继续巡检
-    environment_error = ""
-    try:
-        check_live_environment(cfg)
-    except LiveEnvironmentUnbound as exc:
-        environment_error = f"输出目录未绑定实盘环境，执行与采纳将被拒绝: {exc}"
     running = live_execution_lock_age()  # 先探测：执行进程若在读取途中结束，至多漏一次豁免
     rebalancer = OptionsRebalancer(cfg)
     perp = PerpExecutor(rebalancer.rest, get_perp_symbol(cfg), cfg)
@@ -712,5 +716,4 @@ def _collect_monitor_report(cfg: dict, *, now: pd.Timestamp) -> MonitorReport:
         quotes=quotes, state_error=state_error,
         strategy_blockers=strategy_blockers, account_error=account_error,
         live_history=live_history_exists(),
-        environment_error=environment_error,
     )
