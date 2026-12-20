@@ -420,6 +420,8 @@ def evaluate_heartbeat(
 
     try:
         raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return _finish([f"监控心跳文件损坏（非 UTF-8 编码）: {path}"], [])
     except OSError as exc:
         return _finish(
             [f"监控心跳文件不可读 ({type(exc).__name__}): {path}"],

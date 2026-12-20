@@ -1134,3 +1134,19 @@ def test_wrap_does_not_pass_fallback_credentials_to_monitor(monkeypatch):
         channels=AlertChannelConfig(),
     )
     assert result.exit_code == 0
+
+
+@pytest.mark.parametrize("mode", ["check", "wrap"])
+def test_non_utf8_heartbeat_alerts_and_calls_hook(tmp_path, mode):
+    path = tmp_path / "hb.json"
+    path.write_bytes(b"\xff")
+    marker = tmp_path / "hook.json"
+    hook = _make_stub_script(tmp_path, "hook.py", f"import sys; open({str(marker)!r}, 'w').write(sys.stdin.read())")
+    args = [mode, "--heartbeat-file", str(path), "--alert-command", shlex.quote(str(hook)), "--json"]
+    if mode == "wrap":
+        args.extend(["--verify-heartbeat", "--", sys.executable, "-c", "pass"])
+    proc = subprocess.run([sys.executable, str(SCRIPT), *args], env=_isolated_env(tmp_path), capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 2
+    assert json.loads(proc.stdout)["dispatch"]["command_sent"] is True
+    payload = json.loads(marker.read_text())
+    assert payload["exit_code"] == 2 and "UTF-8" in payload["text"]
