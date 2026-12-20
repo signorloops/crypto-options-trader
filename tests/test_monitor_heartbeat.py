@@ -710,6 +710,7 @@ def test_wrap_timeout_missing_and_signal_exit_codes(tmp_path):
     )
     assert res_sig.exit_code == 128 + int(signal.SIGTERM)
     assert res_sig.dispatch.webhook_sent is True
+    assert "被信号 15 终止" in posted[-1]["text"]
 
 
 def test_wrap_verify_heartbeat_catches_silent_stale_zero_exit(tmp_path):
@@ -1254,3 +1255,10 @@ def test_secret_label_filtered_in_json_hook_and_generic_webhook(tmp_path, monkey
     for result in (marker.read_text(), json.dumps(posted), json.dumps(check.as_dict()), json.dumps(wrap.as_dict())):
         assert label not in result.upper()
     assert evaluate_heartbeat(tmp_path / "missing.json", env_label="desk-2", sanitization_cfgs=cfgs).env_label == "DESK-2"
+
+
+@pytest.mark.parametrize("code", [124, 127, 143])
+def test_explicit_exit_is_not_misclassified_as_wrapper_failure(code):
+    result = wrap_monitor_command([sys.executable, "-c", f"raise SystemExit({code})"], channels=AlertChannelConfig())
+    assert result.exit_code == code
+    assert f"非零退出 (exit={code})" in result.alerts[0]

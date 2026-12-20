@@ -813,12 +813,8 @@ def _classify_exit_code(exit_code: int) -> str:
         return "风控告警 (exit=2)"
     if exit_code == MONITOR_FAILURE_EXIT_CODE:
         return "巡检自身失败或配置/环境异常 (exit=1)"
-    if exit_code == EXIT_COMMAND_TIMEOUT:
-        return "命令执行超时 (exit=124)"
-    if exit_code == EXIT_COMMAND_NOT_FOUND:
-        return "命令不存在或不可执行 (exit=127)"
-    if exit_code > 128:
-        return f"被信号 {exit_code - 128} 终止 (exit={exit_code})"
+    if exit_code < 0:
+        return f"被信号 {-exit_code} 终止 (exit={128 - exit_code})"
     return f"非零退出 (exit={exit_code})"
 
 
@@ -877,13 +873,16 @@ def wrap_monitor_command(
             shell=False,
         )
         raw_output = proc.stdout or ""
+        classification = _classify_exit_code(proc.returncode)
         rc = 128 + abs(proc.returncode) if proc.returncode < 0 else int(proc.returncode)
     except subprocess.TimeoutExpired as exc:
         raw_output = _decode_partial_output(exc.stdout) + _decode_partial_output(exc.stderr)
         rc = EXIT_COMMAND_TIMEOUT
+        classification = f"命令执行超时 (exit={rc})"
         extra_reason = f"超过 {timeout:.0f} 秒未退出，已终止"
     except OSError as exc:
         rc = EXIT_COMMAND_NOT_FOUND
+        classification = f"命令不存在或不可执行 (exit={rc})"
         extra_reason = f"无法启动命令 ({type(exc).__name__})"
 
     finished_at = datetime.now(UTC)
@@ -948,7 +947,6 @@ def wrap_monitor_command(
             output_excerpt=excerpt,
         )
 
-    classification = _classify_exit_code(rc)
     alerts = [f"--monitor 包装执行异常: {classification}（命令: {Path(sanitized_cmd[0]).name}）"]
     if extra_reason:
         alerts.append(extra_reason)
