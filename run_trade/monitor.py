@@ -156,6 +156,39 @@ def _record_stress_loss(
         )
 
 
+def _planning_skip_detail(state: LiveExecutionState) -> str:
+    """仅解释本次 partial。审计跨轮保留，同日重跑不能沿用上一轮的原因。"""
+    if state.status != "partial" or not state.updated_at or not state.audit_log:
+        return ""
+    entry = state.audit_log[-1]
+    if (
+        not isinstance(entry, dict) or entry.get("kind") != "planning_skip"
+        or entry.get("at") != state.updated_at or entry.get("decision_date") != state.decision_date
+        or not isinstance(entry.get("legs"), list)
+    ):
+        return ""
+
+    labels = {
+        "A": "旧短腿未买回，风险仍在",
+        "B": "保护翼不可执行，存量短腿可能无保护",
+        "C": "旧保护未卖出",
+        "D": "新短腿未开",
+    }
+    details = []
+    for leg in entry["legs"]:
+        if not isinstance(leg, dict):
+            continue
+        phase, symbol, reason = leg.get("phase"), leg.get("instrument"), leg.get("reason")
+        if not all(isinstance(v, str) and v for v in (phase, symbol, reason)) or phase not in labels:
+            continue
+        # 原规划消息已含合约。巡检只展示原因，省略调整配置的建议。
+        reason = reason.partition("（便宜的保护/尾部腿")[0]
+        if symbol not in reason:
+            reason = f"{symbol} {reason}"
+        details.append(f"{phase} {labels[phase]}（{reason}）")
+    return "；规划跳过 " + "；".join(details) if details else ""
+
+
 def evaluate_monitor(
     cfg: dict,
     *,
@@ -275,7 +308,10 @@ def evaluate_monitor(
     if live_state.manual_review_required:
         report.alerts.append("降风险通道已触发紧急买回，待人工核对（核对后需运行 --adopt-state 解除）")
     if live_state.status != "confirmed":
-        report.alerts.append(f"上次执行状态为 {live_state.status}（{live_state.decision_date}），需人工核对后重跑")
+        report.alerts.append(
+            f"上次执行状态为 {live_state.status}（{live_state.decision_date}），需人工核对后重跑"
+            + _planning_skip_detail(live_state)
+        )
     # 审计 B-17：按巡检时刻调用统一交割谓词（08:00 UTC），不是按日期——到期日 08:00 前
     # 当日到期腿仍在交易所，记录有而交易所没有就是真实仓差。
     matched, mismatches = positions_match(

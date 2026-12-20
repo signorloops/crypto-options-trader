@@ -280,6 +280,7 @@ class RebalancePlanner:
         current: float,
         target: float,
         threshold: float,
+        skips: list[dict[str, str]],
     ) -> tuple[list[OrderPlan], list[str]]:
         if not reaches_threshold(target - current, threshold):
             return [], []
@@ -287,7 +288,12 @@ class RebalancePlanner:
         bid, ask, mark = self._book(symbol)
         mid = self._mid_from_book(bid, ask, mark)
         if mid is None or not math.isfinite(mid) or mid <= 0:
-            return [], [f"跳过 {symbol}: 无有效报价"]
+            reason = f"跳过 {symbol}: 无有效报价"
+            for delta, _label, is_close in self._order_slices(current, target):
+                if reaches_threshold(delta, threshold):
+                    phase = self._phase_for("buy" if delta > 0 else "sell", is_close)
+                    skips.append({"instrument": symbol, "phase": phase, "reason": reason})
+            return [], [reason]
 
         min_amount, amount_step, info = self._instrument_rules(symbol)
         orders: list[OrderPlan] = []
@@ -311,6 +317,9 @@ class RebalancePlanner:
             if message:
                 messages.append(message)
             if order is None:
+                if message:  # 小于调仓阈值的无操作不算规划跳过
+                    phase = self._phase_for("buy" if order_delta > 0 else "sell", is_close)
+                    skips.append({"instrument": symbol, "phase": phase, "reason": message})
                 continue
             if order.limit_price is not None:
                 # 沿用策略的入场价差上限。低价合约至少容纳 2 档盘口偏移和 1 档取整。
@@ -321,6 +330,7 @@ class RebalancePlanner:
                     detail = f"{symbol} {order.phase} 限价 {limit:g} 超出 mark 保护带或缺少有效 mark（mark={mark}）"
                     if order.phase != "A":
                         messages.append(f"跳过 {detail}")
+                        skips.append({"instrument": symbol, "phase": order.phase, "reason": messages[-1]})
                         continue
                     logger.warning("%s，保留 reduce_only 买回", detail)
                     messages.append(f"警告：{detail}，保留买回")
@@ -373,6 +383,7 @@ class RebalancePlanner:
         target_positions: dict[str, float],
         threshold: float,
         messages: list[str],
+        skips: list[dict[str, str]],
     ) -> tuple[list[OrderPlan], list[str], list[str], list[str]]:
         """降风险腿（A 买回短腿 / B mandatory hedge）不可执行时，从计划中移除
         依赖它们的 C（卖旧 long 保护）与 D（开新短腿）。
@@ -409,6 +420,7 @@ class RebalancePlanner:
                 )
                 messages.append(msg)
                 planning_errors.append(msg)
+                skips.append({"instrument": order.instrument, "phase": order.phase, "reason": msg})
                 continue
             kept.append(order)
         return kept, planning_errors, unexecutable, _dedupe(blocked)
@@ -427,12 +439,14 @@ class RebalancePlanner:
         all_instruments = sorted(set(current_dict.keys()) | set(target_positions.keys()))
         orders: list[OrderPlan] = []
         threshold = max(float(self.rebalance_threshold), 0.0)
+        skips: list[dict[str, str]] = []
         for sym in all_instruments:
             instrument_orders, instrument_messages = self._plan_instrument_orders(
                 sym,
                 float(current_dict.get(sym, 0.0)),
                 float(target_positions.get(sym, 0.0)),
                 threshold,
+                skips,
             )
             orders.extend(instrument_orders)
             messages.extend(instrument_messages)
@@ -443,6 +457,7 @@ class RebalancePlanner:
             target_positions=target_positions,
             threshold=threshold,
             messages=messages,
+            skips=skips,
         )
 
         return RebalanceResult(
@@ -456,4 +471,5 @@ class RebalancePlanner:
             planning_errors=planning_errors,
             unexecutable_instruments=unexecutable,
             blocked_dependents=blocked,
+            planning_skips=skips,
         )

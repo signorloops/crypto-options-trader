@@ -99,3 +99,4 @@ class RebalanceResult:
     planning_errors: list[str] = field(default_factory=list)
     unexecutable_instruments: list[str] = field(default_factory=list)
     blocked_dependents: list[str] = field(default_factory=list)
+    planning_skips: list[dict[str, str]] = field(default_factory=list)
