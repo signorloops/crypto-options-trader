@@ -20,6 +20,7 @@ from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import portfolio_risk_btc
 from deribit.rest import DeribitRest
+from execution.emergency_cancel import cancel_open_orders
 from execution.environment import (
     LiveEnvironmentUnbound,
     bind_live_environment,
@@ -227,30 +228,34 @@ def show_chain(cfg: dict) -> None:
 MAINNET_CONFIRM_WORD = "MAINNET"
 
 
-def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None) -> bool:
+def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None, cancel: bool = False) -> bool:
     """主网真金下单前的显式确认（硬伤审查 #10）。
 
     此前 --execute 打完一段 WARNING 就直接下单：配置里把 testnet 误写成 false、
     或在错误的终端里回车，都会立即动用真实资金。现要求二选一：
     - 交互终端：键入 MAINNET 确认；
     - 无人值守（cron）：显式传 --yes-mainnet。
-    非交互且未传 --yes-mainnet → 拒绝。testnet 不需要确认。
+    非交互且未传 --yes-mainnet → 拒绝。应急撤单只接受交互确认。testnet 不需要确认。
     """
-    if dcfg.get("testnet", False):
+    if dcfg.get("testnet", False) is True:
         return True
     logger.warning("=" * 60)
     logger.warning("*** MAINNET — 真实资金 ***")
     logger.warning(f"    host={dcfg.get('host', 'https://www.deribit.com')}")
-    logger.warning("    即将按目标组合下单，不可撤销")
+    logger.warning("    即将按策略标签撤挂单，不发平仓单" if cancel else "    即将按目标组合下单，不可撤销")
     logger.warning("=" * 60)
-    if assume_yes:
+    if assume_yes and not cancel:
         logger.warning("已通过 --yes-mainnet 确认主网执行")
         return True
     stdin = stdin if stdin is not None else sys.stdin
     if not stdin.isatty():
+        if cancel:
+            logger.error("主网撤单须在交互终端键入 MAINNET")
+            return False
         logger.error("主网 --execute 在非交互环境运行：必须显式传 --yes-mainnet（cron 用法见 README）")
         return False
-    print(f"输入 {MAINNET_CONFIRM_WORD} 确认在主网下单（其他任意输入取消）: ", end="", flush=True)
+    action = "撤挂单" if cancel else "下单"
+    print(f"输入 {MAINNET_CONFIRM_WORD} 确认在主网{action}（其他任意输入取消）: ", end="", flush=True)
     answer = stdin.readline().strip()
     if answer != MAINNET_CONFIRM_WORD:
         logger.error("未确认，已取消")
@@ -282,6 +287,11 @@ def main() -> int:
     g = parser.add_mutually_exclusive_group(required=True)
     g.add_argument("--plan", action="store_true")
     g.add_argument("--execute", action="store_true")
+    g.add_argument(
+        "--cancel-open-orders", action="store_true",
+        help="仅撤本策略标签前缀（前 24 字符加连字符）的期权和永续挂单，不平仓。请先停调度，主网须交互确认",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="与 --cancel-open-orders 同用，仅列出匹配挂单")
     g.add_argument("--account", action="store_true")
     g.add_argument("--chain", action="store_true")
     g.add_argument("--status", action="store_true")
@@ -299,8 +309,12 @@ def main() -> int:
         help="无人值守确认主网 --execute（cron 必需；交互终端可改为键入 MAINNET）",
     )
     args = parser.parse_args()
+    if args.dry_run and not args.cancel_open_orders:
+        parser.error("--dry-run 仅适用于 --cancel-open-orders")
+    if args.cancel_open_orders and args.yes_mainnet:
+        parser.error("--cancel-open-orders 不接受 --yes-mainnet")
     cfg = load_config()
-    if args.execute or args.adopt_state or args.bind_environment:
+    if args.execute or args.adopt_state or args.bind_environment or (args.cancel_open_orders and not args.dry_run):
         # 审计 B-15：旧环境 default.yaml 被忽略后合并结果改用包内默认值；有效差异未迁移时拒绝
         # 会下单 / 改写状态的入口（只读命令只告警）。
         drift = legacy_config_drift(cfg)
@@ -319,6 +333,15 @@ def main() -> int:
             return 0
         if args.bind_environment:
             return _bind_environment(cfg, assume_yes=args.yes_mainnet)
+        if args.cancel_open_orders:
+            if args.dry_run:
+                check_live_environment(cfg)
+                return cancel_open_orders(cfg, dry_run=True)
+            if not confirm_mainnet(cfg["deribit"], assume_yes=False, cancel=True):
+                return 1
+            with live_command_locks(cfg, record_history=False):
+                check_live_environment(cfg, bind=True)
+                return cancel_open_orders(cfg, dry_run=False)
         if args.adopt_state or args.execute:
             if args.execute and not confirm_mainnet(cfg.get("deribit", {}), assume_yes=args.yes_mainnet):
                 return 1
