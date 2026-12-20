@@ -455,3 +455,93 @@ def test_integer_order_id_normalized_and_recheck_issue_fails(account, monkeypatc
     assert invoke(monkeypatch) == 1
     assert calls == [("private/cancel", "123"), ("private/get_order_state", "123")]
     assert audit_records()[-1]["unhandled"][0]["order_id"] == "123"
+
+
+def test_cancel_and_verify_normalizes_cancel_amount_and_rejects_mismatch(account, monkeypatch):
+    """C2-FIX-C1：两步回包成交量均归一化为 float，不一致时判 unconfirmed 且不阻塞其余挂单。"""
+    _, exchange = account
+    first = seed(exchange)
+    second = seed(exchange, perp=True)
+    get = exchange.private_get
+
+    def stub(method, params):
+        result = get(method, params)
+        if params.get("order_id") == first:
+            if method == "private/cancel":
+                return dict(result, order_state="cancelled", filled_amount="0.5")
+            if method == "private/get_order_state":
+                return dict(result, order_state="cancelled", filled_amount=1.0)
+        if params.get("order_id") == second:
+            if method == "private/cancel":
+                return dict(result, order_state="cancelled", filled_amount="0.25")
+            if method == "private/get_order_state":
+                return dict(result, order_state="cancelled", filled_amount=0.25)
+        return result
+
+    monkeypatch.setattr(exchange, "private_get", stub)
+    assert invoke(monkeypatch) == 1
+    records = audit_records()
+    unconfirmed, = [r for r in records if r["event"] == "unconfirmed"]
+    assert unconfirmed["order_id"] == first
+    assert unconfirmed["mismatch"] == "filled_amount"
+    assert isinstance(unconfirmed["cancel_filled_amount"], float)
+    assert (unconfirmed["cancel_filled_amount"], unconfirmed["filled_amount"]) == (0.5, 1.0)
+    cancelled, = [r for r in records if r["event"] == "cancelled"]
+    assert cancelled["order_id"] == second
+    assert isinstance(cancelled["cancel_filled_amount"], float)
+    assert (cancelled["cancel_filled_amount"], cancelled["filled_amount"], cancelled["partial_fill"]) == (0.25, 0.25, True)
+
+
+@pytest.mark.parametrize("dup_rows_spec", [
+    [("open", None), ("filled", None)],
+    [("filled", None), ("open", None)],
+    [("open", "ETH-25DEC26-5000-C"), ("open", None)],
+    [("open", None), ("open", "ETH-25DEC26-5000-C")],
+])
+def test_duplicate_id_detection_is_order_independent_across_skipped_rows(account, monkeypatch, dup_rows_spec):
+    """C2-FIX-C2：同 ID 混有终态/跨币种行与 open 行时，无论排列顺序均隔离至 unhandled 且不撤销。"""
+    _, exchange = account
+    valid = seed(exchange)
+    get = exchange.private_get
+    template = dict(exchange.orders()[valid], order_id="dup-1")
+    cancelled_ids = []
+
+    def stub(method, params):
+        if method == "private/cancel":
+            cancelled_ids.append(params["order_id"])
+            return get(method, params)
+        rows = get(method, params)
+        if method.endswith("_by_currency"):
+            dup_rows = [
+                dict(template, order_state=state, **({"instrument_name": sym} if sym else {}))
+                for state, sym in dup_rows_spec
+            ]
+            return dup_rows + rows
+        return rows
+
+    monkeypatch.setattr(exchange, "private_get", stub)
+    assert invoke(monkeypatch) == 1
+    assert cancelled_ids == [valid]
+    assert exchange.orders()[valid]["order_state"] == "cancelled"
+    snapshot = audit_records()[0]
+    assert any(r["order_id"] == "dup-1" and r["reason"] == "重复订单 ID" for r in snapshot["unhandled"])
+
+
+def test_bind_environment_after_cancel_only_does_not_forge_live_history(account, monkeypatch):
+    """C2-FIX-C3：全新目录仅跑过 --cancel-open-orders 后再 --bind-environment，不伪造实盘历史。"""
+    cfg, _ = account
+    assert invoke(monkeypatch) == 0
+    assert not live_history_exists()
+    assert live_artifacts() == [default_state_path().with_name("emergency_cancel.jsonl")]
+
+    cfg["deribit"]["api_key"] = "rotated-key"
+    monkeypatch.setattr(sys, "argv", ["cot", "--bind-environment"])
+    assert cli.main() == 0
+    assert not live_history_exists()
+
+    # 已有交易产物（如 execution_state.json）时，--bind-environment 仍会标记实盘历史
+    default_state_path().write_text("{}")
+    cfg["deribit"]["api_key"] = "rotated-key-2"
+    monkeypatch.setattr(sys, "argv", ["cot", "--bind-environment"])
+    assert cli.main() == 0
+    assert live_history_exists()

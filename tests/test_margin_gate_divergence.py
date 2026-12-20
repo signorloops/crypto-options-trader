@@ -19,7 +19,7 @@ from conftest import make_rebalancer
 
 from models.instruments import PERP_COL
 from models.perp import InversePerpSpec
-from run_trade.margin_gate import _compare_stress, _projected_margin_allowed
+from run_trade.margin_gate import _compare_stress, _projected_margin_allowed, _reduction_verdict
 
 
 class _Rebalancer:
@@ -491,6 +491,17 @@ class NewRiskDirectionGateTest(unittest.TestCase):
             with self.subTest(pair=pair), patch("run_trade.margin_gate._positions_stress_btc", side_effect=pair):
                 result = _compare_stress({}, current={}, target=_NAKED, strategy=None, spot=_SPOT, now=_NOW, spec=_Perp().spec)
                 self.assertEqual(result is None, min(pair) < 0)
+
+    def test_reduction_verdict_note_mentions_invalid_stress_estimate(self) -> None:
+        """C4IND1-C2：压力损失无法比较时日志说明涵盖估算非法情形。"""
+        ok, detail = _reduction_verdict(
+            structural=True,
+            stress_cmp=None,
+            target_mm=0.05,
+            current_mm=0.10,
+        )
+        self.assertTrue(ok)
+        self.assertIn("或估算非法", detail)
 
     def test_invalid_position_stress_cannot_hide_behind_valid_book(self) -> None:
         for bad in (float("nan"), -0.01):

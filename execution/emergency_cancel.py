@@ -72,21 +72,22 @@ def _matching_orders(client: OptionsRebalancer) -> tuple[list[dict], list[dict]]
                 # 同一个 ID 对应多行时，连首次记录也不能安全撤销。
                 matches.pop(oid, None)
                 reason = "重复订单 ID"
-            elif state in ("filled", "cancelled", "rejected"):
-                continue
-            elif state != "open":
-                reason = "未确认 open 状态"
-            elif not isinstance(symbol, str) or not symbol.strip():
-                reason = "缺失合约名"
             else:
-                try:
-                    if not _matches_instrument(client, symbol, is_perp=is_perp):
-                        continue
-                except ValueError:
-                    reason = "非法合约名或到期日"
+                seen.add(oid)
+                if state in ("filled", "cancelled", "rejected"):
+                    continue
+                if state != "open":
+                    reason = "未确认 open 状态"
+                elif not isinstance(symbol, str) or not symbol.strip():
+                    reason = "缺失合约名"
                 else:
-                    reason = ""
-            seen.add(oid)
+                    try:
+                        if not _matches_instrument(client, symbol, is_perp=is_perp):
+                            continue
+                    except ValueError:
+                        reason = "非法合约名或到期日"
+                    else:
+                        reason = ""
             if reason:
                 issue = dict(order, order_id=oid or row.get("order_id"), order_state=state, reason=reason)
                 logger.error("未处理匹配挂单 %r，请人工核对", issue)
@@ -99,13 +100,15 @@ def _matching_orders(client: OptionsRebalancer) -> tuple[list[dict], list[dict]]
 def _cancel_and_verify(client: OptionsRebalancer, oid: str) -> tuple[bool, dict]:
     """撤单请求异常也要查询最终成交量。仅保留核对字段，避免记录异常中的敏感信息。"""
     details = {}
+    cancel_amount: float | None = None
     try:
         receipt = client.rest.private_get("private/cancel", {"order_id": oid})
         if not isinstance(receipt, dict) or normalize_order_id(receipt.get("order_id")) != oid:
             raise ValueError("撤单回包订单 ID 不符")
         details["cancel_state"] = receipt.get("order_state")
         details["cancel_filled_amount"] = receipt.get("filled_amount")
-        strict_filled_amount(receipt, order_id=oid)
+        cancel_amount = strict_filled_amount(receipt, order_id=oid)
+        details["cancel_filled_amount"] = cancel_amount
         if details["cancel_state"] != "cancelled":
             raise ValueError("撤单回包未确认")
     except Exception as exc:
@@ -124,6 +127,9 @@ def _cancel_and_verify(client: OptionsRebalancer, oid: str) -> tuple[bool, dict]
 
     details["filled_amount"] = amount
     if "error" in details or details["order_state"] != "cancelled":
+        return False, details
+    if cancel_amount is None or abs(cancel_amount - amount) > 1e-12:
+        details["mismatch"] = "filled_amount"
         return False, details
     details["partial_fill"] = amount > 0
     return True, details

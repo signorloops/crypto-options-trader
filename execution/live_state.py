@@ -102,9 +102,15 @@ def _valid_position_symbol(symbol: object) -> bool:
         return False
     if symbol == PERP_COL:
         return True
+    # _RAW_RE 为共享解析器，末尾 $ 在 Python 正则中会放行单个尾部换行；
+    # 优先在仓位校验层拒绝首尾空白与换行、纯空白标的及非有限/<=0 行权价，避免影响其他路径。
+    if symbol != symbol.strip() or "\n" in symbol or "\r" in symbol:
+        return False
     try:
         option = parse_option_symbol(symbol)
         if option is None:
+            return False
+        if not option.underlying.strip() or not math.isfinite(option.strike) or option.strike <= 0:
             return False
         # parse_option_symbol 只归一化到期日，非法日历日须在仓位核对前拦截。
         expiry_date(option.expiry_str)

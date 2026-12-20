@@ -1081,6 +1081,42 @@ class LocalStateContentScopeTest(_StateFileMixin, unittest.TestCase):
                     self.assertEqual(self.path.read_bytes(), before)
                     self.assertFalse(Path(str(self.path) + ".bak").exists())
 
+    def test_position_symbol_edge_cases_rejected_without_breaking_parser(self) -> None:
+        """C4IND1-C1：仓位符号校验拒绝尾部换行、首尾空白、纯空白标的与非有限/<=0 行权价。"""
+        bad_symbols = (
+            "BTC-25DEC26-85000-P\n",
+            "BTC-25DEC26-85000-P\r\n",
+            " BTC-25DEC26-85000-P",
+            "BTC-25DEC26-85000-P ",
+            "   -25DEC26-85000-P",
+            "\t-25DEC26-85000-P",
+            "BTC-25DEC26-0-P",
+            "BTC-25DEC26-0.0-P",
+            f"BTC-25DEC26-{'9' * 400}-P",
+        )
+        for field in ("actual_positions", "desired_positions"):
+            for symbol in bad_symbols:
+                with self.subTest(field=field, symbol=symbol):
+                    state = LiveExecutionState(**{field: {symbol: -1.0}})
+                    problems = state.content_problems()
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn(field, problems[0])
+                    self.assertIn(repr(symbol), problems[0])
+                    with self.assertRaises(StateContentError):
+                        state.save()
+                    self._write(_valid_state_payload(strategy=None, **{field: {symbol: -1.0}}))
+                    with self.assertRaises(StateContentError):
+                        LiveExecutionState.load()
+        # 合法多形态仓位符号仍全部放行
+        valid_positions = {
+            PERP_COL: 5.0,
+            "BTC-1JAN27-60000-C": -1.0,
+            "BTC_USDC-25DEC26-85000.5-P": 2.0,
+            "ETH-29FEB28-2500-P": -0.5,
+        }
+        valid = LiveExecutionState(actual_positions=valid_positions, desired_positions=valid_positions.copy())
+        self.assertEqual(valid.content_problems(), [])
+
     def test_non_finite_quantities_are_rejected(self) -> None:
         for bad in (math.nan, math.inf, True):
             with self.subTest(bad=bad):

@@ -347,7 +347,7 @@ def _reduction_verdict(
         if stress_cmp.increases:
             return False, f"压力损失上升（{notes[-1]}）"
     else:
-        notes.append("压力损失无法比较（缺 spot 或当前仓位）")
+        notes.append("压力损失无法比较（缺 spot、当前仓位或估算非法）")
     if target_mm is not None and current_mm is not None:
         compared += 1
         notes.append(f"交易所 MM {current_mm:.6f} → {target_mm:.6f} BTC")
