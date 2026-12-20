@@ -1150,3 +1150,33 @@ def test_non_utf8_heartbeat_alerts_and_calls_hook(tmp_path, mode):
     assert json.loads(proc.stdout)["dispatch"]["command_sent"] is True
     payload = json.loads(marker.read_text())
     assert payload["exit_code"] == 2 and "UTF-8" in payload["text"]
+
+
+@pytest.mark.parametrize(("action", "rc"), [
+    ("sys.exit(2)", 2),
+    ("time.sleep(10)", 124),
+    ("os.kill(os.getpid(), signal.SIGTERM)", 143),
+])
+def test_nul_in_output_keeps_wrapper_exit_and_hook_delivery(tmp_path, action, rc):
+    marker = tmp_path / "hook.json"
+    hook = _make_stub_script(
+        tmp_path, "hook.py",
+        "import os, sys, json\n"
+        f"json.dump([json.load(sys.stdin), os.environ['COT_ALERT_TEXT']], open({str(marker)!r}, 'w'))",
+    )
+    code = "import os, signal, sys, time; print('a'+chr(0)+'b', flush=True); " + action
+    result = wrap_monitor_command(
+        [sys.executable, "-c", code], channels=AlertChannelConfig(alert_command=shlex.quote(str(hook))),
+        command_timeout_seconds=0.5,
+    )
+    assert result.exit_code == rc and result.dispatch.command_sent is True
+    payload, text = json.loads(marker.read_text())
+    assert payload["exit_code"] == rc and "a\x00b" in payload["text"]
+    assert r"a\x00b" in text
+
+
+def test_hook_start_value_error_does_not_change_exit_code():
+    result = wrap_monitor_command(
+        [sys.executable, "-c", "raise SystemExit(2)"], channels=AlertChannelConfig(alert_command="bad\x00hook"),
+    )
+    assert result.exit_code == 2 and result.dispatch.command_sent is False

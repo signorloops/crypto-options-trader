@@ -663,13 +663,15 @@ def _run_alert_command_hook(
         "timestamp": now.astimezone(UTC).isoformat(),
     }
     child_env = {k: v for k, v in os.environ.items() if k not in _HOOK_STRIPPED_ENV_KEYS}
-    child_env.update({
+    hook_vars = {
         "COT_ALERT_SOURCE": source,
         "COT_ALERT_ENV": env_label,
         "COT_ALERT_EXIT_CODE": str(exit_code),
         "COT_ALERT_TITLE": title,
         "COT_ALERT_TEXT": text,
-    })
+    }
+    # execve 环境变量不能含 NUL；stdin JSON 仍保留原始语义。
+    child_env.update({key: value.replace("\x00", r"\x00") for key, value in hook_vars.items()})
 
     try:
         proc = subprocess.run(
@@ -757,18 +759,23 @@ def dispatch_secondary_alerts(
             post=post,
         )
     if has_command:
-        result.command_sent = _run_alert_command_hook(
-            channels,
-            source=source,
-            title=title,
-            text=text,
-            env_label=env_label,
-            exit_code=exit_code,
-            alerts=clean_alerts,
-            info=clean_info,
-            now=now,
-            sanitization_cfgs=sanitization_cfgs,
-        )
+        try:
+            result.command_sent = _run_alert_command_hook(
+                channels,
+                source=source,
+                title=title,
+                text=text,
+                env_label=env_label,
+                exit_code=exit_code,
+                alerts=clean_alerts,
+                info=clean_info,
+                now=now,
+                sanitization_cfgs=sanitization_cfgs,
+            )
+        except Exception as exc:
+            # 钩子配置或子进程启动异常也不能覆盖被包装命令的退出码。
+            logger.error("[heartbeat] 二级告警命令执行异常: %s", type(exc).__name__)
+            result.command_sent = False
     return result
 
 
