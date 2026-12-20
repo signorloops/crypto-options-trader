@@ -460,6 +460,24 @@ class PerpLandedFillsTest(unittest.TestCase):
             "steps": [{"action": "sell", "amount": 10.0, "reduce_only": False, "reason": "开仓"}],
         }
 
+    def test_truncated_history_blocks_reversal_recovery(self) -> None:
+        import time
+
+        from deribit.perp import PerpExecutionError
+
+        class Rest(_ReversalPerpRest):
+            def private_get(self, method, params):
+                if method == "private/get_order_history_by_instrument":
+                    return [{"label": "manual", "creation_timestamp": int(time.time() * 1000)} for _ in range(20)]
+                return super().private_get(method, params)
+
+        rest = Rest()
+        rest.pos = 0.0
+        plan = dict(self._plan(), reversal_open=True)
+        with self.assertRaisesRegex(PerpExecutionError, "订单状态未知.*截断"):
+            _make_perp_executor(rest).execute_plan(plan, dry_run=False, order_type="market")
+        self.assertEqual(rest.placed, [("private/sell", 10.0)])
+
     def test_lost_response_filled_during_cancel_race_counts_as_filled(self) -> None:
         rest = _LandedPerpRest(mode="lost_response_then_cancel_race")
         result = _make_perp_executor(rest).execute_plan(

@@ -579,6 +579,23 @@ class B07LabelPrefixSweepTest(unittest.TestCase):
             [],
         )
 
+    def test_single_leg_full_page_requires_history_before_since(self) -> None:
+        for oldest in (100, 101, None):
+            with self.subTest(oldest=oldest):
+                rows = [self._row(f"o{i}", "manual", oldest) for i in range(20)]
+                with self.assertRaisesRegex(OrderStateUnknown, "截断"):
+                    fills_by_label(self._Rest(rows), instrument=SHORT_PUT_1, label="cot-1", since_ms=100)
+
+    def test_single_leg_covered_page_preserves_fill_fields(self) -> None:
+        rows = [self._row("a", "cot-1", 200)] + [self._row(f"o{i}", "manual", 150) for i in range(18)]
+        expected = [{"order_id": "a", "order_state": "filled", "filled_amount": 0.5, "average_price": 0.02}]
+        self.assertEqual(fills_by_label(self._Rest(rows), instrument=SHORT_PUT_1, label="cot-1", since_ms=100), expected)
+        rows.append(self._row("old", "manual", 100))
+        with self.assertRaisesRegex(OrderStateUnknown, "截断"):
+            fills_by_label(self._Rest(rows), instrument=SHORT_PUT_1, label="cot-1", since_ms=100)
+        rows[-1]["creation_timestamp"] = 99
+        self.assertEqual(fills_by_label(self._Rest(rows), instrument=SHORT_PUT_1, label="cot-1", since_ms=100), expected)
+
 
 # ---------- B-08：首次 partial 只有 pending 时，采纳先按实际仓位收敛 pending ----------
 
