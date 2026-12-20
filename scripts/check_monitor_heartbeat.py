@@ -43,6 +43,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if __name__ == "__main__" and (not sys.path or sys.path[0] != _REPO_ROOT):
     sys.path.insert(0, _REPO_ROOT)
 
+from config import paths  # noqa: E402
 from models.option_math import coerce_utc  # noqa: E402
 from run_trade.alerts import (  # noqa: E402
     _check_channel_response,
@@ -52,6 +53,7 @@ from run_trade.alerts import (  # noqa: E402
     detect_webhook_format,
     fallback_sanitization_cfg,
     mask_webhook_url,
+    sanitize_monitor_label,
     sanitize_monitor_text,
 )
 from run_trade.monitor import (  # noqa: E402
@@ -86,6 +88,7 @@ _VALID_STATUS_BY_EXIT: dict[int, str] = {
 }
 
 _HOOK_STRIPPED_ENV_KEYS = frozenset({
+    "COT_ALERT_ENV_LABEL",
     "DERIBIT_API_KEY",
     "DERIBIT_API_SECRET",
     "COT_ALERT_WEBHOOK_URL",
@@ -275,8 +278,7 @@ def collect_sanitization_cfgs(
     cfgs: list[dict[str, Any]] = [cfg for cfg in extra_cfgs if isinstance(cfg, dict)]
 
     effective_cfg_dir = config_dir or environ.get("CRYPTO_OPTIONS_CONFIG_DIR", "").strip()
-    if effective_cfg_dir:
-        cfgs.extend(_best_effort_yaml_secrets(Path(effective_cfg_dir).expanduser()))
+    cfgs.extend(_best_effort_yaml_secrets(Path(effective_cfg_dir or paths.CONFIG_DIR).expanduser()))
 
     env_cfg = {
         "deribit": {
@@ -402,7 +404,7 @@ def evaluate_heartbeat(
             ok=ok,
             exit_code=EXIT_OK if ok else EXIT_HEARTBEAT_ALERT,
             heartbeat_path=Path(sanitize_text(str(path), sanitization_cfgs)),
-            env_label=label,
+            env_label=sanitize_monitor_label(label, sanitization_cfgs),
             alerts=clean_alerts,
             info=clean_info,
             age_seconds=age_seconds,
@@ -729,6 +731,7 @@ def dispatch_secondary_alerts(
         return DispatchResult(attempted=False, dry_run=channels.dry_run)
 
     sanitization_cfgs = [*sanitization_cfgs, channels.as_sanitization_cfg()]
+    env_label = sanitize_monitor_label(env_label, sanitization_cfgs)
     clean_alerts = [sanitize_text(str(item), sanitization_cfgs, limit=600) for item in alerts]
     clean_info = [sanitize_text(str(item), sanitization_cfgs, limit=600) for item in info]
     title, text = _format_alert_body(
@@ -854,7 +857,7 @@ def wrap_monitor_command(
     _require_nonnegative_finite("max_future_skew_seconds", max_future_skew_seconds)
 
     sanitization_cfgs = [*sanitization_cfgs, channels.as_sanitization_cfg()]
-    child_env = {k: v for k, v in os.environ.items() if not k.startswith("COT_FALLBACK_")}
+    child_env = {k: v for k, v in os.environ.items() if not k.startswith("COT_FALLBACK_") and k != "COT_ALERT_ENV_LABEL"}
     if verify_heartbeat:
         if heartbeat_path is None:
             raise ValueError("--verify-heartbeat 需要有效心跳路径")
@@ -898,6 +901,8 @@ def wrap_monitor_command(
         expected_network=expected_network,
         heartbeat=hb_data,
     )
+
+    resolved_env = sanitize_monitor_label(resolved_env, sanitization_cfgs)
 
     if rc == 0:
         if verify_heartbeat:

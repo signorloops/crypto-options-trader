@@ -112,14 +112,7 @@ def fallback_sanitization_cfg(env: Mapping[str, str]) -> dict:
     }}
 
 
-def sanitize_monitor_text(
-    cfg: dict | Sequence[dict],
-    text: str,
-    *,
-    limit: int | None = None,
-    webhook_replacement: str = "***",
-) -> str:
-    """合并各来源凭据和 webhook 变体后按长度降序一次脱敏，最后截断。"""
+def _monitor_targets(cfg: dict | Sequence[dict], webhook_replacement: str) -> dict[str, str] | None:
     targets: dict[str, str] = {}
     for config in ([cfg] if isinstance(cfg, dict) else cfg):
         for section, key in _SECRET_CFG_KEYS:
@@ -132,10 +125,32 @@ def sanitize_monitor_text(
                 try:
                     targets.update(_webhook_targets(stripped, _prepare_webhook_url(stripped), webhook_replacement))
                 except Exception:
-                    text = "webhook URL 异常，详情已隐藏"
-                    break
+                    return None
             else:
                 targets[value] = targets[stripped] = "***"
+    return targets
+
+
+def sanitize_monitor_label(label: str, cfgs: Sequence[dict]) -> str:
+    """标题与 generic webhook 会转换大小写，标签忽略大小写匹配后整体隐藏。"""
+    targets = _monitor_targets(cfgs, "***")
+    folded = label.casefold()
+    if targets is None or any(value.casefold() in folded for value in targets):
+        return "***"
+    return label
+
+
+def sanitize_monitor_text(
+    cfg: dict | Sequence[dict],
+    text: str,
+    *,
+    limit: int | None = None,
+    webhook_replacement: str = "***",
+) -> str:
+    """合并各来源凭据和 webhook 变体后按长度降序一次脱敏，最后截断。"""
+    targets = _monitor_targets(cfg, webhook_replacement)
+    if targets is None:
+        return "webhook URL 异常，详情已隐藏"
     text = _apply_replacements(text, targets)
     if limit is not None and len(text) > limit:
         return text[:limit] + "…"

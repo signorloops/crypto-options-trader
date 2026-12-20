@@ -1218,3 +1218,39 @@ write_monitor_heartbeat({{"deribit": {{"testnet": True}}}}, now=pd.Timestamp.now
     assert result.exit_code == 0
     replay = wrap_monitor_command([sys.executable, "-c", "pass"], channels=AlertChannelConfig(), heartbeat_path=path, verify_heartbeat=True)
     assert replay.exit_code == 2
+
+
+def test_watchdog_uses_default_config_dir_for_redaction(tmp_path, monkeypatch):
+    monkeypatch.delenv("CRYPTO_OPTIONS_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("config.paths.CONFIG_DIR", tmp_path)
+    (tmp_path / "account.yaml").write_text("deribit:\n  api_secret: DefaultFileSecret\n")
+    (tmp_path / "overrides.yaml").write_text("monitor:\n  feishu_secret: DefaultHookSecret\n")
+    cfgs = collect_sanitization_cfgs()
+    assert sanitize_text("DefaultFileSecret DefaultHookSecret", cfgs) == "*** ***"
+
+
+def test_secret_label_filtered_in_json_hook_and_generic_webhook(tmp_path, monkeypatch):
+    marker = tmp_path / "hook.json"
+    hook = _make_stub_script(
+        tmp_path, "hook.py",
+        "import json, os, sys\n"
+        "env = {k: v for k, v in os.environ.items() if k.startswith('COT_ALERT_')}\n"
+        f"json.dump([json.load(sys.stdin), env], open({str(marker)!r}, 'w'))",
+    )
+    secret = "FakeLabelSecret"
+    label = secret.upper()
+    monkeypatch.setenv("COT_ALERT_ENV_LABEL", label)
+    cfgs = [{"monitor": {"feishu_secret": secret}}]
+    posted = []
+    channels = AlertChannelConfig(webhook_url="https://hooks.invalid/fb", alert_command=shlex.quote(str(hook)))
+    dispatch = dispatch_secondary_alerts(
+        channels, source="monitor_heartbeat", source_title="Alert", env_label=label,
+        exit_code=2, alerts=["alert"], info=[], now=NOW_DT, sanitization_cfgs=cfgs,
+        post=lambda url, *, json, timeout: (posted.append(json), _FakeResp())[1],
+    )
+    assert dispatch.command_sent and dispatch.webhook_sent
+    check = evaluate_heartbeat(tmp_path / "missing.json", env_label=secret, sanitization_cfgs=cfgs)
+    wrap = wrap_monitor_command([sys.executable, "-c", "pass"], channels=channels, env_label=label, sanitization_cfgs=cfgs)
+    for result in (marker.read_text(), json.dumps(posted), json.dumps(check.as_dict()), json.dumps(wrap.as_dict())):
+        assert label not in result.upper()
+    assert evaluate_heartbeat(tmp_path / "missing.json", env_label="desk-2", sanitization_cfgs=cfgs).env_label == "DESK-2"
