@@ -255,6 +255,7 @@ def _persist_live_state(
     commit_strategy: bool = False,
     pending_strategy: dict | None = None,
     audit: dict | None = None,
+    planning_skips: list[dict[str, str]] | None = None,
     config_hash: str = "",
     manual_review_required: bool | None = None,
     adopted_ledger: LiveExecutionState | None = None,
@@ -297,7 +298,7 @@ def _persist_live_state(
         else (bool(previous.manual_review_required) if previous else False)
     )
 
-    LiveExecutionState(
+    state = LiveExecutionState(
         decision_date=decision_date,
         status=status,
         desired_positions={k: float(v) for k, v in desired.items() if abs(v) > 1e-9},
@@ -313,7 +314,26 @@ def _persist_live_state(
         audit_log=audit_log,
         config_hash=config_hash or (previous.config_hash if previous else ""),
         manual_review_required=review_flag,
-    ).save()
+    )
+    if not planning_skips:
+        state.save()
+        return
+
+    # 只有 C/D 跳过且没有其他方向的仓差才归为 benign，分类不参与状态或退出码计算。
+    skipped = {leg["instrument"] for leg in planning_skips}
+    benign = (
+        not review_flag
+        and all(leg["phase"] in {"C", "D"} for leg in planning_skips)
+        and all(
+            desired.get(sym, 0) == actual.get(sym, 0)
+            or (sym in skipped and desired.get(sym, 0) < actual.get(sym, 0))
+            for sym in desired.keys() | actual.keys()
+        )
+    )
+    state.save(audit_entry={
+        "kind": "planning_skip", "decision_date": decision_date,
+        "risk_class": "benign" if benign else "risk", "legs": planning_skips,
+    })
 
 
 def persist_converged_strategy(previous: LiveExecutionState, strategy: dict, audit: dict) -> LiveExecutionState:

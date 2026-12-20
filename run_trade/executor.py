@@ -838,6 +838,7 @@ def _execute_live_target(
     fills: list[dict] = []
     unverified_fills: list[dict] = []
     option_fills_collected = False
+    planning_skips = getattr(option_plan, "planning_skips", None)
     exec_cfg = cfg["execution"]
     perp_order_type = exec_cfg.get("perp_order_type", exec_cfg.get("order_type", "market"))
     perp_offset = exec_cfg.get("perp_limit_offset_pct", exec_cfg.get("limit_offset_pct", 0.002))
@@ -923,6 +924,7 @@ def _execute_live_target(
         order_ids.extend(option_result.confirmed_order_ids)
         fills.extend(getattr(option_result, "confirmed_orders", []))
         option_fills_collected = True
+        planning_skips = getattr(option_result, "planning_skips", planning_skips)
         if perp_errors:
             raise perp_errors[0]
         if not option_result.executed:
@@ -981,6 +983,7 @@ def _execute_live_target(
             commit_strategy=False,
             pending_strategy=proposed_strategy,
             audit=unverified_audit,
+            planning_skips=planning_skips,
             manual_review_required=True if raw_unverified else None,
         )
         _close_execution_intent(intent_id, decision_date=decision_date, status="partial", order_ids=order_ids)
@@ -1025,6 +1028,7 @@ def _execute_live_target(
             regime=regime,
             strategy=committed_blob,
             commit_strategy=committed_blob is not None,
+            planning_skips=planning_skips,
         )
     except Exception as exc:
         valid_fills, invalid_fills = _partition_valid_fills(fills)
@@ -1043,6 +1047,7 @@ def _execute_live_target(
             regime=regime,
             commit_strategy=False,
             pending_strategy=proposed_strategy,
+            planning_skips=planning_skips,
             audit=(
                 {
                     "kind": "unverified_fill_evidence",

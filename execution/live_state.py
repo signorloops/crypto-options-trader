@@ -709,16 +709,20 @@ class LiveExecutionState:
         except Exception:
             return False
 
-    def save(self, path: Path | None = None) -> None:
+    def save(self, path: Path | None = None, *, audit_entry: dict | None = None) -> None:
         if self.recovered_from_backup:
             raise StateReadError("禁止把 .bak 只读检查点直接写回")
         target = default_state_path() if path is None else Path(path)
+        # 让本轮审计与检查点共享时间戳，同日重跑也能区分历史记录。
+        updated_at = datetime.now(UTC).isoformat()
+        if audit_entry is not None:
+            self.audit_log.append({**audit_entry, "at": updated_at})
         # 复审 R6 / R10：生产端按与读端一致的规则做写前自检，绝不写出下一次 load 拒绝的损坏检查点。
         problems = self.content_problems() + self.strategy_problems()
         if problems:
             raise StateContentError(target, problems, self)
         ensure_output_dirs()
-        self.updated_at = datetime.now(UTC).isoformat()
+        self.updated_at = updated_at
         # 审计 B-02：只有通过校验的旧主文件才允许轮转覆盖 .bak，保护最近一次验证通过的备份。
         rotate_backup = target.exists() and self._is_valid_state_file(target)
         # 原子写协议（tmp + fsync + .bak 轮转 + 目录 fsync）见 io_durability.atomic_replace
