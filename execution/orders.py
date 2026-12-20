@@ -250,14 +250,14 @@ def _history_fills(
     matches,
     desc: str,
     since_ms: int,
+    check_truncation: bool,
     count: int = 20,
-    require_complete: bool = False,
+    include_direction_label: bool = False,
 ) -> list[dict]:
     """订单历史清扫的唯一实现：返回 since_ms 之后、``matches(label)`` 为真且已成交的订单。
 
-    require_complete：历史回包恰好装满 ``count`` 条、且最旧一条仍不早于 since_ms 时，
-    无法证明窗口内的订单已全部列出（更早的可能被截断），抛 OrderStateUnknown（审计 B-07
-    采纳核对；单腿清扫只看本轮刚提交的一条，不需要）。
+    check_truncation：满页时须有记录早于 since_ms，否则无法证明窗口完整，抛 OrderStateUnknown。
+    include_direction_label：仅采纳核对需要额外字段，单腿清扫保持原成交格式。
     """
     try:
         history = rest.private_get(
@@ -273,11 +273,12 @@ def _history_fills(
         )
     fills: list[dict] = []
     oldest_ms: int | None = None
+    full_page = check_truncation and len(history) >= count
     # 交易所历史从新到旧，按成交账本的追加顺序返回，供后续 FIFO 核销。
     for order in reversed(history):
         if not isinstance(order, dict):
             raise OrderStateUnknown(f"{instrument} 订单历史含非对象条目，{desc} 成交未知")
-        if require_complete:
+        if full_page:
             try:
                 row_ms = int(order.get("creation_timestamp"))
             except (TypeError, ValueError, OverflowError):
@@ -305,11 +306,11 @@ def _history_fills(
             "filled_amount": amount,
             "average_price": fill_average_price(order),
         }
-        if require_complete:
+        if include_direction_label:
             # 采纳核对需要原始方向与 label 才能列出缺口；单腿清扫的方向由已知下单步骤给定。
             fill.update(direction=order.get("direction"), label=order.get("label"))
         fills.append(fill)
-    if require_complete and len(history) >= count and (oldest_ms is None or oldest_ms >= since_ms):
+    if full_page and (oldest_ms is None or oldest_ms >= since_ms):
         raise OrderStateUnknown(
             f"{instrument} 订单历史回包已满 {count} 条且未覆盖到 {since_ms}，{desc} 的成交可能被截断"
         )
@@ -328,11 +329,11 @@ def fills_by_label(
     可成交限价（ask×(1+offset)）常在提交瞬间成交：响应丢失时订单已不在挂单里，
     reconcile_after_transient 找不到它，旧实现记零成交跳过——权利金漏记（F5）。
     label 是确定性的（同合约 / 方向 / 数量 / 目标），since_ms 排除更早运行的同名订单。
-    查询失败抛 OrderStateUnknown。返回字段与 _capture_partial_fill 一致。
+    查询失败或历史可能截断时抛 OrderStateUnknown。返回字段与 _capture_partial_fill 一致。
     """
     return _history_fills(
         rest, instrument=instrument, matches=lambda value: value == label,
-        desc=f"label={label}", since_ms=since_ms,
+        desc=f"label={label}", since_ms=since_ms, check_truncation=True,
     )
 
 
@@ -355,7 +356,8 @@ def fills_by_label_prefix(
     return _history_fills(
         rest, instrument=instrument,
         matches=lambda value: isinstance(value, str) and value.startswith(head),
-        desc=f"label 前缀 {head}", since_ms=since_ms, count=count, require_complete=True,
+        desc=f"label 前缀 {head}", since_ms=since_ms, count=count,
+        check_truncation=True, include_direction_label=True,
     )
 
 

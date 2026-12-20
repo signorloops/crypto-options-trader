@@ -752,6 +752,18 @@ class OrderStateUnknownTest(unittest.TestCase):
         self.assertNotIn(NEW_SHORT, [inst for inst, _label in rest.submitted])
         self.assertGreaterEqual(failures, 1)
 
+    def test_truncated_history_aborts_round_instead_of_skipping_buyback(self) -> None:
+        history = [{"label": "manual", "creation_timestamp": self._now_ms()} for _ in range(20)]
+        rest = self._submit_timeout_rest(history)
+        plan = _plan([
+            _order(instrument=SHORT, action="buy", reduce_only=True, phase="A"),
+            _order(instrument=HEDGE, phase="B", label="test-b"),
+        ])
+        self.assertEqual(_rebalancer(rest)._execute_orders(plan), (0, 1))
+        self.assertEqual(rest.submitted, [SHORT])
+        self.assertEqual(plan.confirmed_orders, [])
+        self.assertTrue(any("订单状态未知" in m and "截断" in m for m in plan.messages))
+
     def test_unknown_state_aborts_round_even_for_reduce_only_leg(self) -> None:
         """F6：查挂单失败 → ABORTED（旧实现 SKIPPED 后继续，后续腿与孤儿单并存）。"""
         rest = self._submit_timeout_rest([], lookup_fails=True)
