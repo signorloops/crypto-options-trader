@@ -12,6 +12,7 @@ import sys
 
 import pandas as pd
 
+from config.environment import LiveEnvironment, live_environment
 from config.loader import legacy_config_drift, load_config
 from config.logging_setup import log_setup
 from config.paths import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs
@@ -20,7 +21,7 @@ from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import portfolio_risk_btc
 from deribit.rest import DeribitRest
-from execution.emergency_cancel import cancel_open_orders
+from execution.emergency_cancel import cancel_open_orders, effective_cancel_prefix
 from execution.environment import (
     LiveEnvironmentUnbound,
     bind_live_environment,
@@ -228,7 +229,7 @@ def show_chain(cfg: dict) -> None:
 MAINNET_CONFIRM_WORD = "MAINNET"
 
 
-def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None, cancel: bool = False) -> bool:
+def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None, cancel_target: tuple[LiveEnvironment, str] | None = None) -> bool:
     """主网真金下单前的显式确认（硬伤审查 #10）。
 
     此前 --execute 打完一段 WARNING 就直接下单：配置里把 testnet 误写成 false、
@@ -241,7 +242,12 @@ def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None, cancel: bool = 
         return True
     logger.warning("=" * 60)
     logger.warning("*** MAINNET — 真实资金 ***")
-    logger.warning(f"    host={dcfg.get('host', 'https://www.deribit.com')}")
+    cancel = cancel_target is not None
+    if cancel_target is not None:
+        env, prefix = cancel_target
+        logger.warning("    network=%s host=%s currency=%s account=%s prefix=%r", env.network, env.host, env.currency, env.account, prefix)
+    else:
+        logger.warning(f"    host={dcfg.get('host', 'https://www.deribit.com')}")
     logger.warning("    即将按策略标签撤挂单，不发平仓单" if cancel else "    即将按目标组合下单，不可撤销")
     logger.warning("=" * 60)
     if assume_yes and not cancel:
@@ -265,8 +271,6 @@ def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None, cancel: bool = 
 
 def _bind_environment(cfg: dict, *, assume_yes: bool) -> int:
     """--bind-environment（审计 B-14）：持锁把输出目录显式绑定到当前环境。主网须与 --execute 同样确认。"""
-    from config.environment import live_environment
-
     env = live_environment(cfg)
     logger.warning(f"即将把输出目录绑定到 {env.describe()}；现有实盘文件: {[p.name for p in live_artifacts()] or '无'}")
     logger.warning("请确认这些文件（状态、fills、权利金池、执行日志、cache）确实属于该网络与账户")
@@ -289,7 +293,7 @@ def main() -> int:
     g.add_argument("--execute", action="store_true")
     g.add_argument(
         "--cancel-open-orders", action="store_true",
-        help="仅撤本策略标签前缀（前 24 字符加连字符）的期权和永续挂单，不平仓。请先停调度，主网须交互确认",
+        help="仅撤本策略标签前缀（前 24 字符加连字符）的期权和永续挂单，按快照逐笔撤销并复查，不平仓。请先停调度，主网须交互确认",
     )
     parser.add_argument("--dry-run", action="store_true", help="与 --cancel-open-orders 同用，仅列出匹配挂单")
     g.add_argument("--account", action="store_true")
@@ -314,9 +318,9 @@ def main() -> int:
     if args.cancel_open_orders and args.yes_mainnet:
         parser.error("--cancel-open-orders 不接受 --yes-mainnet")
     cfg = load_config()
-    if args.execute or args.adopt_state or args.bind_environment or (args.cancel_open_orders and not args.dry_run):
+    if args.execute or args.adopt_state or args.bind_environment or args.cancel_open_orders:
         # 审计 B-15：旧环境 default.yaml 被忽略后合并结果改用包内默认值；有效差异未迁移时拒绝
-        # 会下单 / 改写状态的入口（只读命令只告警）。
+        # 会下单 / 改写状态的入口。撤单预览与正式撤单共用同一配置门槛。
         drift = legacy_config_drift(cfg)
         if drift:
             logger.error(
@@ -334,10 +338,11 @@ def main() -> int:
         if args.bind_environment:
             return _bind_environment(cfg, assume_yes=args.yes_mainnet)
         if args.cancel_open_orders:
+            prefix = effective_cancel_prefix(cfg)
+            env = check_live_environment(cfg)
             if args.dry_run:
-                check_live_environment(cfg)
                 return cancel_open_orders(cfg, dry_run=True)
-            if not confirm_mainnet(cfg["deribit"], assume_yes=False, cancel=True):
+            if not confirm_mainnet(cfg.get("deribit", {}), assume_yes=False, cancel_target=(env, prefix)):
                 return 1
             with live_command_locks(cfg, record_history=False):
                 check_live_environment(cfg, bind=True)
