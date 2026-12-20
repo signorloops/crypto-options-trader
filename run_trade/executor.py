@@ -373,9 +373,8 @@ def _check_local_state_content(live_state: LiveExecutionState) -> None:
     与 P3-5 的边界：文件不可读 / JSON 损坏 / 根本不是状态文件 / 仅剩 .bak 是
     ``StateReadError``（拒绝、不进通道），不经过这里。
 
-    试解析只证明 ``strategy_from_dict`` 能跑通：它对嵌套字段宽松（复审 B-R1，如
-    premium.ledger 元素、quote 数值字段不核对），这类损坏仍可能到 propose 才抛普通异常、
-    不进通道。
+    字段核对覆盖顶层仓位合约名和到期日。试解析同时核对 premium.ledger 条目、
+    quote 数值等嵌套字段。与交易所实际仓位的一致性由后续 positions_match 核对。
     """
     problems = live_state.content_problems() + live_state.strategy_problems()
     if problems:

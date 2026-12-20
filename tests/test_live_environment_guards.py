@@ -10,7 +10,8 @@ import pytest
 from conftest import FakeDeribitRest, make_rebalancer
 
 from config.loader import live_config_hash, live_config_json, load_config
-from execution.live_state import LiveExecutionState, StateContentError, StateReadError
+from execution.environment import check_live_environment
+from execution.live_state import LiveExecutionState, StateContentError, StateReadError, default_state_path
 from run_trade.executor import _resolve_strategy_target, run_strategy
 from run_trade.monitor import run_monitor
 from run_trade.session import _persist_live_state
@@ -152,6 +153,27 @@ def test_monitor_reports_unreadable_state_and_index_failure():
             alerts = send.call_args.args[1].alerts
             assert any("指数价" in msg for msg in alerts)
             assert any(text in msg for msg in alerts)
+
+
+@pytest.mark.parametrize("field", ["actual_positions", "desired_positions"])
+def test_monitor_reports_invalid_position_symbol_as_content_alert(field):
+    cfg = load_config()
+    cfg["deribit"].update(testnet=True, api_key="offline-id")
+    check_live_environment(cfg, bind=True)
+    LiveExecutionState(decision_date="2026-12-10").save()
+    path = default_state_path()
+    payload = json.loads(path.read_text())
+    symbol = "BTC-20260230-85000-P"
+    payload[field] = {symbol: -1}
+    path.write_text(json.dumps(payload))
+    rest = FakeDeribitRest()
+    rest.public_get = MagicMock(return_value={"index_price": 60000})
+    with (
+        patch("deribit.executor.DeribitRest", return_value=rest),
+        patch("run_trade.alerts.send_monitor_alert") as send,
+    ):
+        assert run_monitor(cfg, now=pd.Timestamp("2026-12-10 12:00", tz="UTC")) == 2
+        assert any("本地状态不可用" in msg and field in msg and symbol in msg for msg in send.call_args.args[1].alerts)
 
 
 def test_monitor_with_committed_strategy_fetches_actual_quotes():

@@ -19,7 +19,7 @@ from conftest import make_rebalancer
 
 from models.instruments import PERP_COL
 from models.perp import InversePerpSpec
-from run_trade.margin_gate import _projected_margin_allowed
+from run_trade.margin_gate import _compare_stress, _projected_margin_allowed
 
 
 class _Rebalancer:
@@ -485,6 +485,12 @@ class NewRiskDirectionGateTest(unittest.TestCase):
                     strategy=_payload({_PUT: -book}), spot=_SPOT, now=_NOW,
                 )
                 self.assertEqual(allowed, book == target)
+
+    def test_negative_stress_on_either_side_is_not_comparable(self) -> None:
+        for pair in ((-0.01, 0.0), (0.0, -0.01), (0.0, 0.0)):
+            with self.subTest(pair=pair), patch("run_trade.margin_gate._positions_stress_btc", side_effect=pair):
+                result = _compare_stress({}, current={}, target=_NAKED, strategy=None, spot=_SPOT, now=_NOW, spec=_Perp().spec)
+                self.assertEqual(result is None, min(pair) < 0)
 
     def test_invalid_position_stress_cannot_hide_behind_valid_book(self) -> None:
         for bad in (float("nan"), -0.01):
