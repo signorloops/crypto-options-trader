@@ -281,6 +281,7 @@ class ReviewA3RegressionTest(_StateFileMixin, unittest.TestCase):
             decision_date=D, status="partial",
             desired_positions={B_NEW: -1.0}, actual_positions={B_NEW: -0.6},
             fills=[_fill(A_OLD, "buy", 1.0, 0.005, "a1"), _fill(B_NEW, "sell", 0.6, 0.013, "d1")],
+            gross_option_cashflow_btc=0.6 * 0.013 - 0.005,
             strategy=prev, pending_strategy=pending,
         ).save()
 

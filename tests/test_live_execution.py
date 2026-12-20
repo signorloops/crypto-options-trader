@@ -237,7 +237,11 @@ class LiveExecutionTest(unittest.TestCase):
         # 但 gross_option_cashflow_btc 必须保持累计（不受 fills 列表长度影响）。
         previous = LiveExecutionState(
             gross_option_cashflow_btc=5.0,
-            fills=[{"order_id": f"old-{index}"} for index in range(1000)],
+            fills=[
+                {"order_id": f"old-{index}", "instrument": "BTC-260731-90000-P", "action": "sell",
+                 "filled_amount": 1.0, "average_price": 0.005}
+                for index in range(1000)
+            ],
         )
         captured: list[LiveExecutionState] = []
         new_fill = {
