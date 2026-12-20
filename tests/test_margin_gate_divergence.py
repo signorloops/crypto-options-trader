@@ -144,8 +144,8 @@ class MarginGateTwoChecksTest(unittest.TestCase):
         )
         self.assertTrue(allowed)
 
-    def test_no_spot_checks_exchange_mm_only(self) -> None:
-        """无 spot 时无法估算现货压力损失，只校验交易所 MM。"""
+    def test_no_spot_rejects_even_with_low_exchange_mm(self) -> None:
+        """无 spot 时无法估算压力损失，交易所 MM 达标也不能放行。"""
         rebalancer = _Rebalancer(api_mm=0.05)
         with patch("run_trade.margin_gate.portfolio_risk_btc") as risk:
             allowed = _projected_margin_allowed(
@@ -161,7 +161,7 @@ class MarginGateTwoChecksTest(unittest.TestCase):
                 spot=None,
             )
             risk.assert_not_called()
-        self.assertTrue(allowed)
+        self.assertFalse(allowed)
 
 if __name__ == "__main__":
     unittest.main()
@@ -195,6 +195,7 @@ class ReduceOnlyMarginGateTest(unittest.TestCase):
             target=target,
             current=current,
             regime="normal",
+            spot=100_000.0,
         )
 
     def test_reduce_only_rebalance_allowed_when_over_limit(self) -> None:
@@ -407,14 +408,14 @@ class RiskMeasureReductionGateTest(unittest.TestCase):
                 )
 
     def test_reducing_short_perp_blocked_when_exchange_mm_rises(self) -> None:
-        """无 spot（压力无法比较）时由交易所 MM 判定：去掉覆盖后 MM 上升 → 拦。"""
+        """去掉覆盖后交易所 MM 上升且超限，即使压力在预算内也要拦。"""
 
         def mm_fn(positions: dict[str, float]) -> float:
-            return 0.10 if _SPEC.symbol in positions else 0.30  # 裸 Put 的 MM 更高
+            return 0.10 if _SPEC.symbol in positions else 3.0  # 裸 Put 的 MM 更高
 
         cfg = {"margin": {**_LIMITS, "exchange_mm_limit": 0.20}}
         self.assertFalse(
-            _gate(current=_COVERED, target={_PUT: -1.0}, equity=1.0, mm_fn=mm_fn, cfg=cfg, spot=None),
+            _gate(current=_COVERED, target={_PUT: -1.0}, equity=10.0, mm_fn=mm_fn, cfg=cfg),
         )
 
     def test_exchange_mm_rise_blocks_even_if_stress_falls(self) -> None:
