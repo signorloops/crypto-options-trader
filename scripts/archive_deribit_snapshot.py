@@ -19,14 +19,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import pickle
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import yaml
 
 from config.logging_setup import log_setup
 from config.paths import OUTPUT_DIR
@@ -94,6 +97,48 @@ def _daily_sidecar(daily_path: Path) -> Path:
     return daily_path.with_suffix(".json")
 
 
+def _is_legacy_archive(manifest: dict, currency: str) -> bool:
+    """识别旧写入器的无版本清单，避免把版本行前截断的 v2 当作旧包。"""
+    if manifest.get("source") != ARCHIVE_SOURCE or manifest.get("currency") != currency:
+        return False
+    if set(manifest) == {"source", "currency"}:
+        return True  # 兼容精简版旧清单
+    # 旧 save_bundle 先写统计字段再写 metadata，v2 则先写 metadata。
+    return list(manifest)[:5] == ["source", "n_days", "n_snapshots", "has_funding_8h", "has_delivery_prices"]
+
+
+def _aux_checksums(path: Path, currency: str) -> tuple[dict[str, Any], bool]:
+    """返回旧摘要及是否强制逐文件校验。仅无清单和可识别的旧包允许无摘要。"""
+    try:
+        manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, False
+    except Exception as exc:
+        logger.warning("%s 无法读取，残留辅助 CSV 将置空: %s", path, exc)
+        return {}, True
+    if not isinstance(manifest, dict):
+        logger.warning("%s 顶层非 mapping，残留辅助 CSV 将置空", path)
+        return {}, True
+
+    files = manifest.get("files", {})
+    if not isinstance(files, dict):
+        logger.warning("%s 的 files 字段非 mapping，残留辅助 CSV 将置空", path)
+        return {}, True
+    if "bundle_format" not in manifest:
+        if not _is_legacy_archive(manifest, currency):
+            logger.warning("%s 无版本且无法识别为旧包，拒绝未校验的辅助 CSV", path)
+            return files, True
+    else:
+        version = manifest["bundle_format"]
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            logger.warning("%s 的 bundle_format 非法，残留辅助 CSV 将置空", path)
+            return {}, True
+        if version >= 2:
+            return files, True
+    logger.warning("%s 为旧版清单，未登记的辅助 CSV 无法验证，将按兼容策略保留", path)
+    return files, False
+
+
 def rebuild_bundle_from_daily(
     archive_dir: Path | str,
     *,
@@ -140,61 +185,7 @@ def rebuild_bundle_from_daily(
         snapshots.append(snap)
         closes[day] = spot
 
-    # 审计 N-01 / R-04：保留残留辅助 CSV 前，区分两类旧目录：
-    # - 无 manifest.yaml 或旧版 format-1 manifest.yaml（合法 dict 且 bundle_format is None / < 2，
-    #   且 files 为空或合法 dict）：未在 files 中登记的辅助 CSV 允许保留（已登记的仍核对 sha256）；
-    # - manifest.yaml 存在但无法解析 / 非 dict / bundle_format 非法或 >= 2 / files 字段非法：
-    #   一律要求在可信的 old_manifest_files 中找到匹配 sha256 才保留，否则告警置空（待下次归档补拉），
-    #   避免旧 manifest 损坏或混入未登记坏 CSV 时被重签洗白进新包。
-    old_manifest_files: dict[str, Any] = {}
-    require_aux_checksum = False
-    old_manifest_path = root / "manifest.yaml"
-    if old_manifest_path.exists():
-        try:
-            import yaml
-
-            parsed_manifest = yaml.safe_load(old_manifest_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning("%s 无法读取，残留辅助 CSV 无法校验，重建后将置空: %s", old_manifest_path, exc)
-            require_aux_checksum = True
-        else:
-            if not isinstance(parsed_manifest, dict):
-                logger.warning(
-                    "%s 顶层非 mapping（%s），残留辅助 CSV 无法校验，重建后将置空",
-                    old_manifest_path,
-                    type(parsed_manifest).__name__,
-                )
-                require_aux_checksum = True
-            else:
-                bundle_format = parsed_manifest.get("bundle_format")
-                raw_files = parsed_manifest.get("files")
-                if bundle_format is not None and (isinstance(bundle_format, bool) or not isinstance(bundle_format, int)):
-                    logger.warning(
-                        "%s 的 bundle_format 非法（%r），残留辅助 CSV 无法校验，重建后将置空",
-                        old_manifest_path,
-                        bundle_format,
-                    )
-                    require_aux_checksum = True
-                elif bundle_format is not None and bundle_format >= 2:
-                    require_aux_checksum = True
-                    if isinstance(raw_files, dict):
-                        old_manifest_files = raw_files
-                    else:
-                        logger.warning(
-                            "%s（bundle_format=%d）缺少合法的 files 校验清单，残留辅助 CSV 将置空",
-                            old_manifest_path,
-                            bundle_format,
-                        )
-                elif raw_files is None:
-                    old_manifest_files = {}
-                elif isinstance(raw_files, dict):
-                    old_manifest_files = raw_files
-                else:
-                    logger.warning(
-                        "%s 的 files 字段非 mapping，残留辅助 CSV 无法校验，重建后将置空",
-                        old_manifest_path,
-                    )
-                    require_aux_checksum = True
+    old_manifest_files, require_aux_checksum = _aux_checksums(root / "manifest.yaml", currency)
 
     aux: dict[str, pd.Series] = {}
     for name, col in (("funding_8h.csv", "rate_8h"), ("delivery_prices.csv", "price")):
@@ -210,25 +201,17 @@ def rebuild_bundle_from_daily(
             )
             aux[name] = pd.Series(dtype=float)
             continue
-        if name in old_manifest_files:
-            import hashlib
-
-            expected = old_manifest_files[name]
-            try:
-                actual_digest = hashlib.sha256(aux_path.read_bytes()).hexdigest()
-            except OSError as exc:
-                logger.warning("%s 无法读取，重建后置空: %s", aux_path, exc)
-                aux[name] = pd.Series(dtype=float)
-                continue
-            if not isinstance(expected, str) or not expected or actual_digest != expected:
+        try:
+            # 校验和解析必须使用同一份字节，防止两次打开之间路径被替换。
+            data = aux_path.read_bytes()
+            if name in old_manifest_files and hashlib.sha256(data).hexdigest() != old_manifest_files[name]:
                 logger.warning(
                     "%s 校验和与旧 manifest 不符（疑似截断或混源），重建后置空（待下次归档补拉）",
                     aux_path,
                 )
                 aux[name] = pd.Series(dtype=float)
                 continue
-        try:
-            aux[name] = read_series_csv(aux_path, col)
+            aux[name] = read_series_csv(BytesIO(data), col)
         except (OSError, ValueError, KeyError, IndexError) as exc:
             logger.warning("%s 无法读取，重建后置空: %s", aux_path, exc)
             aux[name] = pd.Series(dtype=float)

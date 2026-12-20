@@ -336,6 +336,68 @@ class TestR04RebuildBundleAuxManifestVerification(unittest.TestCase):
             ):
                 archive_public_snapshot(self.root, rest=_Rest(spot))
 
+    def test_parseable_truncation_never_resigns_unverified_aux(self) -> None:
+        from data.historical import load_bundle
+        from scripts.archive_deribit_snapshot import main as archive_main
+
+        # 旧 format-2 写入顺序是 source、元数据、计数、版本、摘要。
+        prefix = (
+            "source: deribit_public_archive\ncurrency: BTC\nhost: https://archive.invalid\n"
+            "n_days: 2\nn_snapshots: 2\nhas_funding_8h: true\nhas_delivery_prices: true\n"
+        )
+        for manifest in ("{}", prefix, prefix + "bundle_format:", "bundle_format: null", "bundle_format: 0",
+                         "bundle_format: -1", "bundle_format: 1\nfiles:", "source: deribit_public_archive"):
+            with self.subTest(manifest=manifest):
+                self._make_archive_two_days()
+                (self.root / "funding_8h.csv").write_text(",rate_8h\n2026-12-11,0.9999\n")
+                (self.root / "manifest.yaml").write_text(manifest)
+                with patch("scripts.archive_deribit_snapshot.log_setup"):
+                    self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
+                rebuilt = load_bundle(self.root)
+                self.assertTrue(rebuilt.funding_8h.empty)
+                self.assertTrue(rebuilt.delivery_prices.empty)
+                self.assertFalse((self.root / "funding_8h.csv").exists())
+
+    def test_version_first_and_recognizable_legacy_compatibility(self) -> None:
+        from scripts.archive_deribit_snapshot import rebuild_bundle_from_daily
+
+        self._make_archive_two_days()
+        path = self.root / "manifest.yaml"
+        self.assertTrue(path.read_text().startswith("bundle_format: 2\n"))
+        for legacy in (
+            "bundle_format: 1\n",
+            "source: deribit_public_archive\nn_days: 2\nn_snapshots: 2\nhas_funding_8h: true\n"
+            "has_delivery_prices: true\ncurrency: BTC\nhost: https://archive.invalid\n",
+        ):
+            path.write_text(legacy)
+            rebuilt = rebuild_bundle_from_daily(self.root)
+            self.assertEqual(rebuilt.funding_8h.tolist(), [0.0001])
+            self.assertEqual(rebuilt.delivery_prices.tolist(), [89_500.0])
+
+    def test_rebuild_parses_verified_bytes_even_if_csv_is_replaced(self) -> None:
+        from data.historical import load_bundle, read_series_csv
+        from scripts.archive_deribit_snapshot import main as archive_main
+
+        self._make_archive_two_days()
+        funding = self.root / "funding_8h.csv"
+
+        def swap_before_parse(source, column):
+            if column == "rate_8h":
+                replacement = self.root / "replacement.csv"
+                replacement.write_text(",rate_8h\n2026-12-11,0.9999\n")
+                replacement.replace(funding)
+            return read_series_csv(source, column)
+
+        with (
+            patch("scripts.archive_deribit_snapshot.log_setup"),
+            patch("scripts.archive_deribit_snapshot.read_series_csv", side_effect=swap_before_parse) as parse,
+        ):
+            self.assertEqual(archive_main(["--archive-dir", str(self.root), "--rebuild-from-daily"]), 0)
+            self.assertEqual(parse.call_count, 2)
+        rebuilt = load_bundle(self.root)
+        self.assertEqual(rebuilt.funding_8h.tolist(), [0.0001])
+        self.assertEqual(rebuilt.delivery_prices.tolist(), [89_500.0])
+
     def test_corrupt_or_nondict_manifest_discards_unverified_aux_csvs(self) -> None:
         import pandas as pd
 

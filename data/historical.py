@@ -33,6 +33,7 @@ import pickle
 import shutil
 import uuid
 from dataclasses import dataclass, field, replace
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -362,13 +363,14 @@ def _bundle_payloads(bundle: HistoricalMarketBundle) -> dict[str, bytes]:
 
 def _manifest_payload(bundle: HistoricalMarketBundle, files: dict[str, str]) -> bytes:
     manifest = {
+        # 版本前置，截断的新版清单不能被重建流程误认作无版本旧包。
+        "bundle_format": BUNDLE_FORMAT,
         "source": bundle.source,
         **{k: v for k, v in bundle.metadata.items() if k not in _COMPUTED_MANIFEST_KEYS},
         "n_days": len(bundle.underlying_close),
         "n_snapshots": len(bundle.snapshots),
         "has_funding_8h": "funding_8h.csv" in files,
         "has_delivery_prices": "delivery_prices.csv" in files,
-        "bundle_format": BUNDLE_FORMAT,
         "files": dict(files),
     }
     return yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False).encode("utf-8")
@@ -513,7 +515,7 @@ def _read_close(path: Path) -> pd.DataFrame:
     return close
 
 
-def read_series_csv(path: Path, preferred: str) -> pd.Series:
+def read_series_csv(path: Path | BytesIO, preferred: str) -> pd.Series:
     frame = pd.read_csv(path, index_col=0, parse_dates=True)
     col = preferred if preferred in frame.columns else frame.columns[0]
     return _normalize_series(frame[col])

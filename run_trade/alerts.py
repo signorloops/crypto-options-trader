@@ -13,7 +13,7 @@ import logging
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlparse, urlsplit
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import pandas as pd
 import requests
@@ -36,38 +36,66 @@ _SECRET_CFG_KEYS = (
 )
 
 
+def _prepare_webhook_url(url: str) -> str:
+    """只规范化 URL，不发送请求。"""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("invalid webhook URL")
+    prepared = requests.PreparedRequest()
+    prepared.prepare_url(url, None)
+    return prepared.url
+
+
+def _masked_host(prepared: str) -> str:
+    parsed = urlsplit(prepared)
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{parsed.hostname}{port}/***"
+
+
 def mask_webhook_url(url: str) -> str:
-    """脱敏 webhook URL：只保留 scheme + host，绝不把 token / hook id 打进日志。"""
-    parsed = urlparse(url)
-    if parsed.scheme and parsed.hostname:
-        port = f":{parsed.port}" if parsed.port else ""
-        return f"{parsed.scheme}://{parsed.hostname}{port}/***"
-    return "<redacted-webhook-url>"
+    """脱敏 webhook URL，解析失败时不回显任何部分。"""
+    try:
+        return _masked_host(_prepare_webhook_url(url.strip()))
+    except Exception:
+        return "<redacted-webhook-url>"
 
 
 def redact_webhook_url(text: str, url: str, *, replacement: str | None = None) -> str:
-    """抹除文本中的完整 webhook URL 及 urllib3 连接异常里的相对路径 / query / 密码（审计 R-01）。"""
+    """URL 解析或脱敏失败时隐藏整段自由文本，避免打断巡检或泄密。"""
     stripped = url.strip()
     if not stripped:
         return text
-    full_repl = mask_webhook_url(stripped) if replacement is None else replacement
-    if url != stripped and len(url) >= 4:
-        text = text.replace(url, full_repl)
-    if len(stripped) >= 4:
-        text = text.replace(stripped, full_repl)
-    parts = urlsplit(stripped)
-    if parts.password:
-        text = text.replace(f":{parts.password}@", ":***@")
-        if len(parts.password) >= 4:
-            text = text.replace(parts.password, "***")
-    if parts.path and parts.query:
-        text = text.replace(f"{parts.path}?{parts.query}", "/***")
-    if parts.path and parts.path != "/" and len(parts.path) >= 4:
-        text = text.replace(parts.path, "/***")
-    if parts.query:
-        text = text.replace(f"?{parts.query}", "?***")
-        if len(parts.query) >= 4:
-            text = text.replace(parts.query, "***")
+    try:
+        prepared = _prepare_webhook_url(stripped)
+        full_repl = _masked_host(prepared) if replacement is None else replacement
+        return _redact_targets(text, stripped, prepared, full_repl)
+    except Exception:
+        return "webhook URL 异常，详情已隐藏"
+
+
+def _redact_targets(text: str, stripped: str, prepared: str, full_repl: str) -> str:
+    replacements = {}
+    for variant in (stripped, prepared):
+        replacements[variant] = full_repl
+        parts = urlsplit(variant)
+        if parts.password:
+            replacements[f":{parts.password}@"] = ":***@"
+            replacements[parts.password] = "***"
+        if parts.query:
+            replacements[f"{parts.path or '/'}?{parts.query}"] = "/***"
+            replacements[f"?{parts.query}"] = "?***"
+            replacements[parts.query] = "***"
+        if parts.path and parts.path != "/":
+            replacements[parts.path] = "/***"
+        # 异常有时仅包含某个 path 段或查询参数值。
+        components = parts.path.split("/") + [pair.partition("=")[2] for pair in parts.query.split("&")]
+        for component in components:
+            for value in (component, unquote(component)):
+                if len(value) >= 4:
+                    replacements.setdefault(value, "***")
+    # 先处理长串，避免原始路径先命中，破坏对完整规范化目标的匹配。
+    for value in sorted(replacements, key=len, reverse=True):
+        text = text.replace(value, replacements[value])
     return text
 
 
@@ -79,6 +107,7 @@ def sanitize_monitor_text(
     webhook_replacement: str = "***",
 ) -> str:
     """抹除文本中的配置凭据 / webhook（含相对路径与查询串）/ 通知标识原文（审计 B-16 / N-08 / R-01）。"""
+    secrets = set()
     for section, key in _SECRET_CFG_KEYS:
         value = (cfg.get(section) or {}).get(key) if isinstance(cfg.get(section), dict) else None
         if not isinstance(value, str):
@@ -86,11 +115,11 @@ def sanitize_monitor_text(
         if (section, key) == ("monitor", "webhook_url"):
             text = redact_webhook_url(text, value, replacement=webhook_replacement)
             continue
-        stripped = value.strip()
-        if len(value) >= 4:
-            text = text.replace(value, "***")
-        if stripped != value and len(stripped) >= 4:
-            text = text.replace(stripped, "***")
+        if value.strip():
+            secrets.update((value, value.strip()))
+    # 短密钥也可能被异常回显。先处理 URL 和长值，避免短值破坏后续匹配。
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "***")
     if limit is not None and len(text) > limit:
         return text[:limit] + "…"
     return text
@@ -219,19 +248,21 @@ def send_monitor_alert(
     if not url:
         return False
 
-    configured_fmt = str(section_default("monitor", "webhook_format", mcfg) or "auto")
-    timeout = float(section_default("monitor", "webhook_timeout_seconds", mcfg))
-    chat_id = str(section_default("monitor", "telegram_chat_id", mcfg) or "")
-    feishu_secret = str(section_default("monitor", "feishu_secret", mcfg) or "")
-
-    fmt = detect_webhook_format(url, configured_fmt)
-    is_testnet = bool(cfg.get("deribit", {}).get("testnet", False))
-    env_label = "TESTNET" if is_testnet else "MAINNET"
-    title, text = format_monitor_alert_text(report, env_label=env_label, now=now)
-    masked = mask_webhook_url(url)
-    sender = post or requests.post
-
+    masked = "<redacted-webhook-url>"
+    fmt = "unknown"
     try:
+        masked = _masked_host(_prepare_webhook_url(url))
+        configured_fmt = str(section_default("monitor", "webhook_format", mcfg) or "auto")
+        timeout = float(section_default("monitor", "webhook_timeout_seconds", mcfg))
+        chat_id = str(section_default("monitor", "telegram_chat_id", mcfg) or "")
+        feishu_secret = str(section_default("monitor", "feishu_secret", mcfg) or "")
+
+        fmt = detect_webhook_format(url, configured_fmt)
+        is_testnet = bool(cfg.get("deribit", {}).get("testnet", False))
+        env_label = "TESTNET" if is_testnet else "MAINNET"
+        title, text = format_monitor_alert_text(report, env_label=env_label, now=now)
+        sender = post or requests.post
+
         payload = build_webhook_payload(
             fmt,
             title=title,
@@ -248,12 +279,8 @@ def send_monitor_alert(
         resp.raise_for_status()
         _check_channel_response(fmt, resp)
     except Exception as exc:
-        safe_err = sanitize_monitor_text(cfg, str(exc), webhook_replacement=masked)
-        safe_err = redact_webhook_url(safe_err, url, replacement=masked)
-        for secret in (feishu_secret, feishu_secret.strip(), chat_id, chat_id.strip()):
-            if len(secret) >= 4:
-                safe_err = safe_err.replace(secret, "***")
-        logger.error(f"[monitor] webhook 告警发送失败 ({masked}, format={fmt}): {safe_err}")
+        # 连接异常、服务端响应均可能带有任意形式的凭据，禁止记录异常正文。
+        logger.error("[monitor] webhook 告警发送失败 (%s, format=%s): %s", masked, fmt, type(exc).__name__)
         return False
 
     logger.info(f"[monitor] 告警已发送至 webhook ({masked}, format={fmt})")
