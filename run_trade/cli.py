@@ -19,7 +19,7 @@ from config.paths import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs
 from deribit.executor import OptionsRebalancer
 from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
-from deribit.portfolio_margin import portfolio_risk_btc
+from deribit.portfolio_margin import finite_float, portfolio_risk_btc
 from deribit.rest import DeribitRest
 from execution.emergency_cancel import cancel_open_orders, effective_cancel_prefix
 from execution.environment import (
@@ -180,9 +180,11 @@ def show_account(cfg: dict) -> None:
         # 无 strategy 上下文（如 --adopt-state 当天）时由目标仓位估算压力损失。
         mc = margin_config_from_dict(cfg)
         try:
-            spot_hint = float(perp._limit_price("buy", 0.0) or 0.0)
+            spot_hint = finite_float(perp._limit_price("buy", 0.0)) or 0.0
         except Exception:
             spot_hint = 0.0
+        if spot_hint <= 0:
+            logger.info("  目标组合压力损失 不可用（缺有效价格）")
         shorts, tail, tail_qty, extra = [], None, 0.0, []
         if live_state is not None and live_state.strategy:
             st, wings = strategy_from_dict(live_state.strategy)
@@ -197,16 +199,16 @@ def show_account(cfg: dict) -> None:
             tail=tail, tail_contracts=tail_qty, extra_longs=extra,
             mc=mc, rest=rebalancer.rest, currency=rebalancer.currency, spec=perp.spec,
         )
-        if equity > 0:
+        if equity > 0 and spot_hint > 0:
             logger.info(
                 f"  目标组合压力损失: {risk.stress_btc:.6f} BTC "
                 f"({risk.stress_btc / equity:.1%} / 预算 {mc.new_risk_limit_calm:.0%})"
             )
-            if risk.exchange_mm_btc is not None:
-                logger.info(
-                    f"  目标组合交易所 MM: {risk.exchange_mm_btc:.6f} BTC "
-                    f"({risk.exchange_mm_btc / equity:.1%} / 上限 {mc.exchange_mm_limit:.0%})"
-                )
+        if equity > 0 and risk.exchange_mm_btc is not None:
+            logger.info(
+                f"  目标组合交易所 MM: {risk.exchange_mm_btc:.6f} BTC "
+                f"({risk.exchange_mm_btc / equity:.1%} / 上限 {mc.exchange_mm_limit:.0%})"
+            )
     logger.info("期权持仓:")
     if positions.empty:
         logger.info("  (无)")

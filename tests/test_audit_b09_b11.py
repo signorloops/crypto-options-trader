@@ -135,11 +135,12 @@ class B09GateTest(unittest.TestCase):
         # 对照：有效且低于上限的 MM 照常放行（0.1 张压力远低于 35%）
         self.assertTrue(_gate(simulate_reply={"maintenance_margin": 0.01}))
 
-    def test_non_finite_equity_or_spot_fail_closed(self) -> None:
+    def test_invalid_equity_or_spot_fail_closed(self) -> None:
         ok = {"maintenance_margin": 0.01}
         for equity in (float("nan"), float("inf"), None, 0.0, -1.0):
-            with self.subTest(equity=equity):
+            with self.subTest(equity=equity), self.assertLogs("run_trade.margin_gate", level="WARNING") as logs:
                 self.assertFalse(_gate(simulate_reply=ok, summary={"equity": equity}))
+                self.assertIn("账户权益缺失、非有限或非正", "\n".join(logs.output))
         self.assertFalse(_gate(simulate_reply=ok, spot=float("nan")))
         self.assertFalse(_gate(simulate_reply=ok, spot=float("inf")))
         # plan 模式只告警不拦（与其他 fail-closed 分支一致）
@@ -287,6 +288,56 @@ class B11RejectedBuybackAlertTest(unittest.TestCase):
                 self.assertEqual(run_strategy(cfg, execute=True), 1)
                 execute.assert_not_called()
             self.assertTrue(any("可独立执行的旧短腿买回" in line and PUT in line for line in logs.output), logs.output)
+
+
+class SpotGateTest(unittest.TestCase):
+    PUT = "BTC-20270625-100000-P"
+
+    def test_naked_put_requires_valid_spot(self) -> None:
+        kwargs = {"simulate_reply": {"maintenance_margin": 0.01}, "target": {self.PUT: -1.0}}
+        self.assertFalse(_gate(**kwargs, spot=100_000.0))
+        for spot in (None, 0.0, -5.0, float("nan"), float("inf"), -float("inf")):
+            with self.subTest(spot=spot):
+                self.assertFalse(_gate(**kwargs, spot=spot))
+                self.assertTrue(_gate(**kwargs, spot=spot, execute=False))
+
+    def test_missing_summary_only_allowed_in_plan(self) -> None:
+        for execute in (False, True):
+            with self.subTest(execute=execute):
+                allowed = _projected_margin_allowed(
+                    _CFG, execute=execute, rebalancer=_MmRest({"maintenance_margin": 0.01}),
+                    perp=_Perp(), summary=None, target={self.PUT: -1.0}, current={},
+                    regime="normal", spot=100_000.0, now=NOW,
+                )
+                self.assertEqual(allowed, not execute)
+
+    def test_account_unavailable_spot_preserves_exchange_mm(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from run_trade.cli import show_account
+
+        state = SimpleNamespace(desired_positions={self.PUT: -1.0}, strategy=None)
+        with (
+            patch("run_trade.cli.LiveExecutionState.load", return_value=state),
+            patch("run_trade.cli.OptionsRebalancer") as reb,
+            patch("run_trade.cli.PerpExecutor") as perp,
+        ):
+            reb.return_value.currency = "BTC"
+            reb.return_value.rest = _MmRest({"maintenance_margin": 0.01})
+            reb.return_value.get_account_summary.return_value = {"equity": 1.0, "maintenance_margin": 0.02}
+            perp.return_value.get_position.return_value = 0.0
+            perp.return_value.fetch_spec_from_api.return_value = _Perp().spec
+            for spot in (None, 0.0, -5.0, float("nan"), float("inf"), -float("inf")):
+                perp.return_value._limit_price.return_value = spot
+                with self.subTest(spot=spot):
+                    with self.assertLogs("run_trade.cli", level="INFO") as logs:
+                        show_account(_CFG)
+                    output = "\n".join(logs.output)
+                    self.assertIn("压力损失 不可用（缺有效价格）", output)
+                    self.assertNotIn("压力损失: 0.000000 BTC", output)
+                    self.assertIn("目标组合交易所 MM: 0.010000 BTC", output)
+
 
 if __name__ == "__main__":
     unittest.main()

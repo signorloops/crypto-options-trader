@@ -17,7 +17,7 @@
 - 结构前提（必要不充分）：没有新合约，没有任何腿 |仓位| 增加或跨零反手，不拆多头
   保护翼，且至少一条腿在减。
 
-度量取不到时：缺 spot 则不比压力，当前组合 MM 取不到则不比 MM，但至少要有一项实际
+执行须有账户摘要、正权益和有效正 spot。当前组合 MM 取不到则不比 MM，但至少要有一项实际
 比过。目标组合 MM 取不到（API 不可用 / 非空组合返回 ≤0）时仍 fail-closed，唯一例外是
 目标已按压力损失与结构前提判定为纯降风险：放行并告警（opus 深审 P2-2 第 1 点——
 fail-closed 不得变成「无法减仓」）。
@@ -380,9 +380,6 @@ def _projected_margin_allowed(
     ``current`` 为 None 表示不知道当前仓位：按新增风险处理（上限取 new_risk），
     且不享受降风险豁免。空 dict 表示空仓。
     """
-    if summary is None:
-        return True
-
     def _fail_closed(message: str) -> bool:
         if execute:
             logger.warning(f"{message}，拒绝执行")
@@ -390,12 +387,16 @@ def _projected_margin_allowed(
         logger.warning(f"警告: {message}")
         return True
 
+    if summary is None:
+        return _fail_closed("账户摘要缺失，无法评估保证金与压力预算") if execute else True
+
     # 审计 B-09：权益 / spot 非有限时比例与上限比较全为 False，会被读成「未超限」放行。
     equity = finite_float(summary.get("equity"))
     if equity is None or equity <= 0:
         return _fail_closed(f"账户权益缺失、非有限或非正（{summary.get('equity')!r}），无法评估保证金与压力预算")
-    if spot is not None and finite_float(spot) is None:
-        return _fail_closed(f"spot 非有限（{spot!r}），无法评估压力损失")
+    spot_value = finite_float(spot)
+    if spot_value is None or spot_value <= 0:
+        return _fail_closed(f"spot 缺失、非有限或非正（{spot!r}），无法评估压力损失")
 
     now_ts = pd.Timestamp.now(tz="UTC") if now is None else now
     spec = perp.spec or get_perp_spec(PERP_INSTRUMENT)
@@ -467,8 +468,7 @@ def _projected_margin_allowed(
         return value / equity
 
     # P2-3：新增风险按 new_risk，与 size_short_leg 一致；不增加压力时按紧急线。
-    # 不知道风险方向（无当前仓位或无 spot）时按新增风险处理；无 spot 时压力恒为 0，
-    # 上限取哪个都不影响结果。
+    # 无法比较当前和目标压力时按新增风险处理。
     adds_risk = stress_cmp is None or stress_cmp.increases
     stress_limit = mc.max_mm_pct_for(regime) if adds_risk else mc.effective_mm_cap_for(regime)
     mm_limit = mc.exchange_mm_limit

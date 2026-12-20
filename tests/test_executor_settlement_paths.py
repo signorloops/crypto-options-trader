@@ -192,13 +192,14 @@ class MmGateLowerBoundTest(unittest.TestCase):
                 self.rest = object()
                 self.currency = "BTC"
 
-        with patch("run_trade.margin_gate.simulate_portfolio_mm", return_value=0.0):
+        with patch("deribit.portfolio_margin.simulate_portfolio_mm", return_value=0.0) as simulate:
             allowed = _projected_margin_allowed(
                 {"execution": {}}, execute=True,
                 rebalancer=FakeRebalancer(), perp=FakePerp(),
                 summary={"equity": 5.0},
-                target={"BTC-260731-90000-P": -10.0}, regime="normal",
+                target={"BTC-260731-90000-P": -0.1}, regime="normal", spot=100_000.0,
             )
+            simulate.assert_called_once()
         self.assertFalse(allowed, "非空组合 MM<=0（API 异常）必须 fail-closed，不得放行")
 
 

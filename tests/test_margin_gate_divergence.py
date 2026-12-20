@@ -144,8 +144,8 @@ class MarginGateTwoChecksTest(unittest.TestCase):
         )
         self.assertTrue(allowed)
 
-    def test_no_spot_checks_exchange_mm_only(self) -> None:
-        """无 spot 时无法估算现货压力损失，只校验交易所 MM。"""
+    def test_no_spot_rejects_even_with_low_exchange_mm(self) -> None:
+        """无 spot 时无法估算压力损失，交易所 MM 达标也不能放行。"""
         rebalancer = _Rebalancer(api_mm=0.05)
         with patch("run_trade.margin_gate.portfolio_risk_btc") as risk:
             allowed = _projected_margin_allowed(
@@ -161,7 +161,7 @@ class MarginGateTwoChecksTest(unittest.TestCase):
                 spot=None,
             )
             risk.assert_not_called()
-        self.assertTrue(allowed)
+        self.assertFalse(allowed)
 
 if __name__ == "__main__":
     unittest.main()
@@ -195,6 +195,7 @@ class ReduceOnlyMarginGateTest(unittest.TestCase):
             target=target,
             current=current,
             regime="normal",
+            spot=100_000.0,
         )
 
     def test_reduce_only_rebalance_allowed_when_over_limit(self) -> None:
@@ -407,14 +408,14 @@ class RiskMeasureReductionGateTest(unittest.TestCase):
                 )
 
     def test_reducing_short_perp_blocked_when_exchange_mm_rises(self) -> None:
-        """无 spot（压力无法比较）时由交易所 MM 判定：去掉覆盖后 MM 上升 → 拦。"""
+        """去掉覆盖后交易所 MM 上升且超限，即使压力在预算内也要拦。"""
 
         def mm_fn(positions: dict[str, float]) -> float:
-            return 0.10 if _SPEC.symbol in positions else 0.30  # 裸 Put 的 MM 更高
+            return 0.10 if _SPEC.symbol in positions else 3.0  # 裸 Put 的 MM 更高
 
         cfg = {"margin": {**_LIMITS, "exchange_mm_limit": 0.20}}
         self.assertFalse(
-            _gate(current=_COVERED, target={_PUT: -1.0}, equity=1.0, mm_fn=mm_fn, cfg=cfg, spot=None),
+            _gate(current=_COVERED, target={_PUT: -1.0}, equity=10.0, mm_fn=mm_fn, cfg=cfg),
         )
 
     def test_exchange_mm_rise_blocks_even_if_stress_falls(self) -> None:
@@ -595,14 +596,13 @@ class ExchangeMMUnavailableGateTest(unittest.TestCase):
             _gate(current={}, target={_PUT: -1.0}, equity=10.0, mm_fn=self._unavailable, execute=False),
         )
 
-    def test_no_spot_and_no_mm_fails_closed_even_for_buyback(self) -> None:
+    def test_no_stress_comparison_and_no_mm_fails_closed_even_for_buyback(self) -> None:
         """压力与 MM 都无法比较：没有任何度量，不豁免。"""
-        self.assertFalse(
-            _gate(
-                current={_PUT: -1.0}, target={_PUT: -0.5}, equity=10.0,
-                mm_fn=self._unavailable, spot=None,
-            ),
-        )
+        with patch("run_trade.margin_gate._compare_stress", return_value=None) as compare:
+            self.assertFalse(
+                _gate(current={_PUT: -1.0}, target={_PUT: -0.5}, equity=10.0, mm_fn=self._unavailable),
+            )
+            compare.assert_called_once()
 
     def test_nonpositive_mm_anomaly_treated_as_unavailable(self) -> None:
         """非空组合 MM<=0（审计 D5）按取不到处理：纯买回放行，新开仍拒绝。"""
