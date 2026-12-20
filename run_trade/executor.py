@@ -66,6 +66,7 @@ from run_trade.session import (
     _persist_live_state,
     _prepare_fill_state,
     _prepare_live_context,
+    _require_consistent_cashflow,
     journal_persist_failure,
     persist_converged_strategy,
     strategy_book_matches,
@@ -514,6 +515,9 @@ def _resolve_strategy_target(
         live_state = exc.state
     if live_state is not None:
         _check_local_state_content(live_state)
+        if execute:
+            # 在同日复用、partial 收敛和新决策之前拒绝分叉，避免成交后才发现。
+            _require_consistent_cashflow(live_state.fills, live_state.gross_option_cashflow_btc)
         if live_state.manual_review_required:
             raise StateConsistencyError(
                 "上次降风险通道已触发紧急买回，当前处于待人工核对状态；"

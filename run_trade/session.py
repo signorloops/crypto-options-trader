@@ -81,7 +81,7 @@ def strategy_book_matches(
 
 
 def _new_unique_fills(existing: list[dict], incoming: list[dict]) -> list[dict]:
-    """有编号时仅去重同一成交，冲突不得静默吞掉。无编号沿用成交字段组合去重。"""
+    """保留按订单汇总的去重语义。手工补录无订单号时优先使用成交标识。"""
     def signature(fill: dict) -> tuple:
         return (
             fill["instrument"], fill["action"].lower(), fill["filled_amount"],
@@ -89,7 +89,22 @@ def _new_unique_fills(existing: list[dict], incoming: list[dict]) -> list[dict]:
         )
 
     def key(fill: dict) -> str | tuple:
-        return normalize_order_id(fill.get("order_id")) or signature(fill)
+        if order_id := normalize_order_id(fill.get("order_id")):
+            return order_id
+        for field in ("trade_id", "trade_seq", "timestamp"):
+            value = fill.get(field)
+            ident = normalize_order_id(value)
+            if not ident and isinstance(value, float) and math.isfinite(value) and value > 0:
+                ident = str(int(value)) if value.is_integer() else str(value)
+            if not ident:
+                continue
+            if field == "trade_id":
+                return field, ident
+            if field == "trade_seq":
+                return field, fill["instrument"], ident
+            # 同一毫秒可能有不同成交，时间戳只补充原签名。
+            return field, ident, signature(fill)
+        return signature(fill)
 
     known = {key(fill): fill for fill in existing}
     unique: list[dict] = []
@@ -97,7 +112,8 @@ def _new_unique_fills(existing: list[dict], incoming: list[dict]) -> list[dict]:
         identity = key(fill)
         if identity in known:
             if signature(known[identity]) != signature(fill):
-                raise StateReadError(f"order_id={identity} 的合约、方向、数量、均价或费用冲突，请逐笔核对")
+                ref = f"order_id={identity}" if isinstance(identity, str) else f"{identity[0]}={identity[-1]}"
+                raise StateReadError(f"{ref} 的合约、方向、数量、均价或费用冲突，请逐笔核对")
             continue
         known[identity] = fill
         unique.append(fill)
@@ -111,6 +127,16 @@ def _option_cashflow(fills: list[dict]) -> float:
         for cf in (option_fill_cashflow(fill) for fill in fills)
         if cf is not None
     )
+
+
+def _require_consistent_cashflow(fills: list[dict], gross: float) -> None:
+    """只对账期权成交净额，不含永续与到期结算。容差沿用策略池的 C5 口径。"""
+    net = _option_cashflow(fills)
+    if not math.isfinite(net) or not math.isclose(gross, net, rel_tol=0, abs_tol=1e-6):
+        raise StateReadError(
+            f"gross_option_cashflow_btc {gross!r} 与 fills 合计 {net!r} 不一致，差额 {gross - net!r} BTC。"
+            "请逐笔核对交易所成交和手续费，修正 fills 并同步 gross_option_cashflow_btc 后再运行 --adopt-state"
+        )
 
 
 def _append_emergency_result(event: dict, target: Path) -> Path:
@@ -247,6 +273,16 @@ def _persist_live_state(
     if audit:
         audit_log.append({**audit, "at": datetime.now(UTC).isoformat()})
 
+    try:
+        _require_consistent_cashflow(all_fills, option_cashflow)
+    except StateReadError as exc:
+        if status != "partial" or commit_strategy:
+            raise
+        # 成交后才发现分叉：保留两侧原始证据，不自动改账或推进策略。
+        manual_review_required = True
+        audit_log.append({"kind": "cashflow_mismatch", "error": str(exc), "at": datetime.now(UTC).isoformat()})
+        logger.error("%s", exc)
+
     if commit_strategy:
         committed_strategy = strategy
         committed_at = datetime.now(UTC).isoformat()
@@ -372,8 +408,15 @@ def persist_emergency_fills(
     if valuation_error is not None:
         safe_raw = json_safe_evidence(incoming)
         event.update(raw_fills=safe_raw, valuation_error=valuation_error)
-    if bad_state:
-        event["state_problems"] = list(bad_state.problems)
+    state_problems = list(bad_state.problems) if bad_state else []
+    if previous is not None:
+        try:
+            _require_consistent_cashflow(previous.fills, previous.gross_option_cashflow_btc)
+        except StateReadError as exc:
+            state_problems.append(str(exc))
+            event["manual_review_required"] = True
+    if state_problems:
+        event["state_problems"] = state_problems
         journal = _append_emergency_result(event, target_path)
         logger.warning("本地状态内容非法，降风险事件已另存至 %s；原状态文件与 .bak 保持不变", journal)
         return
