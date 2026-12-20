@@ -118,7 +118,7 @@ def _validate(item: object, *, lineno: int, journal: Path) -> dict:
     if item.get("version") != INTENT_JOURNAL_VERSION or isinstance(item.get("version"), bool):
         raise StateReadError(f"{prefix} version 非法: {item.get('version')!r}")
     kind = item.get("kind")
-    if kind not in _KINDS:
+    if not isinstance(kind, str) or kind not in _KINDS:
         raise StateReadError(f"{prefix} kind 非法: {kind!r}")
     if not isinstance(item.get("at"), str) or not item["at"].strip():
         raise StateReadError(f"{prefix} at 必须为非空字符串")
