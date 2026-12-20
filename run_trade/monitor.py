@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import logging
 import math
@@ -475,20 +476,9 @@ def write_monitor_heartbeat(
     （exit_code 为 1）时保留同环境上一条有效 ``last_completed_at``，防止持续报错掩盖监控失灵。
     """
     target = Path(heartbeat_path) if heartbeat_path is not None else monitor_heartbeat_path()
-    ts = coerce_utc(now).astimezone(UTC).isoformat()
+    started = coerce_utc(now).astimezone(UTC)
+    ts = started.isoformat()
     env = _heartbeat_environment(cfg)
-    prev = _read_previous_heartbeat(target)
-    prev_same_env = isinstance(prev, dict) and prev.get("environment") == env
-
-    def _preserved_ts(field_name: str) -> str | None:
-        if not prev_same_env or not isinstance(prev, dict):
-            return None
-        parsed = _parse_iso_utc(prev.get(field_name))
-        return parsed.isoformat() if parsed is not None else None
-
-    completed = exit_code in (0, ALERT_EXIT_CODE)
-    last_completed_at = ts if completed else _preserved_ts("last_completed_at")
-    last_ok_at = ts if exit_code == 0 else _preserved_ts("last_ok_at")
     status = "ok" if exit_code == 0 else ("alert" if exit_code == ALERT_EXIT_CODE else "error")
 
     sanitized_alerts = [
@@ -500,8 +490,8 @@ def write_monitor_heartbeat(
     payload: dict[str, Any] = {
         "version": MONITOR_HEARTBEAT_VERSION,
         "updated_at": ts,
-        "last_completed_at": last_completed_at,
-        "last_ok_at": last_ok_at,
+        "last_completed_at": ts if exit_code in (0, ALERT_EXIT_CODE) else None,
+        "last_ok_at": ts if exit_code == 0 else None,
         "exit_code": int(exit_code),
         "status": status,
         "alert_count": len(alerts),
@@ -511,7 +501,25 @@ def write_monitor_heartbeat(
         "environment": env,
         "pid": os.getpid(),
     }
-    return _atomic_write_json(target, payload)
+    # 目标 inode 会被 replace；同目录独立锁文件始终保留，覆盖重读、判序、继承和替换。
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.with_name(target.name + ".lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prev = _read_previous_heartbeat(target) or {}
+        previous_start = _parse_iso_utc(prev.get("updated_at"))
+        if previous_start is not None:
+            # 同时启动时按风险告警(2) > 巡检失败(1) > 正常(0)，同级保留首条。
+            previous_code = prev.get("exit_code")
+            if previous_start > started or (
+                previous_start == started and isinstance(previous_code, int) and previous_code >= exit_code
+            ):
+                return target
+            if prev.get("environment") == env:
+                for field_name in ("last_completed_at", "last_ok_at"):
+                    inherited = _parse_iso_utc(prev.get(field_name))
+                    if payload[field_name] is None and inherited is not None and inherited <= previous_start:
+                        payload[field_name] = inherited.isoformat()
+        return _atomic_write_json(target, payload)
 
 
 def _record_monitor_heartbeat(

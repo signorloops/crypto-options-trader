@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import shlex
 import signal
@@ -1017,3 +1018,46 @@ def test_cli_runs_from_external_cwd_and_passes_flags_after_double_dash(tmp_path)
     data = json.loads(proc.stdout)
     assert data["exit_code"] == 0
     assert data["command"][1:] == ["--monitor", "--json", "--unknown-flag"]
+
+
+def _delayed_ok_monitor(path, ready, release):
+    def collect(cfg, *, now):
+        ready.set()
+        assert release.wait(15)
+        return MonitorReport()
+
+    with patch("run_trade.monitor._collect_monitor_report", side_effect=collect):
+        assert run_monitor(_sample_cfg(), now=NOW - pd.Timedelta(seconds=1), heartbeat_path=path) == 0
+
+
+def test_heartbeat_two_processes_reverse_completion_and_failure_inheritance(tmp_path):
+    path = tmp_path / "heartbeat.json"
+    cfg = _sample_cfg()
+    earlier = NOW - pd.Timedelta(minutes=1)
+    write_monitor_heartbeat(cfg, now=earlier, exit_code=0, alerts=[], heartbeat_path=path)
+    ctx = multiprocessing.get_context("spawn")
+    ready, release = ctx.Event(), ctx.Event()
+    slow = ctx.Process(target=_delayed_ok_monitor, args=(path, ready, release))
+    slow.start()
+    try:
+        assert ready.wait(15)
+        write_monitor_heartbeat(cfg, now=NOW, exit_code=2, alerts=["risk"], heartbeat_path=path)
+    finally:
+        release.set()
+        slow.join(20)
+        if slow.is_alive():
+            slow.kill()
+            slow.join()
+    assert slow.exitcode == 0
+    assert evaluate_heartbeat(path, now=NOW).exit_code == 2
+    write_monitor_heartbeat(cfg, now=NOW + pd.Timedelta(seconds=1), exit_code=1, alerts=["failed"], heartbeat_path=path)
+    data = json.loads(path.read_text())
+    assert data["last_completed_at"] == NOW.isoformat()
+    assert data["last_ok_at"] == earlier.isoformat()
+
+
+def test_heartbeat_equal_timestamp_prefers_risk_then_failure(tmp_path):
+    path = tmp_path / "heartbeat.json"
+    for code, expected in [(0, 0), (1, 1), (0, 1), (2, 2), (1, 2), (0, 2)]:
+        write_monitor_heartbeat(_sample_cfg(), now=NOW, exit_code=code, alerts=[], heartbeat_path=path)
+        assert json.loads(path.read_text())["exit_code"] == expected
