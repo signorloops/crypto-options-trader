@@ -286,7 +286,7 @@ class AuditB01EmergencyManualReviewTest(_IsolatedStateMixin, unittest.TestCase):
 
         with (
             patch("run_trade.session._prepare_live_context", return_value=(_AdoptReb(), _DummyPerp(), None, dict(positions))),
-            patch("run_trade.session.pd.Timestamp.utcnow", return_value=ts),
+            patch("run_trade.session.pd.Timestamp.now", return_value=ts),
         ):
             return adopt_live_state(_base_cfg())
 
@@ -618,7 +618,7 @@ class AuditB02ProtectBackupOnCorruptEmergencyTest(_IsolatedStateMixin, unittest.
                 "run_trade.session._prepare_live_context",
                 return_value=(_AdoptReb(), _DummyPerp(), None, {SHORT_PUT_1: -0.5}),
             ),
-            patch("run_trade.session.pd.Timestamp.utcnow", return_value=pd.Timestamp(NOW_D2)),
+            patch("run_trade.session.pd.Timestamp.now", return_value=pd.Timestamp(NOW_D2)),
         ):
             self.assertEqual(adopt_live_state(_base_cfg()), 0)
 

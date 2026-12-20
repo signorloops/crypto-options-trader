@@ -575,8 +575,7 @@ def adopt_live_state(cfg: dict) -> int:
         return 1
     if actual is None:
         raise RuntimeError("无法读取交易所实际持仓")
-    now = pd.Timestamp.utcnow()
-    now = now if now.tzinfo is not None else now.tz_localize("UTC")
+    now = pd.Timestamp.now(tz="UTC")
     date = str(now.date())
     # strategy 与采纳的仓位一致时原样保留——lots / basis / entry_mark 无法从仓位恢复。
     # 不一致（F4）：先按腿收敛（审查 P1-1，规则见 converge_partial_strategy：仍持有的腿

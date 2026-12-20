@@ -439,7 +439,7 @@ class B07ExecutionIntentJournalTest(_IsolatedStateMixin, unittest.TestCase):
         perp.spec = SPEC
         with (
             patch("run_trade.session._prepare_live_context", return_value=(reb, perp, None, dict(rest.pos))),
-            patch("run_trade.session.pd.Timestamp.utcnow", return_value=pd.Timestamp(NOW_D2)),
+            patch("run_trade.session.pd.Timestamp.now", return_value=pd.Timestamp(NOW_D2)),
         ):
             return adopt_live_state(cfg)
 

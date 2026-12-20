@@ -958,7 +958,7 @@ class StaleStrategyBasisTest(unittest.TestCase):
         审查 P1-1 改为按腿收敛：perp 自记录以来变过 → P_EXPIRING 不再结算，lots 按 perp 补齐。"""
         self._store(status="confirmed", day="2026-07-09", actual={_P_EXPIRING: -1.0},
                     strategy=_strategy_with(_P_EXPIRING, "20260710"))
-        with patch("run_trade.session.pd.Timestamp.utcnow",
+        with patch("run_trade.session.pd.Timestamp.now",
                    return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")):
             self.assertEqual(self._adopt({PERP_COL: -9000.0}), 0)
         state = LiveExecutionState.load()
@@ -974,7 +974,7 @@ class StaleStrategyBasisTest(unittest.TestCase):
         """无法收敛（perp 多出的 USD 无从计价：取不到指数价、也没有实盘 cache）→ 照旧清空。"""
         self._store(status="confirmed", day="2026-07-09", actual={_P_EXPIRING: -1.0},
                     strategy=_strategy_with(_P_EXPIRING, "20260710"))
-        with patch("run_trade.session.pd.Timestamp.utcnow",
+        with patch("run_trade.session.pd.Timestamp.now",
                    return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")), \
                 patch("run_trade.convergence.load_cache", return_value=None):
             self.assertEqual(self._adopt({PERP_COL: -9000.0}, index_price=None), 0)
@@ -990,7 +990,7 @@ class StaleStrategyBasisTest(unittest.TestCase):
         strategy = strategy_to_dict(WheelState(phase=WheelPhase.SHORT_PUT, shorts=[held, gone]), {})
         self._store(status="confirmed", day="2026-07-09",
                     actual={_P_OLD: -1.0, "BTC-260717-80000-P": -1.0}, strategy=strategy)
-        with patch("run_trade.session.pd.Timestamp.utcnow",
+        with patch("run_trade.session.pd.Timestamp.now",
                    return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")):
             self.assertEqual(self._adopt({_P_OLD: -1.0}), 0)
         legs = strategy_from_dict(LiveExecutionState.load().strategy)[0].shorts
@@ -1002,7 +1002,7 @@ class StaleStrategyBasisTest(unittest.TestCase):
         """一致时保留 strategy：lots / basis / entry_mark 无法从仓位恢复。"""
         strategy = _strategy_with(_P_OLD, "20260717")
         self._store(status="partial", day="2026-07-09", actual={_P_OLD: -1.0}, strategy=strategy)
-        with patch("run_trade.session.pd.Timestamp.utcnow",
+        with patch("run_trade.session.pd.Timestamp.now",
                    return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")):
             self.assertEqual(self._adopt({_P_OLD: -1.0}), 0)
         self.assertEqual(LiveExecutionState.load().strategy, strategy)

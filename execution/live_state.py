@@ -124,10 +124,13 @@ def _shape_problem(name: str, value: object, shape: str) -> str | None:
         ok = _finite_number(value)
     elif shape == "list":
         ok = isinstance(value, list)
-    elif shape == "str_list":
-        ok = isinstance(value, list) and all(isinstance(item, str) for item in value)
-    elif shape == "dict_list":
-        ok = isinstance(value, list) and all(isinstance(item, dict) for item in value)
+    elif shape in ("str_list", "dict_list"):
+        ok = isinstance(value, list)
+        if ok:
+            expected = str if shape == "str_list" else dict
+            for idx, item in enumerate(value):
+                if not isinstance(item, expected):
+                    return f"{name}[{idx}] 应为 {expected.__name__}，实际 {type(item).__name__}"
     elif shape == "optional_dict":
         ok = value is None or isinstance(value, dict)
     else:  # pragma: no cover - _FIELD_SHAPES 拼写错误
