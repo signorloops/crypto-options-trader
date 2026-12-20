@@ -135,11 +135,12 @@ class B09GateTest(unittest.TestCase):
         # 对照：有效且低于上限的 MM 照常放行（0.1 张压力远低于 35%）
         self.assertTrue(_gate(simulate_reply={"maintenance_margin": 0.01}))
 
-    def test_non_finite_equity_or_spot_fail_closed(self) -> None:
+    def test_invalid_equity_or_spot_fail_closed(self) -> None:
         ok = {"maintenance_margin": 0.01}
         for equity in (float("nan"), float("inf"), None, 0.0, -1.0):
-            with self.subTest(equity=equity):
+            with self.subTest(equity=equity), self.assertLogs("run_trade.margin_gate", level="WARNING") as logs:
                 self.assertFalse(_gate(simulate_reply=ok, summary={"equity": equity}))
+                self.assertIn("账户权益缺失、非有限或非正", "\n".join(logs.output))
         self.assertFalse(_gate(simulate_reply=ok, spot=float("nan")))
         self.assertFalse(_gate(simulate_reply=ok, spot=float("inf")))
         # plan 模式只告警不拦（与其他 fail-closed 分支一致）
@@ -333,7 +334,7 @@ class SpotGateTest(unittest.TestCase):
                     with self.assertLogs("run_trade.cli", level="INFO") as logs:
                         show_account(_CFG)
                     output = "\n".join(logs.output)
-                    self.assertIn("压力损失 不可用（缺有效指数价）", output)
+                    self.assertIn("压力损失 不可用（缺有效价格）", output)
                     self.assertNotIn("压力损失: 0.000000 BTC", output)
                     self.assertIn("目标组合交易所 MM: 0.010000 BTC", output)
 

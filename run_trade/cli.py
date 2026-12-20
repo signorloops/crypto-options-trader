@@ -184,7 +184,7 @@ def show_account(cfg: dict) -> None:
         except Exception:
             spot_hint = 0.0
         if spot_hint <= 0:
-            logger.info("  目标组合压力损失 不可用（缺有效指数价）")
+            logger.info("  目标组合压力损失 不可用（缺有效价格）")
         shorts, tail, tail_qty, extra = [], None, 0.0, []
         if live_state is not None and live_state.strategy:
             st, wings = strategy_from_dict(live_state.strategy)

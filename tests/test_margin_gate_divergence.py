@@ -596,14 +596,13 @@ class ExchangeMMUnavailableGateTest(unittest.TestCase):
             _gate(current={}, target={_PUT: -1.0}, equity=10.0, mm_fn=self._unavailable, execute=False),
         )
 
-    def test_no_spot_and_no_mm_fails_closed_even_for_buyback(self) -> None:
+    def test_no_stress_comparison_and_no_mm_fails_closed_even_for_buyback(self) -> None:
         """压力与 MM 都无法比较：没有任何度量，不豁免。"""
-        self.assertFalse(
-            _gate(
-                current={_PUT: -1.0}, target={_PUT: -0.5}, equity=10.0,
-                mm_fn=self._unavailable, spot=None,
-            ),
-        )
+        with patch("run_trade.margin_gate._compare_stress", return_value=None) as compare:
+            self.assertFalse(
+                _gate(current={_PUT: -1.0}, target={_PUT: -0.5}, equity=10.0, mm_fn=self._unavailable),
+            )
+            compare.assert_called_once()
 
     def test_nonpositive_mm_anomaly_treated_as_unavailable(self) -> None:
         """非空组合 MM<=0（审计 D5）按取不到处理：纯买回放行，新开仍拒绝。"""
