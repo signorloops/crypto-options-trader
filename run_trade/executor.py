@@ -1252,7 +1252,10 @@ def run_strategy(cfg: dict, execute: bool) -> int:
         return 1
 
     for msg in result.messages:
-        logger.info(f"  [{msg}]")
+        if msg.startswith(("买回短腿 不可执行:", "mandatory hedge 不可执行:")):
+            logger.error(f"  [{msg}]")
+        else:
+            logger.info(f"  [{msg}]")
     for o in result.orders:
         px = f" @ {o.limit_price:.6f}" if o.limit_price else ""
         logger.info(f"  {o.action} {o.amount:.1f} {o.instrument}{px}")
