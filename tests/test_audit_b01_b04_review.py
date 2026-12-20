@@ -325,7 +325,7 @@ class _IsolatedStateMixin:
                 "run_trade.session._prepare_live_context",
                 return_value=(reb, perp, None, dict(positions)),
             ),
-            patch("run_trade.session.pd.Timestamp.utcnow", return_value=ts),
+            patch("run_trade.session.pd.Timestamp.now", return_value=ts),
         ):
             return adopt_live_state(_review_cfg())
 

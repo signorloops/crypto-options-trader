@@ -156,7 +156,7 @@ class B12ConvergenceTest(unittest.TestCase):
                 perp.spec = SPEC
                 with (
                     patch("run_trade.session._prepare_live_context", return_value=(reb, perp, None, {SOLD: -1.0})),
-                    patch("run_trade.session.pd.Timestamp.utcnow", return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")),
+                    patch("run_trade.session.pd.Timestamp.now", return_value=pd.Timestamp("2026-07-10 09:00", tz="UTC")),
                 ):
                     self.assertEqual(adopt_live_state(_review_cfg()), 0)
                 adopted = LiveExecutionState.load()

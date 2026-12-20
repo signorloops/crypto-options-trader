@@ -91,33 +91,21 @@ def _target_risk(
         spec=spec,
         quotes=effective_quotes,
     )
+    # max(有限值, NaN) 会静默返回有限值，非法压力须交给闸门拒绝。
+    if not math.isfinite(pos_stress) or pos_stress < 0:
+        return PortfolioRisk(stress_btc=pos_stress, exchange_mm_btc=None)
     if strategy:
         st, wings = strategy_from_dict(strategy)
         shorts = [ShortLegRef(quote=leg.quote, contracts=leg.contracts) for leg in st.shorts]
         tail, tail_contracts, extra = _primary_wing(wings)
-        risk = portfolio_risk_btc(
-            shorts,
+    else:
+        shorts, _, tail, tail_contracts, extra = stress_legs_from_positions(
             target,
             spot=float(spot),
-            tail=tail,
-            tail_contracts=tail_contracts,
-            extra_longs=extra,
-            spec=perp.spec,
+            now=now_ts,
             mc=mc,
-            rest=rebalancer.rest,
-            currency=rebalancer.currency,
+            quotes=effective_quotes,
         )
-        return PortfolioRisk(
-            stress_btc=max(risk.stress_btc, pos_stress),
-            exchange_mm_btc=risk.exchange_mm_btc,
-        )
-    shorts, _, tail, tail_contracts, extra = stress_legs_from_positions(
-        target,
-        spot=float(spot),
-        now=now_ts,
-        mc=mc,
-        quotes=effective_quotes,
-    )
     risk = portfolio_risk_btc(
         shorts,
         target,
@@ -130,6 +118,8 @@ def _target_risk(
         rest=rebalancer.rest,
         currency=rebalancer.currency,
     )
+    if not math.isfinite(risk.stress_btc) or risk.stress_btc < 0:
+        return risk
     return PortfolioRisk(
         stress_btc=max(risk.stress_btc, pos_stress),
         exchange_mm_btc=risk.exchange_mm_btc,
@@ -181,10 +171,10 @@ def _strategy_target_drift(
 
 @dataclass(frozen=True)
 class _StressComparison:
-    """同一口径下当前 / 目标组合的压力损失（BTC），只用来判断风险方向。
+    """同一口径下当前 / 目标组合的压力损失（BTC）。
 
-    与预算比较的绝对值仍来自 ``_target_risk``（有 strategy 时用其腿）；方向判断
-    要求两侧口径一致，所以两侧都由仓位构造腿，行情共用 ``_strategy_quotes``。
+    方向判断要求两侧都按仓位构造腿，共用行情。新增风险的预算检查也以
+    本次比较得到的目标压力为下限，防止账本偏低。
     """
 
     current_btc: float
@@ -482,7 +472,11 @@ def _projected_margin_allowed(
     adds_risk = stress_cmp is None or stress_cmp.increases
     stress_limit = mc.max_mm_pct_for(regime) if adds_risk else mc.effective_mm_cap_for(regime)
     mm_limit = mc.exchange_mm_limit
-    stress_pct = _pct(risk.stress_btc) if risk.stress_btc > 0 else 0.0
+    # B-3：最终预算门不能低于判定新增风险所用的目标仓位压力，日志也使用同一数值。
+    stress_btc = risk.stress_btc
+    if adds_risk and stress_cmp is not None:
+        stress_btc = max(stress_btc, stress_cmp.target_btc)
+    stress_pct = _pct(stress_btc)
     mm_pct = _pct(target_mm) if target_mm > 0 else 0.0
     if stress_cmp is None:
         direction = "风险方向未知，按新增风险"
@@ -491,7 +485,7 @@ def _projected_margin_allowed(
     else:
         direction = f"不增加压力，当前压力 {_pct(stress_cmp.current_btc):.1%}"
     logger.info(
-        f"目标组合 压力损失: {risk.stress_btc:.6f} BTC ({stress_pct:.1%} / 上限 {stress_limit:.0%}，"
+        f"目标组合 压力损失: {stress_btc:.6f} BTC ({stress_pct:.1%} / 上限 {stress_limit:.0%}，"
         f"{direction})；交易所 MM: {target_mm:.6f} BTC ({mm_pct:.1%} / 上限 {mm_limit:.0%})"
     )
     breaches = []

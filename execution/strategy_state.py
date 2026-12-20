@@ -10,7 +10,7 @@ import logging
 import math
 import re
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date, datetime
 from typing import Any
 
@@ -59,6 +59,14 @@ def _require_dict(value: Any, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise TypeError(f"{label} 应为 dict，实际 {type(value).__name__}")
     return value
+
+
+def _dict_items(value: Any, label: str) -> Iterator[dict[str, Any]]:
+    """缺键由调用方按旧版补空列表，显式 null 或非法元素须保留字段路径报错。"""
+    if not isinstance(value, list):
+        raise TypeError(f"{label} 应为 list，实际 {type(value).__name__}")
+    for idx, item in enumerate(value):
+        yield _require_dict(item, f"{label}[{idx}]")
 
 
 def _require_str(value: Any, label: str, *, non_empty: bool = False) -> str:
@@ -236,35 +244,26 @@ def premium_from_dict(payload: dict[str, Any] | None) -> PremiumPool:
     if payload is None:
         return PremiumPool()
     payload = _require_dict(payload, "premium")
-    raw_ledger = payload.get("ledger")
-    if raw_ledger is None:
-        ledger: list[dict[str, Any]] = []
-    else:
-        if not isinstance(raw_ledger, list):
-            raise TypeError(f"premium.ledger 应为 list，实际 {type(raw_ledger).__name__}")
-        ledger = []
-        for idx, item in enumerate(raw_ledger):
-            entry = _require_dict(item, f"premium.ledger[{idx}]")
-            entry_type = _require_str(entry.get("type"), f"premium.ledger[{idx}].type", non_empty=True)
-            if entry_type not in _VALID_LEDGER_TYPES:
-                raise ValueError(
-                    f"premium.ledger[{idx}].type 必须为 {sorted(_VALID_LEDGER_TYPES)} 之一，实际 {entry_type!r}"
-                )
-            amount = _require_finite_float(entry.get("amount"), f"premium.ledger[{idx}].amount", min_value=0.0)
-            entry_date = _require_iso_date(entry.get("date"), f"premium.ledger[{idx}].date")
-            reason = entry.get("reason", "")
-            if reason is not None:
-                _require_str(reason, f"premium.ledger[{idx}].reason")
-            for flag_key in ("forced", "capped"):
-                if flag_key in entry and entry[flag_key] is not None and not isinstance(entry[flag_key], bool):
-                    raise TypeError(f"premium.ledger[{idx}].{flag_key} 应为 bool")
-            if entry.get("event_id") is not None:
-                _require_str(entry["event_id"], f"premium.ledger[{idx}].event_id", non_empty=True)
-            validated = dict(entry)
-            validated["date"] = entry_date
-            validated["type"] = entry_type
-            validated["amount"] = amount
-            ledger.append(validated)
+    ledger = []
+    for idx, entry in enumerate(_dict_items(payload.get("ledger", []), "premium.ledger")):
+        entry_type = _require_str(entry.get("type"), f"premium.ledger[{idx}].type", non_empty=True)
+        if entry_type not in _VALID_LEDGER_TYPES:
+            raise ValueError(
+                f"premium.ledger[{idx}].type 必须为 {sorted(_VALID_LEDGER_TYPES)} 之一，实际 {entry_type!r}"
+            )
+        amount = _require_finite_float(entry.get("amount"), f"premium.ledger[{idx}].amount", min_value=0.0)
+        entry_date = _require_iso_date(entry.get("date"), f"premium.ledger[{idx}].date")
+        _require_str(entry.get("reason", ""), f"premium.ledger[{idx}].reason")
+        for flag_key in ("forced", "capped"):
+            if flag_key in entry and not isinstance(entry[flag_key], bool):
+                raise TypeError(f"premium.ledger[{idx}].{flag_key} 应为 bool")
+        if "event_id" in entry:
+            _require_str(entry["event_id"], f"premium.ledger[{idx}].event_id", non_empty=True)
+        validated = dict(entry)
+        validated["date"] = entry_date
+        validated["type"] = entry_type
+        validated["amount"] = amount
+        ledger.append(validated)
     return PremiumPool(
         balance_btc=_require_finite_float(payload.get("balance_btc", 0.0), "premium.balance_btc"),
         total_earned_btc=_require_finite_float(
@@ -301,6 +300,7 @@ def lot_from_dict(payload: dict[str, Any]) -> UsdLot | None:
     payload = _require_dict(payload, "lot")
     if "remaining_usd" not in payload:
         if "remaining_synthetic_btc" in payload:
+            _require_finite_float(payload["remaining_synthetic_btc"], "lot.remaining_synthetic_btc", min_value=0.0)
             logger.warning("忽略旧版合成 BTC lot %s（BTC 本位改造前的状态格式）", payload.get("lot_id"))
             return None
         raise KeyError("lot 缺少 remaining_usd（且非旧版合成 BTC lot）")
@@ -414,28 +414,20 @@ def strategy_from_dict(payload: dict[str, Any] | None) -> tuple[WheelState, dict
         raise TypeError(f"strategy.phase 应为 str，实际 {type(phase_raw).__name__}")
     # 显式兼容旧版 BTC 本位改造前相位，由 sync_phase 重新推导
     phase = WheelPhase.CASH if phase_raw == "long_perp" else WheelPhase(phase_raw)
-    raw_lots = payload.get("lots")
-    if raw_lots is None:
-        raw_lots = []
-    elif not isinstance(raw_lots, list):
-        raise TypeError(f"strategy.lots 应为 list，实际 {type(raw_lots).__name__}")
-    raw_shorts = payload.get("shorts")
-    if raw_shorts is None:
-        raw_shorts = []
-    elif not isinstance(raw_shorts, list):
-        raise TypeError(f"strategy.shorts 应为 list，实际 {type(raw_shorts).__name__}")
+    raw_lots = _dict_items(payload.get("lots", []), "strategy.lots")
+    raw_shorts = _dict_items(payload.get("shorts", []), "strategy.shorts")
     lots = [lot_from_dict(item) for item in raw_lots]
     st = WheelState(
         phase=phase,
         shorts=[short_leg_from_dict(item) for item in raw_shorts],
         perp_contracts=_require_finite_float(payload.get("perp_contracts", 0.0), "strategy.perp_contracts"),
         basis_strike=_require_finite_float(payload.get("basis_strike", 0.0), "strategy.basis_strike", min_value=0.0),
-        premium=premium_from_dict(payload.get("premium")),
+        premium=premium_from_dict(_require_dict(payload.get("premium", {}), "strategy.premium")),
         lots=[lot for lot in lots if lot is not None],
     )
     # 相位由持仓推导（旧版状态可能含已废弃的 long_perp 相位）
     sync_phase(st)
-    return st, wings_from_dict(payload.get("wings"))
+    return st, wings_from_dict(_require_dict(payload.get("wings", {}), "strategy.wings"))
 
 
 def _fill_vwap_by_instrument(fills: list[dict]) -> dict[str, float]:

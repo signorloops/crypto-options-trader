@@ -910,6 +910,54 @@ class LocalStateContentScopeTest(_StateFileMixin, unittest.TestCase):
                     self._resolve()
                 self.assertIn("本地状态内容非法", str(ctx.exception))
 
+    def test_nested_strategy_errors_precede_proposal_and_never_replace_checkpoint(self) -> None:
+        entry = {"date": D, "type": "credit", "amount": 0.01}
+        cases = [
+            ({"premium": {"ledger": [entry, 1]}}, "premium.ledger[1]"),
+            ({"premium": {"ledger": None}}, "premium.ledger"),
+            ({"premium": None}, "premium"),
+            ({"wings": None}, "wings"),
+            ({"shorts": None}, "shorts"),
+            ({"lots": None}, "lots"),
+            ({"shorts": [False]}, "shorts[0]"),
+            ({"lots": [[]]}, "lots[0]"),
+            ({"lots": [{"remaining_synthetic_btc": []}]}, "remaining_synthetic_btc"),
+        ]
+        for key in ("reason", "forced", "capped", "event_id"):
+            cases.append(({"premium": {"ledger": [dict(entry, **{key: None})]}}, f"premium.ledger[0].{key}"))
+        for field in ("strategy", "pending_strategy"):
+            for corrupt, detail in cases:
+                with self.subTest(field=field, detail=detail):
+                    blob = {**_blob([_leg(SHORT_PUT, 1.0)]), **corrupt}
+                    payload = _valid_state_payload(**{field: blob})
+                    if field == "pending_strategy":
+                        payload["status"] = "partial"
+                    before = _write_state_files(self.path, json.dumps(payload), "valid")
+                    with self.assertRaises(StateContentError) as err:
+                        LiveExecutionState.load(allow_backup=True)
+                    self.assertIn(f"{field} 无法反序列化", str(err.exception))
+                    self.assertIn(detail, str(err.exception))
+                    with self.assertRaises(StateContentError):
+                        err.exception.state.save()
+                    with self.assertRaises(StateConsistencyError) as resolved:
+                        self._resolve()
+                    self.assertIn(detail, str(resolved.exception))
+                    for path, original in before.items():
+                        self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_missing_legacy_collections_default_to_empty(self) -> None:
+        st, wings = strategy_from_dict({"phase": "cash", "premium": {"balance_btc": 0.1}})
+        self.assertEqual((st.shorts, st.lots, st.premium.ledger, wings), ([], [], [], {}))
+        self.assertEqual(st.premium.balance_btc, 0.1)
+
+    def test_bad_live_list_identifies_index(self) -> None:
+        for name, values in (("audit_log", [{}, None]), ("fills", [{}, 1]), ("order_ids", ["o1", False])):
+            with self.subTest(name=name):
+                self._write(_valid_state_payload(**{name: values}))
+                with self.assertRaises(StateContentError) as ctx:
+                    LiveExecutionState.load()
+                self.assertIn(f"{name}[1]", str(ctx.exception))
+
     def test_reported_problem_names_the_field(self) -> None:
         self._write(_valid_state_payload(strategy=_strategy_without_quote()))
         with self.assertRaises(StateConsistencyError) as ctx:
@@ -1058,6 +1106,21 @@ class RunStrategyRealResolveScopeTest(_StateFileMixin, unittest.TestCase):
                 self.assertEqual(rc, 1)
                 emergency.assert_called_once()
                 self.assertIn("本地状态内容非法", emergency.call_args.kwargs["reason"])
+
+    def test_nested_ledger_failure_reaches_emergency_channel(self) -> None:
+        for field, ledger in (("strategy", [1]), ("pending_strategy", None)):
+            with self.subTest(field=field):
+                blob = {"premium": {"ledger": ledger}}
+                payload = _valid_state_payload(status="partial", **{field: blob})
+                self.path.write_text(json.dumps(payload), encoding="utf-8")
+                rc, emergency = self._run({SHORT_PUT: -1.0})
+                self.assertEqual(rc, 1)
+                emergency.assert_called_once()
+                reason = emergency.call_args.kwargs["reason"]
+                self.assertIn("StateConsistencyError", reason)
+                self.assertIn("本地状态内容非法", reason)
+                self.assertIn(f"{field} 无法反序列化", reason)
+                self.assertIn("premium.ledger", reason)
 
     def test_unusable_state_file_refuses_without_emergency_channel(self) -> None:
         """P3-5 对照：文件不可用 → 拒绝（退出 1），不进通道、不冷启动、不改写任何文件。"""

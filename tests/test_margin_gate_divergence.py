@@ -464,6 +464,41 @@ class NewRiskDirectionGateTest(unittest.TestCase):
     def _equity_for(self, positions: dict[str, float], pct: float) -> float:
         return _stress({"margin": dict(_LIMITS)}, positions) / pct
 
+    def test_budget_uses_higher_stress_even_if_target_estimate_drifts(self) -> None:
+        """隔离最终预算门，模拟目标估值回退到仅用账本，方向比较仍按实际仓位。"""
+        from deribit.portfolio_margin import PortfolioRisk
+
+        for book, positions, allowed in ((0.15, 0.45, False), (0.45, 0.15, False), (0.10, 0.35, True)):
+            equity = self._equity_for(_NAKED, positions)
+            risk = PortfolioRisk(stress_btc=book * equity, exchange_mm_btc=0.01)
+            with self.subTest(book=book, positions=positions), patch("run_trade.margin_gate._target_risk", return_value=risk):
+                self.assertEqual(_gate(current={}, target=_NAKED, equity=equity), allowed)
+
+    def test_sub_threshold_quantity_drift_still_uses_higher_stress(self) -> None:
+        """两边差 0.05 张，未触发独立的 0.1 张漂移拦截，但只有较重一边超预算。"""
+        equity = self._equity_for({_PUT: -0.975}, 0.35)
+        for book, target in ((0.95, 1.0), (1.0, 0.95), (0.95, 0.95)):
+            with self.subTest(book=book, target=target):
+                allowed = _projected_margin_allowed(
+                    {"margin": dict(_LIMITS)}, execute=True, rebalancer=_MMRest(lambda pos: 0.01), perp=_Perp(),
+                    summary={"equity": equity}, target={_PUT: -target}, current={}, regime="normal",
+                    strategy=_payload({_PUT: -book}), spot=_SPOT, now=_NOW,
+                )
+                self.assertEqual(allowed, book == target)
+
+    def test_invalid_position_stress_cannot_hide_behind_valid_book(self) -> None:
+        for bad in (float("nan"), -0.01):
+            with self.subTest(bad=bad), patch("run_trade.margin_gate._positions_stress_btc", return_value=bad):
+                self.assertFalse(_gate(current={}, target=_NAKED, equity=10.0))
+
+    def test_invalid_book_stress_cannot_hide_behind_valid_positions(self) -> None:
+        from deribit.portfolio_margin import PortfolioRisk
+
+        for bad in (float("nan"), -0.01):
+            risk = PortfolioRisk(stress_btc=bad, exchange_mm_btc=0.01)
+            with self.subTest(bad=bad), patch("run_trade.margin_gate.portfolio_risk_btc", return_value=risk):
+                self.assertFalse(_gate(current={}, target=_NAKED, equity=10.0))
+
     def test_opening_from_flat_above_new_risk_blocked(self) -> None:
         """空仓新开，目标压力 50%：介于 new_risk 35% 与紧急线 75% 之间，旧闸门放行。"""
         equity = self._equity_for(_NAKED, 0.50)

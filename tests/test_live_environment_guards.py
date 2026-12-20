@@ -257,7 +257,7 @@ def test_status_and_adopt_refuse_corrupt_state_with_named_fields(tmp_path, name)
         _redirect_load(path),
         patch.object(LiveExecutionState, "save") as save,
         patch("run_trade.session._prepare_live_context", return_value=(reb, perp, {}, {_SYM: -1.0})),
-        patch("run_trade.session.pd.Timestamp.utcnow", return_value=pd.Timestamp("2026-12-10 12:00", tz="UTC")),
+        patch("run_trade.session.pd.Timestamp.now", return_value=pd.Timestamp("2026-12-10 12:00", tz="UTC")),
     ):
         for call in (lambda: show_status(load_config()), lambda: adopt_live_state(load_config())):
             with pytest.raises(StateContentError) as info:
