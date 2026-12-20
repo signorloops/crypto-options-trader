@@ -62,6 +62,10 @@ def test_skip_keeps_partial_and_alert(current, target, phase, instrument, risk_c
     leg, = audit["legs"]
     assert (leg["phase"], leg["instrument"]) == (phase, instrument)
     assert "无有效报价" in leg["reason"]
+    alert = " ".join(_monitor(state).alerts)
+    consequence = {"A": "旧短腿未买回", "B": "存量短腿可能无保护", "C": "旧保护未卖出", "D": "新短腿未开"}
+    assert "partial" in alert and consequence[phase] in alert
+    assert instrument in alert and "无有效报价" in alert
 
 
 def test_missing_hedge_and_blocked_sales_are_one_risk_event():
@@ -73,6 +77,9 @@ def test_missing_hedge_and_blocked_sales_are_one_risk_event():
     assert "min_order_value" in reasons["B", NEW_WING]
     assert "阻止" in reasons["C", OLD_WING]
     assert "阻止" in reasons["D", NEW_SHORT]
+    alert = " ".join(_monitor(state).alerts)
+    assert "保护翼不可执行" in alert and NEW_WING in alert and "min_order_value" in alert
+    assert "存量短腿可能无保护" in alert and "良性" not in alert
 
 
 def test_no_skip_on_unchanged_position_or_execution_failure():
@@ -103,3 +110,22 @@ def test_planning_skip_records_reversal_slices_guard_and_minimum_only():
     rest.instrument = {"min_trade_amount": 0.5}
     skip, = reb.plan_rebalance({NEW_WING: 0.1}).planning_skips
     assert skip["phase"] == "B" and "最小" in skip["reason"]
+
+
+def test_same_day_retry_retains_history_without_stale_monitor_reason():
+    _, previous = _execute({}, {NEW_WING: 1}, no_quote={NEW_WING})
+    assert any("保护翼不可执行" in text for text in _monitor(previous).alerts)
+    rc, state = _execute({}, {NEW_WING: 1})
+    assert state.audit_log == previous.audit_log
+    report = _monitor(state)
+    assert (rc, state.status, report.exit_code) == (1, "partial", 2)
+    assert not any("规划跳过" in text for text in report.alerts)
+
+
+@pytest.mark.parametrize("bad_legs", [None, ["bad"], [{"phase": [], "instrument": NEW_SHORT, "reason": {}}]])
+def test_malformed_skip_does_not_break_partial_alert(bad_legs):
+    _, state = _execute({}, {NEW_SHORT: -1}, no_quote={NEW_SHORT})
+    state.audit_log[-1]["legs"] = bad_legs
+    report = _monitor(state)
+    assert report.exit_code == 2
+    assert any("partial" in text for text in report.alerts)
