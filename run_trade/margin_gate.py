@@ -388,7 +388,7 @@ def _projected_margin_allowed(
         return True
 
     if summary is None:
-        return _fail_closed("账户摘要缺失，无法评估保证金与压力预算") if execute else True
+        return _fail_closed("账户摘要缺失，无法评估保证金与压力预算")
 
     # 审计 B-09：权益 / spot 非有限时比例与上限比较全为 False，会被读成「未超限」放行。
     equity = finite_float(summary.get("equity"))

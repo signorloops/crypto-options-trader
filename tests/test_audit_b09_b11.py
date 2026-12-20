@@ -303,13 +303,16 @@ class SpotGateTest(unittest.TestCase):
 
     def test_missing_summary_only_allowed_in_plan(self) -> None:
         for execute in (False, True):
-            with self.subTest(execute=execute):
+            with self.subTest(execute=execute), self.assertLogs("run_trade.margin_gate", level="WARNING") as logs:
                 allowed = _projected_margin_allowed(
                     _CFG, execute=execute, rebalancer=_MmRest({"maintenance_margin": 0.01}),
                     perp=_Perp(), summary=None, target={self.PUT: -1.0}, current={},
                     regime="normal", spot=100_000.0, now=NOW,
                 )
                 self.assertEqual(allowed, not execute)
+                self.assertEqual([r.levelname for r in logs.records], ["WARNING"])
+                self.assertIn("账户摘要缺失，无法评估", logs.output[0])
+                self.assertEqual("拒绝执行" in logs.output[0], execute)
 
     def test_account_unavailable_spot_preserves_exchange_mm(self) -> None:
         from types import SimpleNamespace
