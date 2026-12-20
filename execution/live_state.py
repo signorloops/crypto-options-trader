@@ -16,7 +16,7 @@ from execution.fills import option_fill_cashflow, validate_fill_record
 from execution.strategy_state import strategy_from_dict
 from io_durability import atomic_replace, durable_append_line
 from models.instruments import PERP_COL, QTY_EPS, reaches_threshold
-from models.option_math import is_settled, parse_option_symbol
+from models.option_math import expiry_date, is_settled, parse_option_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +97,31 @@ def _finite_number(value: object) -> bool:
         return False
 
 
+def _valid_position_symbol(symbol: object) -> bool:
+    if not isinstance(symbol, str):
+        return False
+    if symbol == PERP_COL:
+        return True
+    try:
+        option = parse_option_symbol(symbol)
+        if option is None:
+            return False
+        # parse_option_symbol 只归一化到期日，非法日历日须在仓位核对前拦截。
+        expiry_date(option.expiry_str)
+    except ValueError:
+        return False
+    return True
+
+
 def _shape_problem(name: str, value: object, shape: str) -> str | None:
     kind = type(value).__name__
     if shape == "positions":
         if not isinstance(value, dict):
             return f"{name} 应为 {{合约: 张数}}，实际 {kind}"
-        bad = sorted(str(key) for key, qty in value.items() if not isinstance(key, str) or not _finite_number(qty))
+        invalid_symbols = sorted(repr(key) for key in value if not _valid_position_symbol(key))
+        if invalid_symbols:
+            return f"{name} 含非法合约名或到期日: {', '.join(invalid_symbols)}"
+        bad = sorted(key for key, qty in value.items() if not _finite_number(qty))
         return f"{name} 含非法张数: {', '.join(bad)}" if bad else None
     if shape == "status":
         return None if isinstance(value, str) and value in _STATUSES else (

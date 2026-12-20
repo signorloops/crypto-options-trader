@@ -235,7 +235,7 @@ def _compare_stress(
     spec: InversePerpSpec,
     quotes: Mapping[str, OptionQuote] | None = None,
 ) -> _StressComparison | None:
-    """当前 vs 目标压力损失；缺 spot、不知道当前仓位（None）或任一侧估算非有限时无法比较，返回 None。
+    """当前 vs 目标压力损失；缺 spot、不知道当前仓位（None）或任一侧估算非有限或为负时无法比较，返回 None。
 
     NaN 与任何阈值比较都为 False：非有限的压力会被读成「不增加」而误享降风险豁免（审计 B-09）。
     """
@@ -249,7 +249,7 @@ def _compare_stress(
         current_btc=_positions_stress_btc(current, **kwargs),
         target_btc=_positions_stress_btc(target, **kwargs),
     )
-    if not (math.isfinite(cmp.current_btc) and math.isfinite(cmp.target_btc)):
+    if any(not math.isfinite(value) or value < 0 for value in (cmp.current_btc, cmp.target_btc)):
         return None
     return cmp
 

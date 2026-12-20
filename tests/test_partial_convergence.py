@@ -20,7 +20,7 @@ import json
 import math
 import tempfile
 import unittest
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -841,6 +841,10 @@ def _strategy_without_quote() -> dict:
 _CORRUPT_FIELDS = {
     "strategy 短腿缺 quote": dict(strategy=_strategy_without_quote()),
     "actual_positions 是 list": dict(actual_positions=[[SHORT_PUT, -1.0]]),
+    "actual_positions 非法月份": dict(strategy=None, actual_positions={"BTC-25FOO26-85000-P": -1.0}),
+    "desired_positions 非法日期": dict(strategy=None, desired_positions={"BTC-20260230-85000-P": -1.0}),
+    "actual_positions 非期权": dict(actual_positions={"BTC-PERPETUAL": 0.0}),
+    "desired_positions 空键": dict(desired_positions={"": 1.0}),
     "actual_positions 张数非数字": dict(actual_positions={SHORT_PUT: "abc"}),
     "actual_positions 张数是字符串数字": dict(actual_positions={SHORT_PUT: "-1"}),
     "strategy 是 list": dict(strategy=[1, 2]),
@@ -1060,6 +1064,23 @@ class LocalStateContentScopeTest(_StateFileMixin, unittest.TestCase):
         self._write(legacy)
         self.assertEqual(LiveExecutionState.load().content_problems(), [])
 
+    def test_position_symbols_checked_on_save_before_backup_rotation(self) -> None:
+        positions = {PERP_COL: 10, "BTC-29FEB28-85000-P": -1, "BTC-260731-90000-C": 2, "BTC-20261225-50000-P": 1}
+        state = LiveExecutionState(actual_positions=positions, desired_positions=positions.copy())
+        state.save()
+        self.assertEqual(LiveExecutionState.load().actual_positions, positions)
+        before = self.path.read_bytes()
+        for field in ("actual_positions", "desired_positions"):
+            for symbol in ("BTC-25FOO26-85000-P", "BTC-20260230-85000-P", "BTC-260229-85000-C", "bad"):
+                with self.subTest(field=field, symbol=symbol):
+                    corrupted = replace(state, **{field: {symbol: -1.0}})
+                    with self.assertRaises(StateContentError) as err:
+                        corrupted.save()
+                    self.assertIn(field, str(err.exception))
+                    self.assertIn(symbol, str(err.exception))
+                    self.assertEqual(self.path.read_bytes(), before)
+                    self.assertFalse(Path(str(self.path) + ".bak").exists())
+
     def test_non_finite_quantities_are_rejected(self) -> None:
         for bad in (math.nan, math.inf, True):
             with self.subTest(bad=bad):
@@ -1098,7 +1119,7 @@ class RunStrategyRealResolveScopeTest(_StateFileMixin, unittest.TestCase):
                 self.assertIn("冷启动", emergency.call_args.kwargs["reason"])
 
     def test_corrupt_local_state_runs_emergency_channel(self) -> None:
-        for name in ("strategy 短腿缺 quote", "actual_positions 是 list"):
+        for name in ("strategy 短腿缺 quote", "actual_positions 是 list", "actual_positions 非法月份", "desired_positions 非法日期"):
             with self.subTest(name):
                 self.path.write_text(json.dumps(_valid_state_payload(**copy.deepcopy(_CORRUPT_FIELDS[name]))),
                                      encoding="utf-8")
