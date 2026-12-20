@@ -28,15 +28,22 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
 import math
+import os
+import tempfile
 import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
+from config.environment import account_fingerprint
 from deribit.portfolio_margin import finite_float
 from execution.intent_journal import describe_intents, intent_journal_path, unresolved_execution_intents
 from execution.live_state import (
@@ -52,6 +59,7 @@ from execution.live_state import (
     unacknowledged_emergency_events,
 )
 from execution.strategy_state import strategy_from_dict
+from io_durability import durable_fsync
 from models.instruments import PERP_COL
 from models.margin import (
     MarginConfig,
@@ -373,6 +381,162 @@ def _fetch_position_quotes(
 
 
 MONITOR_FAILURE_EXIT_CODE = 1
+MONITOR_HEARTBEAT_VERSION = 1
+MONITOR_HEARTBEAT_FILENAME = "monitor_heartbeat.json"
+MAX_HEARTBEAT_ALERTS = 20
+MAX_HEARTBEAT_ALERT_LEN = 500
+
+
+def monitor_heartbeat_path(state_path: Path | None = None) -> Path:
+    """默认心跳元数据路径（与实盘状态文件同目录，随 CRYPTO_OPTIONS_OUTPUT_DIR / LIVE_STATE_PATH 隔离）。"""
+    return resolve_state_path(state_path=state_path).parent / MONITOR_HEARTBEAT_FILENAME
+
+
+def _heartbeat_environment(cfg: dict) -> dict[str, str]:
+    """非敏感环境摘要（绝不写入 API 凭据或 webhook 原文）。"""
+    dcfg = cfg.get("deribit") if isinstance(cfg.get("deribit"), dict) else {}
+    is_testnet = dcfg.get("testnet", False) is True
+    return {
+        "network": "testnet" if is_testnet else "mainnet",
+        "currency": str(dcfg.get("currency", "BTC") or "BTC"),
+        "account": account_fingerprint(dcfg),
+    }
+
+
+def _parse_iso_utc(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _read_previous_heartbeat(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        durable_fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
+    """并发安全的原子 JSON 落盘：独立临时文件 + durable_fsync + os.replace + 目录 fsync。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            durable_fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        _fsync_parent_dir(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def write_monitor_heartbeat(
+    cfg: dict,
+    *,
+    now: pd.Timestamp,
+    exit_code: int,
+    alerts: list[str],
+    error: str = "",
+    webhook_sent: bool | None = None,
+    heartbeat_path: Path | None = None,
+) -> Path:
+    """原子落盘轻量巡检心跳元数据（脱敏，供外部看门狗检测漏跑 / 卡死 / 非零状态）。
+
+    仅在完整完成风控评估（exit_code 为 0 或 2）时推进 ``last_completed_at``；巡检自身采集失败
+    （exit_code 为 1）时保留同环境上一条有效 ``last_completed_at``，防止持续报错掩盖监控失灵。
+    """
+    target = Path(heartbeat_path) if heartbeat_path is not None else monitor_heartbeat_path()
+    ts = coerce_utc(now).astimezone(UTC).isoformat()
+    env = _heartbeat_environment(cfg)
+    prev = _read_previous_heartbeat(target)
+    prev_same_env = isinstance(prev, dict) and prev.get("environment") == env
+
+    def _preserved_ts(field_name: str) -> str | None:
+        if not prev_same_env or not isinstance(prev, dict):
+            return None
+        parsed = _parse_iso_utc(prev.get(field_name))
+        return parsed.isoformat() if parsed is not None else None
+
+    completed = exit_code in (0, ALERT_EXIT_CODE)
+    last_completed_at = ts if completed else _preserved_ts("last_completed_at")
+    last_ok_at = ts if exit_code == 0 else _preserved_ts("last_ok_at")
+    status = "ok" if exit_code == 0 else ("alert" if exit_code == ALERT_EXIT_CODE else "error")
+
+    sanitized_alerts = [
+        _sanitize_text(cfg, str(line), limit=MAX_HEARTBEAT_ALERT_LEN)
+        for line in alerts[:MAX_HEARTBEAT_ALERTS]
+    ]
+    sanitized_error = _sanitize_text(cfg, error, limit=MAX_HEARTBEAT_ALERT_LEN) if error else ""
+
+    payload: dict[str, Any] = {
+        "version": MONITOR_HEARTBEAT_VERSION,
+        "updated_at": ts,
+        "last_completed_at": last_completed_at,
+        "last_ok_at": last_ok_at,
+        "exit_code": int(exit_code),
+        "status": status,
+        "alert_count": len(alerts),
+        "alerts": sanitized_alerts,
+        "error": sanitized_error,
+        "webhook_sent": webhook_sent,
+        "environment": env,
+        "pid": os.getpid(),
+    }
+    return _atomic_write_json(target, payload)
+
+
+def _record_monitor_heartbeat(
+    cfg: dict,
+    *,
+    now: pd.Timestamp,
+    exit_code: int,
+    alerts: list[str],
+    error: str = "",
+    webhook_sent: bool | None = None,
+    heartbeat_path: Path | None = None,
+) -> None:
+    """尽力写入心跳元数据；写盘失败只记脱敏错误，绝不影响巡检退出码。"""
+    try:
+        write_monitor_heartbeat(
+            cfg,
+            now=now,
+            exit_code=exit_code,
+            alerts=alerts,
+            error=error,
+            webhook_sent=webhook_sent,
+            heartbeat_path=heartbeat_path,
+        )
+    except Exception as exc:
+        logger.error("[monitor] 巡检心跳文件写入失败: %s", type(exc).__name__)
 
 
 def _sanitize_text(cfg: dict, text: str, *, limit: int | None = None) -> str:
@@ -385,7 +549,12 @@ def _sanitized_error(cfg: dict, exc: BaseException, *, limit: int = 300) -> str:
     return _sanitize_text(cfg, f"{type(exc).__name__}: {exc}", limit=limit)
 
 
-def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
+def run_monitor(
+    cfg: dict,
+    *,
+    now: pd.Timestamp | None = None,
+    heartbeat_path: Path | None = None,
+) -> int:
     """读取账户与本地状态，打印巡检结果；有告警返回 2，正常返回 0。
 
     审计 B-16：账户 / 仓位 / 挂单 / 状态采集本身抛异常时，此前直接逸出由 CLI 返回 1，
@@ -393,6 +562,7 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
     采集异常发送脱敏的「巡检自身失败」告警并返回 1（与风险告警的 2 区分）；配置都加载
     不了或进程没启动，仍须由外部心跳覆盖。
     """
+    from execution.environment import LiveEnvironmentError
     from run_trade.alerts import send_monitor_alert
 
     now = pd.Timestamp.now(tz="UTC") if now is None else now
@@ -403,10 +573,23 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         sanitized_tb = _sanitize_text(cfg, traceback.format_exc(), limit=4000).rstrip()
         logger.error(f"[monitor][ALERT] 巡检自身失败，未完成风险评估: {reason}\n{sanitized_tb}")
         failure = MonitorReport(alerts=[f"巡检自身失败，未完成风险评估（账户风险未知）: {reason}"])
+        webhook_sent = False
         try:
-            send_monitor_alert(cfg, failure, now=now)
+            webhook_sent = bool(send_monitor_alert(cfg, failure, now=now))
         except Exception as send_exc:  # 发送本身已脱敏记录；这里只保证退出码
             logger.error(f"[monitor] 巡检失败告警发送异常: {type(send_exc).__name__}")
+        if isinstance(exc, LiveEnvironmentError):
+            logger.warning("[monitor] 环境绑定异常，跳过写入心跳文件以避免污染目标目录")
+        else:
+            _record_monitor_heartbeat(
+                cfg,
+                now=now,
+                exit_code=MONITOR_FAILURE_EXIT_CODE,
+                alerts=failure.alerts,
+                error=reason,
+                webhook_sent=webhook_sent,
+                heartbeat_path=heartbeat_path,
+            )
         return MONITOR_FAILURE_EXIT_CODE
     report.alerts = [_sanitize_text(cfg, line) for line in report.alerts]
     report.info = [_sanitize_text(cfg, line) for line in report.info]
@@ -414,10 +597,23 @@ def run_monitor(cfg: dict, *, now: pd.Timestamp | None = None) -> int:
         logger.info(f"[monitor] {line}")
     for line in report.alerts:
         logger.error(f"[monitor][ALERT] 风险告警: {line}")
+    webhook_sent_result: bool | None = None
     if report.alerts:
-        send_monitor_alert(cfg, report, now=now)
+        try:
+            webhook_sent_result = bool(send_monitor_alert(cfg, report, now=now))
+        except Exception as send_exc:
+            webhook_sent_result = False
+            logger.error(f"[monitor] 风险告警发送异常: {type(send_exc).__name__}")
     else:
         logger.info("[monitor] 正常")
+    _record_monitor_heartbeat(
+        cfg,
+        now=now,
+        exit_code=report.exit_code,
+        alerts=report.alerts,
+        webhook_sent=webhook_sent_result,
+        heartbeat_path=heartbeat_path,
+    )
     return report.exit_code
 
 
