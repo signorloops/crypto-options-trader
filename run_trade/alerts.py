@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
@@ -68,12 +68,12 @@ def redact_webhook_url(text: str, url: str, *, replacement: str | None = None) -
     try:
         prepared = _prepare_webhook_url(stripped)
         full_repl = _masked_host(prepared) if replacement is None else replacement
-        return _redact_targets(text, stripped, prepared, full_repl)
+        return _apply_replacements(text, _webhook_targets(stripped, prepared, full_repl))
     except Exception:
         return "webhook URL 异常，详情已隐藏"
 
 
-def _redact_targets(text: str, stripped: str, prepared: str, full_repl: str) -> str:
+def _webhook_targets(stripped: str, prepared: str, full_repl: str) -> dict[str, str]:
     replacements = {}
     for variant in (stripped, prepared):
         replacements[variant] = full_repl
@@ -93,33 +93,50 @@ def _redact_targets(text: str, stripped: str, prepared: str, full_repl: str) -> 
             for value in (component, unquote(component)):
                 if len(value) >= 4:
                     replacements.setdefault(value, "***")
+    return replacements
+
+
+def _apply_replacements(text: str, replacements: dict[str, str]) -> str:
     # 先处理长串，避免原始路径先命中，破坏对完整规范化目标的匹配。
     for value in sorted(replacements, key=len, reverse=True):
         text = text.replace(value, replacements[value])
     return text
 
 
+def fallback_sanitization_cfg(env: Mapping[str, str]) -> dict:
+    """看门狗二级通道凭据只用于脱敏，不参与主通道发送。"""
+    return {"monitor": {
+        "webhook_url": env.get("COT_FALLBACK_WEBHOOK_URL", ""),
+        "feishu_secret": env.get("COT_FALLBACK_FEISHU_WEBHOOK_SECRET", ""),
+        "telegram_chat_id": env.get("COT_FALLBACK_TELEGRAM_CHAT_ID", ""),
+    }}
+
+
 def sanitize_monitor_text(
-    cfg: dict,
+    cfg: dict | Sequence[dict],
     text: str,
     *,
     limit: int | None = None,
     webhook_replacement: str = "***",
 ) -> str:
-    """抹除文本中的配置凭据 / webhook（含相对路径与查询串）/ 通知标识原文（审计 B-16 / N-08 / R-01）。"""
-    secrets = set()
-    for section, key in _SECRET_CFG_KEYS:
-        value = (cfg.get(section) or {}).get(key) if isinstance(cfg.get(section), dict) else None
-        if not isinstance(value, str):
-            continue
-        if (section, key) == ("monitor", "webhook_url"):
-            text = redact_webhook_url(text, value, replacement=webhook_replacement)
-            continue
-        if value.strip():
-            secrets.update((value, value.strip()))
-    # 短密钥也可能被异常回显。先处理 URL 和长值，避免短值破坏后续匹配。
-    for secret in sorted(secrets, key=len, reverse=True):
-        text = text.replace(secret, "***")
+    """合并各来源凭据和 webhook 变体后按长度降序一次脱敏，最后截断。"""
+    targets: dict[str, str] = {}
+    for config in ([cfg] if isinstance(cfg, dict) else cfg):
+        for section, key in _SECRET_CFG_KEYS:
+            section_cfg = config.get(section)
+            value = section_cfg.get(key) if isinstance(section_cfg, dict) else None
+            if not isinstance(value, str) or not value.strip():
+                continue
+            stripped = value.strip()
+            if key == "webhook_url":
+                try:
+                    targets.update(_webhook_targets(stripped, _prepare_webhook_url(stripped), webhook_replacement))
+                except Exception:
+                    text = "webhook URL 异常，详情已隐藏"
+                    break
+            else:
+                targets[value] = targets[stripped] = "***"
+    text = _apply_replacements(text, targets)
     if limit is not None and len(text) > limit:
         return text[:limit] + "…"
     return text

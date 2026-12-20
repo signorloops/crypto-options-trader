@@ -49,11 +49,14 @@ from run_trade.alerts import (  # noqa: E402
     _prepare_webhook_url,
     build_webhook_payload,
     detect_webhook_format,
+    fallback_sanitization_cfg,
     mask_webhook_url,
     sanitize_monitor_text,
 )
 from run_trade.monitor import (  # noqa: E402
     ALERT_EXIT_CODE,
+    MAX_HEARTBEAT_ALERT_LEN,
+    MAX_HEARTBEAT_ALERTS,
     MONITOR_FAILURE_EXIT_CODE,
     MONITOR_HEARTBEAT_FILENAME,
     MONITOR_HEARTBEAT_VERSION,
@@ -287,14 +290,7 @@ def collect_sanitization_cfgs(
     }
     cfgs.append(env_cfg)
 
-    env_fallback_cfg = {
-        "monitor": {
-            "webhook_url": environ.get("COT_FALLBACK_WEBHOOK_URL", ""),
-            "feishu_secret": environ.get("COT_FALLBACK_FEISHU_WEBHOOK_SECRET", ""),
-            "telegram_chat_id": environ.get("COT_FALLBACK_TELEGRAM_CHAT_ID", ""),
-        },
-    }
-    cfgs.append(env_fallback_cfg)
+    cfgs.append(fallback_sanitization_cfg(environ))
 
     if channels is not None:
         cfgs.append(channels.as_sanitization_cfg())
@@ -308,12 +304,30 @@ def sanitize_text(
     limit: int | None = None,
 ) -> str:
     """复用 run_trade.alerts.sanitize_monitor_text 对所有凭据与 webhook 通道统一脱敏。"""
-    cleaned = text
-    for cfg in sanitization_cfgs:
-        cleaned = sanitize_monitor_text(cfg, cleaned)
-    if limit is not None and len(cleaned) > limit:
-        return cleaned[:limit] + "…"
-    return cleaned
+    return sanitize_monitor_text(sanitization_cfgs, text, limit=limit)
+
+
+def _heartbeat_summary(data: dict[str, Any], cfgs: Sequence[dict]) -> dict[str, Any]:
+    """只导出已知类型和字段，避免把污染文件中的额外对象转发到 JSON 或告警。"""
+    summary = {key: data[key] for key in ("version", "exit_code", "alert_count", "pid") if _is_strict_int(data.get(key))}
+    for key in ("updated_at", "last_completed_at", "last_ok_at", "status", "error"):
+        value = data.get(key)
+        if isinstance(value, str):
+            summary[key] = sanitize_text(value, cfgs, limit=MAX_HEARTBEAT_ALERT_LEN)
+        elif value is None:
+            summary[key] = None
+    sent = data.get("webhook_sent")
+    summary["webhook_sent"] = sent if isinstance(sent, bool) else None
+    alerts = data.get("alerts")
+    if isinstance(alerts, list):
+        summary["alerts"] = [sanitize_text(item, cfgs, limit=MAX_HEARTBEAT_ALERT_LEN) for item in alerts[:MAX_HEARTBEAT_ALERTS] if isinstance(item, str)]
+    env = data.get("environment")
+    if isinstance(env, dict):
+        summary["environment"] = {
+            key: sanitize_text(env[key], cfgs, limit=100)
+            for key in ("network", "currency", "account") if isinstance(env.get(key), str)
+        }
+    return summary
 
 
 def _infer_env_label(
@@ -385,12 +399,12 @@ def evaluate_heartbeat(
         return HeartbeatCheckResult(
             ok=ok,
             exit_code=EXIT_OK if ok else EXIT_HEARTBEAT_ALERT,
-            heartbeat_path=path,
+            heartbeat_path=Path(sanitize_text(str(path), sanitization_cfgs)),
             env_label=label,
             alerts=clean_alerts,
             info=clean_info,
             age_seconds=age_seconds,
-            heartbeat=heartbeat,
+            heartbeat=_heartbeat_summary(heartbeat, sanitization_cfgs) if heartbeat is not None else None,
         )
 
     if not path.exists():
@@ -431,11 +445,11 @@ def evaluate_heartbeat(
 
     version = data.get("version")
     if not _is_strict_int(version) or version != MONITOR_HEARTBEAT_VERSION:
-        alerts.append(f"监控心跳版本不支持或缺失: version={version!r}")
+        alerts.append("监控心跳版本不支持或缺失")
 
     updated_at = _parse_utc_timestamp(data.get("updated_at"))
     if updated_at is None:
-        alerts.append(f"监控心跳 updated_at 缺失或非法: {data.get('updated_at')!r}")
+        alerts.append("监控心跳 updated_at 缺失或非法")
     else:
         updated_age = (now_utc - updated_at).total_seconds()
         if updated_age < -max_skew:
@@ -450,11 +464,11 @@ def evaluate_heartbeat(
     exit_code = data.get("exit_code")
     status = data.get("status")
     if not _is_strict_int(exit_code):
-        alerts.append(f"监控心跳 exit_code 缺失或非法: {exit_code!r}")
+        alerts.append("监控心跳 exit_code 缺失或非法")
     else:
         expected_status = _VALID_STATUS_BY_EXIT.get(exit_code, "error")
         if status != expected_status:
-            alerts.append(f"监控心跳 status ({status!r}) 与 exit_code ({exit_code}) 不一致")
+            alerts.append(f"监控心跳 status 与 exit_code ({exit_code}) 不一致")
 
     env_obj = data.get("environment")
     if env_obj is not None and not isinstance(env_obj, dict):
@@ -463,19 +477,19 @@ def evaluate_heartbeat(
         actual_net = str(env_obj.get("network") or "").strip().lower() if isinstance(env_obj, dict) else ""
         if actual_net != expected_network.strip().lower():
             alerts.append(
-                f"监控心跳环境不匹配: 文件记录 {actual_net or '(空)'} ≠ 期望 {expected_network}"
+                f"监控心跳环境不匹配: 期望 {expected_network}"
             )
 
     age_seconds: float | None = None
+    err_text = data["error"].strip() if isinstance(data.get("error"), str) else ""
     raw_completed = data.get("last_completed_at")
     if raw_completed is None or raw_completed == "":
-        err_hint = str(data.get("error") or "").strip()
-        suffix = f"（最近错误: {err_hint}）" if err_hint else ""
+        suffix = f"（最近错误: {err_text}）" if err_text else ""
         alerts.append(f"--monitor 尚未成功完成过一次完整风险评估{suffix}")
     else:
         completed_at = _parse_utc_timestamp(raw_completed)
         if completed_at is None:
-            alerts.append(f"监控心跳 last_completed_at 非法: {raw_completed!r}")
+            alerts.append("监控心跳 last_completed_at 非法")
         else:
             if updated_at is not None and (completed_at - updated_at).total_seconds() > max_skew:
                 alerts.append("监控心跳时间戳异常：last_completed_at 晚于 updated_at")
@@ -513,10 +527,9 @@ def evaluate_heartbeat(
             info.append("最近一次 --monitor 状态正常 (exit=0)")
         elif not freshness_only:
             raw_alerts = data.get("alerts")
-            alert_items = [str(item) for item in raw_alerts if item] if isinstance(raw_alerts, list) else []
+            alert_items = [item for item in raw_alerts if isinstance(item, str) and item] if isinstance(raw_alerts, list) else []
             alert_count = data.get("alert_count")
             count_text = str(alert_count) if _is_strict_int(alert_count) else str(len(alert_items))
-            err_text = str(data.get("error") or "").strip()
             if exit_code == ALERT_EXIT_CODE:
                 detail = "; ".join(alert_items[:3])
                 suffix = f": {detail}" if detail else ""
@@ -706,6 +719,7 @@ def dispatch_secondary_alerts(
     if not alerts:
         return DispatchResult(attempted=False, dry_run=channels.dry_run)
 
+    sanitization_cfgs = [*sanitization_cfgs, channels.as_sanitization_cfg()]
     clean_alerts = [sanitize_text(str(item), sanitization_cfgs, limit=600) for item in alerts]
     clean_info = [sanitize_text(str(item), sanitization_cfgs, limit=600) for item in info]
     title, text = _format_alert_body(
@@ -825,12 +839,14 @@ def wrap_monitor_command(
     _require_positive_finite("max_age_seconds", max_age_seconds)
     _require_nonnegative_finite("max_future_skew_seconds", max_future_skew_seconds)
 
+    sanitization_cfgs = [*sanitization_cfgs, channels.as_sanitization_cfg()]
     started_at = datetime.now(UTC)
     raw_output = ""
     extra_reason = ""
     try:
         proc = subprocess.run(
             argv,
+            env={k: v for k, v in os.environ.items() if not k.startswith("COT_FALLBACK_")},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -915,6 +931,7 @@ def wrap_monitor_command(
         alerts.append(extra_reason)
     info = [f"完整命令: {' '.join(sanitized_cmd)}"]
     if hb_data is not None:
+        hb_data = _heartbeat_summary(hb_data, sanitization_cfgs)
         hb_exit = hb_data.get("exit_code")
         hb_updated = hb_data.get("updated_at")
         hb_wh = _format_webhook_status(hb_data.get("webhook_sent"))

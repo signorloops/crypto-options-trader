@@ -1086,3 +1086,51 @@ def test_unbound_protects_sentinel_even_if_collection_fails(tmp_path, failed):
         assert ("offline" if failed else "未绑定") in send.call_args.args[1].alerts[0]
     assert path.read_bytes() == b"sentinel"
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_check_json_only_exports_sanitized_known_fields(tmp_path):
+    env = _isolated_env(tmp_path)
+    secret = "SyntheticFeishu"
+    env["COT_FEISHU_WEBHOOK_SECRET"] = secret
+    path = tmp_path / f"{secret}.json"
+    write_monitor_heartbeat(_sample_cfg(), now=NOW, exit_code=1, alerts=[], heartbeat_path=path)
+    data = json.loads(path.read_text())
+    data.update(error=secret, alerts=[secret, {"private": "unknown-extra"}], unexpected="unknown-extra")
+    data["environment"].update(account=secret, private="unknown-extra")
+    path.write_text(json.dumps(data))
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "check", "--heartbeat-file", str(path), "--now", NOW.isoformat(), "--json"],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert proc.returncode == 2
+    assert secret not in proc.stdout + proc.stderr
+    assert "unknown-extra" not in proc.stdout + proc.stderr
+    assert json.loads(proc.stdout)["heartbeat"]["exit_code"] == 1
+
+
+def test_fallback_secrets_and_overlapping_tokens_never_reach_heartbeat(tmp_path, monkeypatch, caplog):
+    cfg = _sample_cfg(api_key="FakePrefix")
+    monkeypatch.setenv("COT_FALLBACK_WEBHOOK_URL", "https://hooks.invalid/fb/FakePrefixPathSuffix")
+    monkeypatch.setenv("COT_FALLBACK_FEISHU_WEBHOOK_SECRET", "FakePrefixSecretSuffix")
+    monkeypatch.setenv("COT_FALLBACK_TELEGRAM_CHAT_ID", "FakeChatId")
+    dirty = "FakePrefixPathSuffix FakePrefixSecretSuffix FakeChatId"
+    path = tmp_path / "hb.json"
+    with (
+        patch("run_trade.monitor._collect_monitor_report", side_effect=RuntimeError(dirty)),
+        patch("run_trade.alerts.send_monitor_alert", return_value=False) as send,
+    ):
+        assert run_monitor(cfg, now=NOW, heartbeat_path=path) == 1
+    cleaned = sanitize_text(dirty, collect_sanitization_cfgs(extra_cfgs=[cfg]))
+    for output in (path.read_text(), caplog.text, str(send.call_args.args[1].alerts), cleaned):
+        assert "Suffix" not in output and "FakeChatId" not in output and "FakePrefix" not in output
+
+
+def test_wrap_does_not_pass_fallback_credentials_to_monitor(monkeypatch):
+    monkeypatch.setenv("COT_FALLBACK_WEBHOOK_URL", "https://hooks.invalid/fb/FakePath")
+    monkeypatch.setenv("COT_FALLBACK_FEISHU_WEBHOOK_SECRET", "FakeSecret")
+    monkeypatch.setenv("COT_FALLBACK_TELEGRAM_CHAT_ID", "FakeChatId")
+    result = wrap_monitor_command(
+        [sys.executable, "-c", "import os; assert not any(k.startswith('COT_FALLBACK_') for k in os.environ)"],
+        channels=AlertChannelConfig(),
+    )
+    assert result.exit_code == 0
