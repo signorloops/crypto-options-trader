@@ -61,6 +61,10 @@ def live_cache_path(state_path: Path | None = None) -> Path:
     return _state_path(state_path).parent / _paths.LIVE_CACHE_PATH.name
 
 
+def emergency_cancel_journal_path(state_path: Path | None = None) -> Path:
+    return _state_path(state_path).with_name("emergency_cancel.jsonl")
+
+
 def live_artifacts(state_path: Path | None = None) -> list[Path]:
     """目录里会被跨环境继承的实盘文件（锁文件只含 pid，不算）。"""
     base = _state_path(state_path)
@@ -70,6 +74,7 @@ def live_artifacts(state_path: Path | None = None) -> list[Path]:
         base.with_suffix(base.suffix + ".bak"),
         intent_journal_path(base),
         emergency_journal_path(base),
+        emergency_cancel_journal_path(base),
         cache,
         cache.with_suffix(cache.suffix + ".bak"),
     )

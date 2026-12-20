@@ -12,6 +12,7 @@ import sys
 
 import pandas as pd
 
+from config.environment import LiveEnvironment, live_environment
 from config.loader import legacy_config_drift, load_config
 from config.logging_setup import log_setup
 from config.paths import LIVE_LOG_PATH, WHEEL_JOURNAL_PATH, ensure_output_dirs
@@ -20,6 +21,7 @@ from deribit.option_chain import fetch_deribit_option_chain
 from deribit.perp import PerpExecutor
 from deribit.portfolio_margin import portfolio_risk_btc
 from deribit.rest import DeribitRest
+from execution.emergency_cancel import cancel_open_orders, effective_cancel_prefix
 from execution.environment import (
     LiveEnvironmentUnbound,
     bind_live_environment,
@@ -227,30 +229,39 @@ def show_chain(cfg: dict) -> None:
 MAINNET_CONFIRM_WORD = "MAINNET"
 
 
-def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None) -> bool:
+def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None, cancel_target: tuple[LiveEnvironment, str] | None = None) -> bool:
     """主网真金下单前的显式确认（硬伤审查 #10）。
 
     此前 --execute 打完一段 WARNING 就直接下单：配置里把 testnet 误写成 false、
     或在错误的终端里回车，都会立即动用真实资金。现要求二选一：
     - 交互终端：键入 MAINNET 确认；
     - 无人值守（cron）：显式传 --yes-mainnet。
-    非交互且未传 --yes-mainnet → 拒绝。testnet 不需要确认。
+    非交互且未传 --yes-mainnet → 拒绝。应急撤单只接受交互确认。testnet 不需要确认。
     """
-    if dcfg.get("testnet", False):
+    if dcfg.get("testnet", False) is True:
         return True
     logger.warning("=" * 60)
     logger.warning("*** MAINNET — 真实资金 ***")
-    logger.warning(f"    host={dcfg.get('host', 'https://www.deribit.com')}")
-    logger.warning("    即将按目标组合下单，不可撤销")
+    cancel = cancel_target is not None
+    if cancel_target is not None:
+        env, prefix = cancel_target
+        logger.warning("    network=%s host=%s currency=%s account=%s prefix=%r", env.network, env.host, env.currency, env.account, prefix)
+    else:
+        logger.warning(f"    host={dcfg.get('host', 'https://www.deribit.com')}")
+    logger.warning("    即将按策略标签撤挂单，不发平仓单" if cancel else "    即将按目标组合下单，不可撤销")
     logger.warning("=" * 60)
-    if assume_yes:
+    if assume_yes and not cancel:
         logger.warning("已通过 --yes-mainnet 确认主网执行")
         return True
     stdin = stdin if stdin is not None else sys.stdin
     if not stdin.isatty():
+        if cancel:
+            logger.error("主网撤单须在交互终端键入 MAINNET")
+            return False
         logger.error("主网 --execute 在非交互环境运行：必须显式传 --yes-mainnet（cron 用法见 README）")
         return False
-    print(f"输入 {MAINNET_CONFIRM_WORD} 确认在主网下单（其他任意输入取消）: ", end="", flush=True)
+    action = "撤挂单" if cancel else "下单"
+    print(f"输入 {MAINNET_CONFIRM_WORD} 确认在主网{action}（其他任意输入取消）: ", end="", flush=True)
     answer = stdin.readline().strip()
     if answer != MAINNET_CONFIRM_WORD:
         logger.error("未确认，已取消")
@@ -260,8 +271,6 @@ def confirm_mainnet(dcfg: dict, *, assume_yes: bool, stdin=None) -> bool:
 
 def _bind_environment(cfg: dict, *, assume_yes: bool) -> int:
     """--bind-environment（审计 B-14）：持锁把输出目录显式绑定到当前环境。主网须与 --execute 同样确认。"""
-    from config.environment import live_environment
-
     env = live_environment(cfg)
     logger.warning(f"即将把输出目录绑定到 {env.describe()}；现有实盘文件: {[p.name for p in live_artifacts()] or '无'}")
     logger.warning("请确认这些文件（状态、fills、权利金池、执行日志、cache）确实属于该网络与账户")
@@ -282,6 +291,11 @@ def main() -> int:
     g = parser.add_mutually_exclusive_group(required=True)
     g.add_argument("--plan", action="store_true")
     g.add_argument("--execute", action="store_true")
+    g.add_argument(
+        "--cancel-open-orders", action="store_true",
+        help="仅撤本策略标签前缀（前 24 字符加连字符）的期权和永续挂单，按快照逐笔撤销并复查，不平仓。请先停调度，主网须交互确认",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="与 --cancel-open-orders 同用，仅列出匹配挂单")
     g.add_argument("--account", action="store_true")
     g.add_argument("--chain", action="store_true")
     g.add_argument("--status", action="store_true")
@@ -299,10 +313,14 @@ def main() -> int:
         help="无人值守确认主网 --execute（cron 必需；交互终端可改为键入 MAINNET）",
     )
     args = parser.parse_args()
+    if args.dry_run and not args.cancel_open_orders:
+        parser.error("--dry-run 仅适用于 --cancel-open-orders")
+    if args.cancel_open_orders and args.yes_mainnet:
+        parser.error("--cancel-open-orders 不接受 --yes-mainnet")
     cfg = load_config()
-    if args.execute or args.adopt_state or args.bind_environment:
+    if args.execute or args.adopt_state or args.bind_environment or args.cancel_open_orders:
         # 审计 B-15：旧环境 default.yaml 被忽略后合并结果改用包内默认值；有效差异未迁移时拒绝
-        # 会下单 / 改写状态的入口（只读命令只告警）。
+        # 会下单 / 改写状态的入口。撤单预览与正式撤单共用同一配置门槛。
         drift = legacy_config_drift(cfg)
         if drift:
             logger.error(
@@ -319,6 +337,16 @@ def main() -> int:
             return 0
         if args.bind_environment:
             return _bind_environment(cfg, assume_yes=args.yes_mainnet)
+        if args.cancel_open_orders:
+            prefix = effective_cancel_prefix(cfg)
+            env = check_live_environment(cfg)
+            if args.dry_run:
+                return cancel_open_orders(cfg, dry_run=True)
+            if not confirm_mainnet(cfg.get("deribit", {}), assume_yes=False, cancel_target=(env, prefix)):
+                return 1
+            with live_command_locks(cfg, record_history=False):
+                check_live_environment(cfg, bind=True)
+                return cancel_open_orders(cfg, dry_run=False)
         if args.adopt_state or args.execute:
             if args.execute and not confirm_mainnet(cfg.get("deribit", {}), assume_yes=args.yes_mainnet):
                 return 1
