@@ -165,7 +165,9 @@ python run_trade.py --monitor       # Read-only risk check; exit code 2 on any a
 
 **Emergency cancellation.** Stop scheduled `--execute` runs and wait for any active run to finish. Review the orders listed by `python run_trade.py --cancel-open-orders --dry-run` before running `python run_trade.py --cancel-open-orders`. Mainnet cancellation requires typing `MAINNET` in an interactive terminal and rejects `--yes-mainnet`. Each invocation takes its own snapshot. Cancellation covers only options and the perpetual for the configured currency with this strategy's label prefix. It leaves new orders found on recheck for manual review and never closes positions or stops the scheduler. See [launch checklist §6.2](docs/mainnet-launch-checklist.md#62-处置步骤按顺序).
 
-**Primary alert test.** Run `python run_trade.py --monitor --test-alert` separately and confirm the recipient sees `[TEST]` in the message body. This tests only the primary webhook, skips account collection and writes no heartbeat. Adding it to the scheduled `wrap --verify-heartbeat` job would cause heartbeat verification to fail. The secondary channel has no self-test command.
+**Primary alert test.** Run `python run_trade.py --monitor --test-alert` separately and confirm the recipient sees `[TEST]` in the message body. This tests only the primary webhook, skips account collection and writes no heartbeat. Adding it to the scheduled `wrap --verify-heartbeat` job would cause heartbeat verification to fail.
+
+**Secondary alert test.** Run `.venv/bin/python scripts/check_monitor_heartbeat.py test` once in the trading host's `wrap` job environment and once in the independent scheduler's `check` job environment. This sends a fixed `[TEST]` message without checking the heartbeat. Require exit code 0 on both hosts and confirm that the on-call recipient received both tests. Add `--json` to inspect each channel's result.
 
 **Scheduling (cron, UTC):**
 
@@ -208,6 +210,7 @@ Both CLIs return 2 for argument parsing errors, including incompatible flags suc
 | `--monitor --test-alert` | Primary webhook reported success | Webhook missing or send failed | — |
 | `--cancel-open-orders --dry-run` | Preview completed, possibly with matches. No cancellations | Unclassifiable orders or preview failed. Review manually | — |
 | `--cancel-open-orders` | No matches, or all cancellations confirmed and recheck clean | Manual review required after refusal, unclassified orders, unconfirmed cancellations, residual orders or errors | — |
+| `check_monitor_heartbeat.py test` | All configured secondary channels reported success | No channels configured, any failure or `--dry-run-alerts` | 2 = invalid arguments |
 | `check --skip-delivered-exit-alerts` | Valid, fresh heartbeat and primary delivery confirmed for any nonzero exit | Configuration error | 2 = heartbeat or exit alert, regardless of secondary delivery |
 | `wrap` | Child succeeded and any requested verification passed | Child returned 1 or wrapper configuration error | Preserves child exit codes. 2 also covers failed heartbeat verification, 124 timeout, 127 launch failure |
 

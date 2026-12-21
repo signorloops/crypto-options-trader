@@ -11,6 +11,8 @@
    或信号中断）时，对输出与上下文做 ``sanitize_monitor_text`` 脱敏后，转发到独立二级通道
    （二级 webhook 与/或外部告警命令钩子），并原样保留非零退出码。
 
+另可用 ``test`` 子命令向已配置的二级通道发送测试消息，不读取心跳。
+
 设计约束：
 - 严格离线/只读于交易接口：绝不连接 Deribit、绝不修改实盘状态/锁/launchd 配置；
 - 即使主配置损坏或缺失也能正常工作（配置读取仅用于最佳努力收集脱敏凭据）；
@@ -71,6 +73,7 @@ logger = logging.getLogger(__name__)
 
 EXIT_OK = 0
 EXIT_CONFIG_ERROR = 1
+EXIT_TEST_FAILED = 1
 EXIT_HEARTBEAT_ALERT = ALERT_EXIT_CODE  # 2
 EXIT_COMMAND_TIMEOUT = 124
 EXIT_COMMAND_NOT_FOUND = 127
@@ -996,7 +999,7 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"环境变量 {name}={raw!r} 不是有效数字") from exc
 
 
-def _add_common_channel_args(parser: argparse.ArgumentParser) -> None:
+def _add_heartbeat_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--heartbeat-file",
         default=None,
@@ -1008,20 +1011,23 @@ def _add_common_channel_args(parser: argparse.ArgumentParser) -> None:
         help="实盘输出目录（解析为 <output-dir>/live/monitor_heartbeat.json）",
     )
     parser.add_argument(
-        "--config-dir",
-        default=None,
-        help="可选配置目录（仅用于最佳努力读取脱敏凭据；配置损坏不影响看门狗运行）",
-    )
-    parser.add_argument(
         "--expected-network",
         choices=("testnet", "mainnet"),
         default=None,
         help="期望的环境网络（校验心跳文件归属，防止看错目录）",
     )
+
+
+def _add_common_channel_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--config-dir",
+        default=None,
+        help="可选配置目录（仅用于最佳努力读取脱敏凭据；配置损坏不影响看门狗运行）",
+    )
     parser.add_argument(
         "--env-label",
         default=os.environ.get("COT_ALERT_ENV_LABEL", ""),
-        help="告警标题环境标签（默认从心跳文件或 --expected-network 推断）",
+        help="告警标题环境标签（check 和 wrap 可从心跳文件或 --expected-network 推断）",
     )
     parser.add_argument(
         "--fallback-webhook-url",
@@ -1083,6 +1089,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "check",
         help="检查 monitor_heartbeat.json 是否存在、有效、未超时且最近巡检正常",
     )
+    _add_heartbeat_args(check_p)
     _add_common_channel_args(check_p)
     check_p.add_argument(
         "--max-age-seconds",
@@ -1117,6 +1124,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "wrap",
         help="包装运行 --monitor 命令，退出码非零时转发到二级通道并保留原退出码",
     )
+    _add_heartbeat_args(wrap_p)
     _add_common_channel_args(wrap_p)
     wrap_p.add_argument(
         "--command-timeout",
@@ -1152,6 +1160,11 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs=argparse.REMAINDER,
         help="待包装执行的命令（请用 -- 分隔，例如 -- cot-testnet --monitor）",
     )
+    test_p = sub.add_parser(
+        "test",
+        help="发送二级通道测试消息，不检查心跳。已配置通道全部送达返回 0，未配置、失败或演练返回 1",
+    )
+    _add_common_channel_args(test_p)
     return parser
 
 
@@ -1197,14 +1210,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         channels = _build_channels(args)
-        max_age = (
-            args.max_age_seconds
-            if args.max_age_seconds is not None
-            else _env_float("COT_HEARTBEAT_MAX_AGE_SECONDS", DEFAULT_MAX_AGE_SECONDS)
-        )
-        _require_positive_finite("max_age_seconds", max_age)
-        _require_nonnegative_finite("max_future_skew_seconds", args.max_future_skew_seconds)
+        if args.mode != "test":
+            max_age = (
+                args.max_age_seconds
+                if args.max_age_seconds is not None
+                else _env_float("COT_HEARTBEAT_MAX_AGE_SECONDS", DEFAULT_MAX_AGE_SECONDS)
+            )
+            _require_positive_finite("max_age_seconds", max_age)
+            _require_nonnegative_finite("max_future_skew_seconds", args.max_future_skew_seconds)
     except ValueError as exc:
+        if args.mode == "test":
+            parser.error(str(exc))
         logger.error("[heartbeat] 参数错误: %s", exc)
         return EXIT_CONFIG_ERROR
 
@@ -1212,6 +1228,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         config_dir=args.config_dir,
         channels=channels,
     )
+
+    if args.mode == "test":
+        dispatch = dispatch_secondary_alerts(
+            channels,
+            source="test",
+            source_title="[TEST] Secondary Alert",
+            env_label=_infer_env_label(explicit=args.env_label),
+            exit_code=EXIT_OK,
+            alerts=["[TEST] 二级通道测试，未检查心跳"],
+            info=[],
+            now=datetime.now(UTC),
+            sanitization_cfgs=sanitization_cfgs,
+        )
+        ok = (
+            dispatch.attempted
+            and not dispatch.dry_run
+            and (not channels.webhook_url.strip() or dispatch.webhook_sent is True)
+            and (not channels.alert_command.strip() or dispatch.command_sent is True)
+        )
+        rc = EXIT_OK if ok else EXIT_TEST_FAILED
+        if args.json:
+            print(json.dumps({"ok": ok, "exit_code": rc, "dispatch": dispatch.as_dict()}, ensure_ascii=False))
+        return rc
 
     if args.mode == "check":
         try:

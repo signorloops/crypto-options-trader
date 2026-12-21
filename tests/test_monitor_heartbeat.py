@@ -947,6 +947,80 @@ def test_cli_check_and_wrap_subprocess_end_to_end(tmp_path):
     assert wrap_hook_payload["exit_code"] == 2
 
 
+@pytest.mark.parametrize(
+    "http_status,hook_exit,dry_run,expected",
+    [
+        (200, None, False, 0),
+        (503, None, False, 1),
+        (None, 0, False, 0),
+        (200, 0, False, 0),
+        (200, 9, False, 1),
+        (503, 0, False, 1),
+        (None, None, False, 1),
+        (200, 0, True, 1),
+    ],
+)
+def test_cli_secondary_test_delivery(tmp_path, capsys, http_status, hook_exit, dry_run, expected):
+    env = _isolated_env(tmp_path)
+    env["COT_HEARTBEAT_MAX_AGE_SECONDS"] = "unused"
+    if http_status is not None:
+        env["COT_FALLBACK_WEBHOOK_URL"] = "https://hooks.invalid/secondary"
+    capture = tmp_path / "received.json"
+    if hook_exit is not None:
+        hook = _make_stub_script(
+            tmp_path, "hook.py",
+            f"import sys\nopen({str(capture)!r}, 'w').write(sys.stdin.read())\nsys.exit({hook_exit})\n",
+        )
+        env["COT_FALLBACK_ALERT_CMD"] = shlex.quote(str(hook))
+
+    args = ["test", "--json", "--env-label", "watchdog"]
+    if dry_run:
+        args.append("--dry-run-alerts")
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch("scripts.check_monitor_heartbeat._configure_logging"),
+        patch("scripts.check_monitor_heartbeat.evaluate_heartbeat") as evaluate,
+        patch("requests.post", return_value=_FakeResp(http_status)) as post,
+    ):
+        rc = heartbeat_main(args)
+    evaluate.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert rc == result["exit_code"] == expected
+    assert result["ok"] is (expected == 0)
+    dispatch = result["dispatch"]
+    assert dispatch["dry_run"] is dry_run
+    assert dispatch["webhook_sent"] is (None if dry_run or http_status is None else http_status == 200)
+    assert dispatch["command_sent"] is (None if dry_run or hook_exit is None else hook_exit == 0)
+
+    payloads = []
+    if http_status is not None and not dry_run:
+        payloads.append(post.call_args.kwargs["json"])
+    else:
+        post.assert_not_called()
+    if hook_exit is not None and not dry_run:
+        payloads.append(json.loads(capture.read_text(encoding="utf-8")))
+        assert payloads[-1]["source"] == "test"
+    else:
+        assert not capture.exists()
+    for payload in payloads:
+        assert "[TEST]" in payload["title"] and "[WATCHDOG]" in payload["title"]
+        assert payload["alerts"] == ["[TEST] 二级通道测试，未检查心跳"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["test", "--hook-timeout", "0"],
+        ["test", "--webhook-timeout", "invalid"],
+        ["check", "--freshness-only", "--skip-delivered-exit-alerts"],
+    ],
+)
+def test_heartbeat_cli_rejects_invalid_options(args):
+    with patch("scripts.check_monitor_heartbeat._configure_logging"), pytest.raises(SystemExit) as exc:
+        heartbeat_main(args)
+    assert exc.value.code == 2
+
+
 def test_cli_validation_errors_return_config_error(tmp_path):
     assert heartbeat_main(["check", "--heartbeat-file", str(tmp_path / "hb.json"), "--max-age-seconds", "0"]) == EXIT_CONFIG_ERROR
     assert heartbeat_main(["check", "--heartbeat-file", str(tmp_path / "hb.json"), "--now", "not-a-timestamp"]) == EXIT_CONFIG_ERROR

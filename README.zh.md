@@ -165,7 +165,9 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 **应急撤单**。先停掉 `--execute` 调度，等待正在执行的任务结束。运行 `python run_trade.py --cancel-open-orders --dry-run` 核对挂单，确认无误后再运行 `python run_trade.py --cancel-open-orders`。主网实撤须在交互终端键入 `MAINNET`，不接受 `--yes-mainnet`。预览和实撤各自取快照，只处理带本策略 label 前缀的本币种期权和永续挂单。复查发现新单时留给人工核对，不追撤。命令不平仓、不停调度。见[上线清单 §6.2](docs/mainnet-launch-checklist.md#62-处置步骤按顺序)。
 
-**主通道自检**。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到正文含 `[TEST]` 的消息。该命令只测试主 webhook，不采集账户、不写心跳。不要加到定时巡检的 `wrap --verify-heartbeat` 命令中，否则心跳核验会失败。二级通道目前没有自检命令。
+**主通道自检**。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到正文含 `[TEST]` 的消息。该命令只测试主 webhook，不采集账户、不写心跳。不要加到定时巡检的 `wrap --verify-heartbeat` 命令中，否则心跳核验会失败。
+
+**二级通道自检**。在交易主机的 `wrap` 任务环境和独立调度器的 `check` 任务环境中，各运行一次 `.venv/bin/python scripts/check_monitor_heartbeat.py test`。该命令发送固定的 `[TEST]` 消息，不检查心跳。两端均返回 0 且值守人确认收到两端的测试消息，才算验收通过。可加 `--json` 查看各通道结果。
 
 **定时运行（cron，UTC）：**
 
@@ -208,6 +210,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 | `--monitor --test-alert` | 主 webhook 返回成功 | 未配置或发送失败 | — |
 | `--cancel-open-orders --dry-run` | 预览完成，可能有匹配挂单，未撤单 | 挂单无法归类或预览失败，须人工核对 | — |
 | `--cancel-open-orders` | 无匹配挂单，或全部确认撤销且复查干净 | 拒绝、挂单无法归类、撤销未确认、复查有残单或出错，须人工核对 | — |
+| `check_monitor_heartbeat.py test` | 已配置的二级通道全部返回成功 | 未配置通道、任一失败或使用 `--dry-run-alerts` | 2 表示参数错误 |
 | `check --skip-delivered-exit-alerts` | 心跳有效且新鲜，非零退出时主 webhook 已送达 | 配置错误 | 2 表示心跳或退出码告警，与二级通道是否送达无关 |
 | `wrap` | 子命令成功，已启用的核验通过 | 子命令返回 1 或包装器配置错误 | 保留子命令退出码。心跳核验失败也返回 2，超时返回 124，无法启动返回 127 |
 
