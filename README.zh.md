@@ -167,7 +167,12 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 **主通道自检**。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到标题和正文均含 `[TEST]` 的消息。该命令只测试主 webhook，不采集账户、不写心跳。不要加到定时巡检的 `wrap --verify-heartbeat` 命令中，否则心跳核验会失败。
 
-**二级通道自检**。在交易主机的 `wrap` 任务环境和独立调度器的 `check` 任务环境中，各运行一次 `.venv/bin/python scripts/check_monitor_heartbeat.py test`。该命令发送固定的 `[TEST]` 消息，不检查心跳。两端均返回 0 且值守人确认收到两端的测试消息，才算验收通过。可加 `--json` 查看各通道结果。
+**二级通道自检**。在以下两个任务环境中各运行一次对应命令。命令发送固定的 `[TEST]` 消息，不检查心跳。可加 `--json` 查看各通道结果。
+
+- 交易主机的 `wrap` 任务环境中运行 `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label wrap-host`。
+- 独立调度器的 `check` 任务环境中运行 `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label check-host`。
+
+钩子收到的自检消息带有 `exit_code=0` 和 `source=test`。不要按 `exit_code` 或 `source` 过滤自检消息，否则钩子可能未转发就返回 0，导致自检误报成功。两端均返回 0，且值守人确认收到标题分别含 `[WRAP-HOST]` 和 `[CHECK-HOST]` 的两条 `[TEST]` 消息，才算验收通过。
 
 **定时运行（cron，UTC）：**
 

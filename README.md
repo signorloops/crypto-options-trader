@@ -167,7 +167,12 @@ python run_trade.py --monitor       # Read-only risk check; exit code 2 on any a
 
 **Primary alert test.** Run `python run_trade.py --monitor --test-alert` separately and confirm the recipient sees `[TEST]` in the title and message body. This tests only the primary webhook, skips account collection and writes no heartbeat. Adding it to the scheduled `wrap --verify-heartbeat` job would cause heartbeat verification to fail.
 
-**Secondary alert test.** Run `.venv/bin/python scripts/check_monitor_heartbeat.py test` once in the trading host's `wrap` job environment and once in the independent scheduler's `check` job environment. This sends a fixed `[TEST]` message without checking the heartbeat. Require exit code 0 on both hosts and confirm that the on-call recipient received both tests. Add `--json` to inspect each channel's result.
+**Secondary alert test.** Run each command once in the indicated job environment. Each sends a fixed `[TEST]` message without checking the heartbeat. Add `--json` to inspect each channel's result.
+
+- In the trading host's `wrap` job environment, run `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label wrap-host`.
+- In the independent scheduler's `check` job environment, run `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label check-host`.
+
+The hook receives `exit_code=0` and `source=test`. Do not filter test messages by `exit_code` or `source`. A hook that silently drops the message and exits 0 can make the test appear to pass. Require exit code 0 on both hosts and have the on-call recipient confirm both `[TEST]` messages, one titled with `[WRAP-HOST]` and the other with `[CHECK-HOST]`.
 
 **Scheduling (cron, UTC):**
 
