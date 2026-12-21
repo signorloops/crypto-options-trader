@@ -98,7 +98,7 @@
   - 有残留挂单；
   - 决策时刻 1 小时后当天仍未成功决策；
   - `--execute` 持锁超过 30 分钟。
-- [ ] **主 webhook 实测送达**。在 mainnet 配置目录中设置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。经代理或自定义域名时显式设置 `monitor.webhook_format`。单独运行 `.venv/bin/python run_trade.py --monitor --test-alert`，确认值守人收到标题和正文均含 `[TEST]` 的消息。该命令只测试主通道，不写心跳，不要加入 `wrap --verify-heartbeat` 巡检任务。token 不入库、不进日志。
+- [ ] **主 webhook 实测送达**。在 mainnet 配置目录中设置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。经代理或自定义域名时显式设置 `monitor.webhook_format`（或 `COT_ALERT_WEBHOOK_FORMAT`）。单独运行 `.venv/bin/python run_trade.py --monitor --test-alert`，确认值守人收到标题和正文均含 `[TEST]` 的消息。该命令只测试主通道，不写心跳，不要加入 `wrap --verify-heartbeat` 巡检任务。token 不入库、不进日志。
 - [ ] **双通道**。按 [README 定时示例](../README.zh.md) 用 `.venv/bin/python scripts/check_monitor_heartbeat.py wrap --verify-heartbeat --expected-network mainnet -- .venv/bin/python run_trade.py --monitor` 包装巡检。非零退出转发并保留退出码，返回 0 时核对本次心跳。为 `wrap` 和 `check` 分别注入独立于主通道的 `COT_FALLBACK_WEBHOOK_URL` 或 `COT_FALLBACK_ALERT_CMD`。
 - [ ] **二级通道自检**。在以下两个任务环境中各运行一次对应命令。主通道 `--test-alert` 不能替代本项。
   - 交易主机的 `wrap` 任务环境中运行 `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label wrap-host`。
@@ -106,7 +106,7 @@
   - 两条命令都要在任务实际使用的 PATH 和环境变量来源下运行：可以用同一调度器临时排一次，或用 `env -i` 加最小 PATH、只加载任务的环境来源。交互终端通过不算。`COT_FALLBACK_ALERT_CMD` 和钩子内调用的程序都写绝对路径。
   - 钩子收到的自检消息带有 `exit_code=0` 和 `source=test`。不要按 `exit_code` 或 `source` 过滤自检消息，否则钩子可能未转发就返回 0，导致自检误报成功。
   - 两端均返回 0（各自配置的通道全部返回成功），且值守人确认收到标题分别含 `[WRAP-HOST]` 和 `[CHECK-HOST]` 的两条 `[TEST]` 消息，才算验收通过。未配置通道、任一发送失败或使用 `--dry-run-alerts` 返回 1，参数错误返回 2。可加 `--json` 查看各通道结果。
-  - 标题显示 `[cot][***]`：标签与 webhook 路径段或凭据重合，换一个标签重跑，并按新标签核对。标题和正文为「webhook URL 异常，详情已隐藏」时，说明某个已配置的 webhook URL 无法解析。`test` 返回 0 时是主 URL（`COT_ALERT_WEBHOOK_URL` 或配置目录中的 `monitor.webhook_url`）。返回 1 时主 URL 和 `COT_FALLBACK_WEBHOOK_URL` 都要查，可加 `--json` 看 `webhook_sent`。两种情况都判为不通过，修正后重跑。
+  - 标题显示 `[cot][***]`：标签与 webhook 路径段或凭据重合，换一个标签重跑，并按新标签核对。标题和正文为「webhook URL 异常，详情已隐藏」时，说明某个已配置的 webhook URL 无法解析。`test` 返回 0 时是主 URL（`COT_ALERT_WEBHOOK_URL` 或配置目录中的 `monitor.webhook_url`）。返回 1 时主 URL 和 `COT_FALLBACK_WEBHOOK_URL` 都要查，可加 `--json` 看 `webhook_sent`。两种情况都判为不通过，修正后重跑。传了 `--fallback-webhook-url` 时，发送改用该值，但环境中残留的 `COT_FALLBACK_WEBHOOK_URL` 若无法解析，即使 `test` 返回 0 也会出现这一标题和正文。
 - [ ] **每日执行结果告警**。用 `wrap` 包装 `--execute`，按最长运行时间留足 `--command-timeout` 余量，非零退出立即告警。超时会终止子进程，收到 124 后先核对挂单和仓位。`scripts/run_testnet_daily.sh` 会在非零退出后同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒），告警应以最后一次的结果为准，同时保留每次尝试的日志。
 - [ ] **独立心跳检查**。在交易主机停机后仍能运行的调度器上，每 15 分钟执行 `.venv/bin/python scripts/check_monitor_heartbeat.py check --skip-delivered-exit-alerts --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400`。
   - `check` 主机必须用 `--heartbeat-file` 或任务环境变量 `COT_MONITOR_HEARTBEAT_FILE` 显式指定交易主机 `live/monitor_heartbeat.json` 的只读映射。使用环境变量时不要传入优先级更高的 `--output-dir`。不得依赖本机默认路径，尤其是同机曾在 testnet 上运行过 `--monitor` 时。
