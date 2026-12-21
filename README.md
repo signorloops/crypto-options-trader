@@ -163,6 +163,10 @@ python run_trade.py --monitor       # Read-only risk check; exit code 2 on any a
 
 **History.** On the Deribit source, step 1 backfills `data.history_backfill_days` (default 120) of daily delivery prices (price history + settlement prices) and the DVOL index (IV-rank history), so IV rank and trend work from the first live run.
 
+**Emergency cancellation.** Stop scheduled `--execute` runs and wait for any active run to finish. Review the orders listed by `python run_trade.py --cancel-open-orders --dry-run` before running `python run_trade.py --cancel-open-orders`. Mainnet cancellation requires typing `MAINNET` in an interactive terminal and rejects `--yes-mainnet`. Each invocation takes its own snapshot. Cancellation covers only options and the perpetual for the configured currency with this strategy's label prefix. It leaves new orders found on recheck for manual review and never closes positions or stops the scheduler. See [launch checklist §6.2](docs/mainnet-launch-checklist.md#62-处置步骤按顺序).
+
+**Primary alert test.** Run `python run_trade.py --monitor --test-alert` separately and confirm the recipient sees `[TEST]` in the message body. This tests only the primary webhook, skips account collection and writes no heartbeat. Adding it to the scheduled `wrap --verify-heartbeat` job would cause heartbeat verification to fail. The secondary channel has no self-test command.
+
 **Scheduling (cron, UTC):**
 
 Set `CRYPTO_OPTIONS_CONFIG_DIR` and `CRYPTO_OPTIONS_OUTPUT_DIR` in the job environment and create the output directory's `live/` subdirectory first. Configure an independent destination via `COT_FALLBACK_WEBHOOK_URL` or `COT_FALLBACK_ALERT_CMD` for both the wrapper and the watchdog. Keep secrets out of crontab.
@@ -174,10 +178,12 @@ Set `CRYPTO_OPTIONS_CONFIG_DIR` and `CRYPTO_OPTIONS_OUTPUT_DIR` in the job envir
 
 `wrap` forwards nonzero exits to the secondary channel and preserves the exit code. On monitor success, `--verify-heartbeat` checks that this run wrote its own heartbeat. Set the execution timeout above the longest expected run (example 3600 seconds). A timeout kills the child and returns 124. Reconcile orders and positions before any retry.
 
-Run `check` every 15 minutes on an independent scheduler that can read the same heartbeat even if the trading host stops. Replace the example path with a read-only mount of the output directory's `live/` folder. Missing, malformed or stale heartbeats (over 40 minutes since the last complete assessment) and nonzero monitor exits trigger secondary alerts.
+Allow time for data collection and primary webhook retries when setting `wrap --command-timeout` for monitoring (default 300 seconds). The monitor writes its heartbeat after sending alerts. With a per-attempt timeout of T seconds, three attempts plus 1- and 2-second delays can take about 3T + 3 seconds or longer. If `wrap` terminates the monitor during delivery, the heartbeat stays unchanged.
+
+Run `check --freshness-only` every 15 minutes on an independent scheduler that can still read the heartbeat if the trading host stops. Replace the example path with a read-only mount of the output directory's `live/` folder. The check flags missing, invalid or stale heartbeats (over 40 minutes since the last complete assessment). It ignores the last monitor exit code as an alert trigger because `wrap` already forwards it. This avoids a third notification for the same event after the primary alert and the wrapper's secondary alert.
 
 ```bash
-.venv/bin/python scripts/check_monitor_heartbeat.py check --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400
+.venv/bin/python scripts/check_monitor_heartbeat.py check --freshness-only --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400
 ```
 
 **First deployment.** With no local state or live history, missed-decision alerts stay disabled indefinitely. A lock from `--bind-environment` alone does not count. Verify the first scheduled `--execute` succeeded with today's UTC decision date and confirm that the next monitor advances `last_completed_at`. See [launch checklist §5](docs/mainnet-launch-checklist.md#5-监控告警).
@@ -185,6 +191,23 @@ Run `check` every 15 minutes on an independent scheduler that can read the same 
 Before going live you can rehearse on the simulated exchange (`python -m scripts.sim_exchange`: testnet market data, a locally simulated account, injectable faults; see `scripts/sim_exchange/README.md`).
 
 `--monitor` never trades. It alerts (exit 2) when exchange MM exceeds `exchange_mm_limit`, the stress loss recomputed at the current index price exceeds `emergency_reduce_limit`, local state and exchange positions disagree, the last run ended `partial`, orders are left open, or today's decision has not happened an hour after the decision time. An `--adopt-state` record alone does not count as today's decision. A missing local state also counts as a missed run once live trading has ever run (a live execution lock record or an execution/emergency journal exists); only a first deployment is exempt. Options expiring today are compared at the exact 08:00 UTC settlement time, so a recorded leg missing from the exchange before 08:00 is a mismatch. While an `--execute` run holds the live lock, open orders and position differences are treated as in-flight and only reported; if the lock has been held for more than 30 minutes, that itself is an alert. If the monitor's own data collection fails (account, positions, open orders or state read raises), it exits 1 and sends a sanitized "monitor failed" alert to the configured webhook; a config that cannot load or a process that never starts must be caught by an external heartbeat. What to do about an alert is left to a human.
+
+**Command exit codes**
+
+Both CLIs return 2 for argument parsing errors, including incompatible flags such as `--cancel-open-orders --yes-mainnet`. For valid invocations, interpret the code by command. Check the logs for the cause of a refusal or runtime error (1).
+
+| Command | 0 | 1 | Other codes |
+|---|---|---|---|
+| `--status`, `--account`, `--chain`, `--plan` | Query or preview completed | Refused or failed | — |
+| `--bind-environment` | Directory bound | Confirmation declined or binding failed | — |
+| `--adopt-state` | Positions adopted and live history recorded | Refused (e.g. open orders or missing fill evidence) or failed | — |
+| `--execute` | Execution confirmed and positions reconciled | Refused, partial or failed. Check fills before retrying | — |
+| `--monitor` | Assessment completed without alerts | Monitor failed | 2 = risk alert, regardless of webhook delivery |
+| `--monitor --test-alert` | Primary webhook reported success | Webhook missing or send failed | — |
+| `--cancel-open-orders --dry-run` | Preview completed, possibly with matches. No cancellations | Unclassifiable orders or preview failed. Review manually | — |
+| `--cancel-open-orders` | No matches, or all cancellations confirmed and recheck clean | Manual review required after refusal, unclassified orders, unconfirmed cancellations, residual orders or errors | — |
+| `check --freshness-only` | Heartbeat valid and fresh | Configuration error | 2 = heartbeat alert |
+| `wrap` | Child succeeded and any requested verification passed | Child returned 1 or wrapper configuration error | Preserves child exit codes. 2 also covers failed heartbeat verification, 124 timeout, 127 launch failure |
 
 Set `CRYPTO_OPTIONS_CONFIG_DIR` to the environment directory. The loader starts with the bundled `config/default.yaml`, then applies `overrides.yaml` and `account.yaml` from that directory, followed by credential and notification environment variables. External copies of `default.yaml` are ignored. Move intentional differences to `overrides.yaml` and check the network setting in `account.yaml`. While such a copy still holds values that differ from the effective configuration, `--execute` and `--adopt-state` refuse to run and print the differing keys (credential and notification values redacted); delete or rename the copy after migrating. Execution logs the sanitized configuration and its SHA256 and warns on changes. Set `CRYPTO_OPTIONS_OUTPUT_DIR` to a writable directory. The output directory's `live/environment.json` records the network, host, currency, and account fingerprint (first 16 hex digits of the SHA-256 of the API client id; no credentials) it is bound to. A fresh directory is bound on the first `--execute` or `--adopt-state`. After that, a configuration that does not match the binding makes `--execute`, `--adopt-state`, `--plan`, `--status`, and `--account` refuse to run, and `--monitor` report a monitor failure. A directory created before this check existed, holding live files but no binding, must be migrated explicitly with `--bind-environment`, which also tags the live cache with its network. Until then execution and adoption are refused, while read-only commands and the monitor only warn. Use `--bind-environment` as well after rotating the API key on the same network. A directory bound to another network, host, or currency cannot be rebound; use a separate output directory. An account-level lock in `~/.crypto-options-trader/locks` (override with `CRYPTO_OPTIONS_LOCK_DIR`) keeps two output directories on the same account from running at once. Wheel installations support both `cot` and `python -m run_trade`.
 

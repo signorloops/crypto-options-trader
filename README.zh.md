@@ -163,6 +163,10 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 **历史数据。** deribit 源的 step1 回填 `data.history_backfill_days`（默认 120）天的交割价（价格历史 + 结算价）与 DVOL 指数（IV rank 历史），首次实盘即可计算 IV rank 与趋势。
 
+**应急撤单**。先停掉 `--execute` 调度，等待正在执行的任务结束。运行 `python run_trade.py --cancel-open-orders --dry-run` 核对挂单，确认无误后再运行 `python run_trade.py --cancel-open-orders`。主网实撤须在交互终端键入 `MAINNET`，不接受 `--yes-mainnet`。预览和实撤各自取快照，只处理带本策略 label 前缀的本币种期权和永续挂单。复查发现新单时留给人工核对，不追撤。命令不平仓、不停调度。见[上线清单 §6.2](docs/mainnet-launch-checklist.md#62-处置步骤按顺序)。
+
+**主通道自检**。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到正文含 `[TEST]` 的消息。该命令只测试主 webhook，不采集账户、不写心跳。不要加到定时巡检的 `wrap --verify-heartbeat` 命令中，否则心跳核验会失败。二级通道目前没有自检命令。
+
 **定时运行（cron，UTC）：**
 
 在任务环境中设置 `CRYPTO_OPTIONS_CONFIG_DIR` 和 `CRYPTO_OPTIONS_OUTPUT_DIR`，预先创建输出目录下的 `live/`。给包装脚本和独立看门狗都配置 `COT_FALLBACK_WEBHOOK_URL` 或 `COT_FALLBACK_ALERT_CMD`，使用独立于主 webhook 的接收渠道。不要把密钥写进 crontab。
@@ -174,10 +178,12 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 `wrap` 将非零退出转发给二级通道并保留退出码。巡检返回 0 时，`--verify-heartbeat` 还会核验本次巡检写入的心跳。执行超时应长于预计最长运行时间（示例为 3600 秒）。超时会终止子进程并返回 124，重试前须核对挂单和仓位。
 
-在独立调度器上每 15 分钟运行一次 `check`，确保交易主机停机时仍能检查心跳。下例路径换成输出目录下 `live/` 的只读挂载路径。心跳缺失、格式异常、距上次完整评估超过 40 分钟或最近巡检退出码非零时，走二级通道告警。
+为巡检设置 `wrap --command-timeout`（默认 300 秒）时，要为采集和主 webhook 重试留足时间。巡检在发送告警后才写心跳。若单次请求超时设为 T 秒，最多 3 次尝试加上 1 秒和 2 秒的等待，可能耗时约 3T + 3 秒或更久。发送期间若被 `wrap` 超时终止，本次心跳不会更新。
+
+在独立调度器上每 15 分钟运行一次 `check --freshness-only`，确保交易主机停机时仍能检查心跳。下例路径换成输出目录下 `live/` 的只读挂载路径。`check` 只检查心跳缺失、无效或陈旧（距上次完整评估超过 40 分钟）等问题。巡检非零退出已由 `wrap` 转发，`check` 不再按退出码告警，避免同一事件在主通道告警和二级转发之后又触发第 3 条通知。
 
 ```bash
-.venv/bin/python scripts/check_monitor_heartbeat.py check --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400
+.venv/bin/python scripts/check_monitor_heartbeat.py check --freshness-only --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400
 ```
 
 **首次部署提醒。** 无本地状态且无实盘历史时，漏跑豁免不会自动到期。仅有 `--bind-environment` 预绑定锁也享受豁免。人工确认首次定时 `--execute` 成功、决策日期为 UTC 当日，再核对下一次巡检的 `last_completed_at` 已推进。见[上线清单 §5](docs/mainnet-launch-checklist.md#5-监控告警)。
@@ -185,6 +191,23 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 上线前可以先在模拟交易所上演练（`python -m scripts.sim_exchange`，行情取自 testnet、账户本地模拟、可注入故障，见 `scripts/sim_exchange/README.md`）。
 
 `--monitor` 从不下单。以下任一情况退出码 2：交易所 MM 超 `exchange_mm_limit`、按当前指数价重算的压力损失超 `emergency_reduce_limit`、本地状态与交易所仓位不一致、上次执行停在 `partial`、有残留挂单、决策时刻 1 小时后今天仍未成功决策（仅有当日 `--adopt-state` 采纳记录不算决策；此前跑过实盘——有实盘历史的锁文件或执行/降风险日志存在——却没有本地状态也按漏跑告警，只有首次部署豁免）。当日到期期权按 08:00 UTC 交割时刻精确比较：08:00 前记录有、交易所没有即为仓差。`--execute` 持有实盘锁期间，挂单与仓位差异视为执行途中的过渡态，只提示不告警；持锁超过 30 分钟本身就告警。巡检自身采集失败（账户、仓位、挂单或状态读取抛异常）时退出码 1，并向已配置的 webhook 发送脱敏的「巡检自身失败」告警；配置都加载不了或进程没启动，须靠外部心跳发现。告警后如何处置留给人。
+
+**主要命令退出码**
+
+两个入口的参数解析错误均返回 2，包括 `--cancel-open-orders --yes-mainnet` 等非法组合。参数合法时按下表解读。拒绝执行与运行异常都可能返回 1，具体原因见日志。
+
+| 命令 | 0 | 1 | 其他退出码 |
+|---|---|---|---|
+| `--status`、`--account`、`--chain`、`--plan` | 查询或预览完成 | 拒绝或失败 | — |
+| `--bind-environment` | 目录已绑定 | 未确认或绑定失败 | — |
+| `--adopt-state` | 已采纳仓位并记录实盘历史 | 拒绝（如仍有挂单、成交证据有缺口）或失败 | — |
+| `--execute` | 执行已确认，仓位核对完成 | 拒绝、部分执行或失败，重试前核对成交 | — |
+| `--monitor` | 评估完成，无告警 | 巡检自身失败 | 2 表示风险告警，与 webhook 是否送达无关 |
+| `--monitor --test-alert` | 主 webhook 返回成功 | 未配置或发送失败 | — |
+| `--cancel-open-orders --dry-run` | 预览完成，可能有匹配挂单，未撤单 | 挂单无法归类或预览失败，须人工核对 | — |
+| `--cancel-open-orders` | 无匹配挂单，或全部确认撤销且复查干净 | 拒绝、挂单无法归类、撤销未确认、复查有残单或出错，须人工核对 | — |
+| `check --freshness-only` | 心跳有效且新鲜 | 配置错误 | 2 表示心跳告警 |
+| `wrap` | 子命令成功，已启用的核验通过 | 子命令返回 1 或包装器配置错误 | 保留子命令退出码。心跳核验失败也返回 2，超时返回 124，无法启动返回 127 |
 
 `CRYPTO_OPTIONS_CONFIG_DIR` 指向环境配置目录。加载顺序为仓库或安装包内的 `config/default.yaml`、环境目录的 `overrides.yaml`、`account.yaml`，最后应用凭据和通知环境变量。环境目录中旧的 `default.yaml` 副本会被忽略，请将有意覆盖的键迁到 `overrides.yaml`，核对 `account.yaml` 的网络选择。旧副本里仍有与生效配置不同的值时，`--execute` 与 `--adopt-state` 拒绝运行并列出差异键（凭据与通知类取值脱敏）；迁移后删除或重命名旧副本。`--execute` 会记录脱敏后的生效配置及其 SHA256，配置变化时告警。用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指定可写输出目录。输出目录的 `live/environment.json` 记录该目录绑定的网络、主机、币种和账户指纹（API client id 的 SHA-256 前 16 位，不含凭据）。全新目录在第一次 `--execute` / `--adopt-state` 时自动绑定。之后配置与绑定不一致时，`--execute`、`--adopt-state`、`--plan`、`--status`、`--account` 拒绝运行，`--monitor` 按巡检失败告警。已有实盘文件但未绑定的旧目录（本功能上线前创建）须先运行 `--bind-environment` 显式迁移，迁移会同时给实盘 cache 打上网络标签，未迁移前执行与采纳被拒绝，只读命令和巡检只告警。同一网络下轮换 API key 也用 `--bind-environment` 改绑；跨网络、主机或币种的目录不能改绑，请换用独立输出目录。同一账户另有一把账户级锁，位于 `~/.crypto-options-trader/locks`（可用 `CRYPTO_OPTIONS_LOCK_DIR` 改），两个输出目录指向同一账户时互斥。安装 wheel 后可用 `cot` 或 `python -m run_trade`。
 
