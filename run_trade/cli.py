@@ -43,7 +43,7 @@ from models.instruments import PERP_COL
 from models.margin import ShortLegRef, margin_config_from_dict, stress_legs_from_positions
 from models.perp import btc_exposure_from_contracts, get_perp_spec, get_perp_symbol
 from run_trade.executor import run_strategy
-from run_trade.monitor import run_monitor
+from run_trade.monitor import MonitorReport, run_monitor
 from run_trade.session import adopt_live_state
 from strategy.tail_engine.state import _primary_wing
 
@@ -309,6 +309,10 @@ def main() -> int:
         "--monitor", action="store_true",
         help="只读风控巡检：有告警时退出码 2（供 cron 每 15 分钟运行并按退出码报警）",
     )
+    parser.add_argument(
+        "--test-alert", action="store_true",
+        help="仅与 --monitor 同用，向主 webhook 发送测试消息，不采集账户或写心跳。送达返回 0，未配置或失败返回 1",
+    )
     g.add_argument(
         "--bind-environment", action="store_true",
         help="把输出目录显式绑定到当前网络 / 主机 / 币种 / 账户（升级前的旧目录迁移、同账户 API key 轮换）",
@@ -318,6 +322,8 @@ def main() -> int:
         help="无人值守确认主网 --execute（cron 必需；交互终端可改为键入 MAINNET）",
     )
     args = parser.parse_args()
+    if args.test_alert and not args.monitor:
+        parser.error("--test-alert 仅适用于 --monitor")
     if args.dry_run and not args.cancel_open_orders:
         parser.error("--dry-run 仅适用于 --cancel-open-orders")
     if args.cancel_open_orders and args.yes_mainnet:
@@ -335,6 +341,14 @@ def main() -> int:
             )
             return 1
     try:
+        if args.test_alert:
+            from run_trade.alerts import send_monitor_alert
+
+            report = MonitorReport(alerts=["[TEST] 测试告警，未执行风险巡检"])
+            if not send_monitor_alert(cfg, report, now=pd.Timestamp.now(tz="UTC")):
+                logger.error("[monitor] 测试告警未发送，请检查主 webhook 配置和发送日志")
+                return 1
+            return 0
         if args.monitor:
             return run_monitor(cfg)  # 环境核对在巡检采集内（失败走 B-16 巡检失败告警）
         if args.chain:
