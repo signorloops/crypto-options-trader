@@ -14,7 +14,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pandas as pd
 import pytest
@@ -401,6 +401,54 @@ def test_evaluate_heartbeat_nonzero_exit_freshness_only_and_network_mismatch(tmp
     assert any("环境不匹配" in a for a in wrong_net.alerts)
 
 
+@pytest.mark.parametrize(
+    "exit_code,delivery,expected",
+    [
+        (2, {"webhook_sent": True}, 0),
+        (2, {"webhook_sent": False}, 2),
+        (1, {"webhook_sent": True}, 0),
+        (1, {"webhook_sent": None}, 2),
+        (2, {}, 2),
+        (2, {"webhook_sent": 1}, 2),
+    ],
+)
+def test_check_skip_delivered_exit_alerts(tmp_path, capsys, exit_code, delivery, expected):
+    hb_path = tmp_path / "hb.json"
+    data = {
+        "version": 1, "updated_at": NOW_DT.isoformat(), "last_completed_at": NOW_DT.isoformat(),
+        "exit_code": exit_code, "status": "alert" if exit_code == 2 else "error", **delivery,
+    }
+    hb_path.write_text(json.dumps(data), encoding="utf-8")
+    assert evaluate_heartbeat(hb_path, now=NOW_DT).exit_code == EXIT_HEARTBEAT_ALERT
+
+    with (
+        patch("scripts.check_monitor_heartbeat._configure_logging"),
+        patch("requests.post", return_value=_FakeResp()) as post,
+    ):
+        rc = heartbeat_main([
+            "check", "--skip-delivered-exit-alerts", "--heartbeat-file", str(hb_path),
+            "--now", NOW_DT.isoformat(), "--fallback-webhook-url", "https://hooks.invalid/test",
+            "--alert-command", "", "--json",
+        ])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == result["exit_code"] == expected
+    if expected == 0:
+        post.assert_not_called()
+        assert not result["alerts"]
+        assert any(f"退出码={exit_code}" in line for line in result["info"])
+    else:
+        post.assert_called_once()
+        assert any(f"exit={exit_code}" in line for line in result["alerts"])
+
+
+def test_skip_delivered_exit_still_alerts_on_stale_heartbeat(tmp_path):
+    hb_path = tmp_path / "hb.json"
+    write_monitor_heartbeat(_sample_cfg(), now=NOW, exit_code=2, alerts=["risk"], webhook_sent=True, heartbeat_path=hb_path)
+    result = evaluate_heartbeat(hb_path, now=NOW_DT + timedelta(hours=1), skip_delivered_exit_alerts=True)
+    assert result.exit_code == EXIT_HEARTBEAT_ALERT
+    assert len(result.alerts) == 1 and "心跳超时" in result.alerts[0]
+
+
 # ---------------------------------------------------------------------------
 # 3. 二级告警转发钩子与全通道脱敏
 # ---------------------------------------------------------------------------
@@ -498,6 +546,25 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as fh:
         assert secret not in json.dumps(captured, ensure_ascii=False)
 
 
+def test_secondary_webhook_recovers_after_http_and_channel_failures(caplog):
+    channels = AlertChannelConfig(
+        webhook_url="https://api.telegram.org/botPRIVATE_TOKEN/sendMessage",
+        telegram_chat_id="42",
+        webhook_timeout_seconds=4,
+    )
+    post = Mock(side_effect=[_FakeResp(503), _FakeResp(200, {"ok": False, "description": "private-body"}), _FakeResp()])
+    with patch("run_trade.alerts.time.sleep") as sleep, caplog.at_level("WARNING"):
+        result = dispatch_secondary_alerts(
+            channels, source="monitor_heartbeat", source_title="Heartbeat Alert", env_label="TEST",
+            exit_code=2, alerts=["stale"], info=[], now=NOW_DT, post=post,
+        )
+    assert result.webhook_sent is True
+    assert sleep.call_args_list == [call(1), call(2)]
+    assert post.call_count == 3 and post.call_args.kwargs["timeout"] == 4
+    assert all(attempt == post.call_args for attempt in post.call_args_list)
+    assert "PRIVATE_TOKEN" not in caplog.text and "private-body" not in caplog.text
+
+
 def test_dispatch_channel_independence_and_redacted_webhook_error(tmp_path, caplog):
     marker = tmp_path / "hook_ran"
     hook = _make_stub_script(
@@ -514,7 +581,7 @@ def test_dispatch_channel_independence_and_redacted_webhook_error(tmp_path, capl
     def failing_post(url: str, *, json: dict, timeout: float):
         raise RuntimeError(f"boom {url} private-body")
 
-    with caplog.at_level("ERROR"):
+    with patch("run_trade.alerts.time.sleep") as sleep, caplog.at_level("WARNING"):
         res = dispatch_secondary_alerts(
             channels,
             source="monitor_heartbeat",
@@ -527,6 +594,7 @@ def test_dispatch_channel_independence_and_redacted_webhook_error(tmp_path, capl
             sanitization_cfgs=collect_sanitization_cfgs(channels=channels),
             post=failing_post,
         )
+    assert sleep.call_args_list == [call(1), call(2)]
     assert res.webhook_sent is False
     assert res.command_sent is True
     assert marker.read_text(encoding="utf-8") == "ok"
@@ -547,7 +615,7 @@ def test_dispatch_telegram_app_error_and_dry_run_and_failing_hook(tmp_path, capl
         alert_command=shlex.quote(str(bad_hook)),
     )
     san_cfgs = [{"deribit": {"api_secret": "SecretVal"}}, channels.as_sanitization_cfg()]
-    with caplog.at_level("ERROR"):
+    with patch("run_trade.alerts.time.sleep") as sleep, caplog.at_level("WARNING"):
         res = dispatch_secondary_alerts(
             channels,
             source="monitor_heartbeat",
@@ -560,6 +628,7 @@ def test_dispatch_telegram_app_error_and_dry_run_and_failing_hook(tmp_path, capl
             sanitization_cfgs=san_cfgs,
             post=lambda *a, **kw: _FakeResp(200, {"ok": False, "description": "bad chat"}),
         )
+    assert sleep.call_count == 2
     assert res.webhook_sent is False
     assert res.command_sent is False
     assert "SecretVal" not in caplog.text
@@ -899,6 +968,82 @@ def test_cli_check_and_wrap_subprocess_end_to_end(tmp_path):
     assert wrap_hook_payload["exit_code"] == 2
 
 
+@pytest.mark.parametrize(
+    "http_status,hook_exit,dry_run,expected",
+    [
+        (200, None, False, 0),
+        (503, None, False, 1),
+        (None, 0, False, 0),
+        (200, 0, False, 0),
+        (200, 9, False, 1),
+        (503, 0, False, 1),
+        (None, None, False, 1),
+        (200, 0, True, 1),
+    ],
+)
+def test_cli_secondary_test_delivery(tmp_path, capsys, http_status, hook_exit, dry_run, expected):
+    env = _isolated_env(tmp_path)
+    env["COT_HEARTBEAT_MAX_AGE_SECONDS"] = "unused"
+    if http_status is not None:
+        env["COT_FALLBACK_WEBHOOK_URL"] = "https://hooks.invalid/secondary"
+    capture = tmp_path / "received.json"
+    if hook_exit is not None:
+        hook = _make_stub_script(
+            tmp_path, "hook.py",
+            f"import sys\nopen({str(capture)!r}, 'w').write(sys.stdin.read())\nsys.exit({hook_exit})\n",
+        )
+        env["COT_FALLBACK_ALERT_CMD"] = shlex.quote(str(hook))
+
+    args = ["test", "--json", "--env-label", "watchdog"]
+    if dry_run:
+        args.append("--dry-run-alerts")
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch("scripts.check_monitor_heartbeat._configure_logging"),
+        patch("scripts.check_monitor_heartbeat.evaluate_heartbeat") as evaluate,
+        patch("run_trade.alerts.time.sleep"),
+        patch("requests.post", return_value=_FakeResp(http_status)) as post,
+    ):
+        rc = heartbeat_main(args)
+    evaluate.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert rc == result["exit_code"] == expected
+    assert result["ok"] is (expected == 0)
+    dispatch = result["dispatch"]
+    assert dispatch["dry_run"] is dry_run
+    assert dispatch["webhook_sent"] is (None if dry_run or http_status is None else http_status == 200)
+    assert dispatch["command_sent"] is (None if dry_run or hook_exit is None else hook_exit == 0)
+
+    payloads = []
+    if http_status is not None and not dry_run:
+        assert post.call_count == (1 if http_status == 200 else 3)
+        payloads.append(post.call_args.kwargs["json"])
+    else:
+        post.assert_not_called()
+    if hook_exit is not None and not dry_run:
+        payloads.append(json.loads(capture.read_text(encoding="utf-8")))
+        assert payloads[-1]["source"] == "test"
+    else:
+        assert not capture.exists()
+    for payload in payloads:
+        assert "[TEST]" in payload["title"] and "[WATCHDOG]" in payload["title"]
+        assert payload["alerts"] == ["[TEST] 二级通道测试，未检查心跳"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["test", "--hook-timeout", "0"],
+        ["test", "--webhook-timeout", "invalid"],
+        ["check", "--freshness-only", "--skip-delivered-exit-alerts"],
+    ],
+)
+def test_heartbeat_cli_rejects_invalid_options(args):
+    with patch("scripts.check_monitor_heartbeat._configure_logging"), pytest.raises(SystemExit) as exc:
+        heartbeat_main(args)
+    assert exc.value.code == 2
+
+
 def test_cli_validation_errors_return_config_error(tmp_path):
     assert heartbeat_main(["check", "--heartbeat-file", str(tmp_path / "hb.json"), "--max-age-seconds", "0"]) == EXIT_CONFIG_ERROR
     assert heartbeat_main(["check", "--heartbeat-file", str(tmp_path / "hb.json"), "--now", "not-a-timestamp"]) == EXIT_CONFIG_ERROR
@@ -954,7 +1099,7 @@ def test_malformed_fallback_webhook_keeps_redaction_and_still_runs_command_hook(
         alert_command=shlex.quote(str(hook)),
     )
     san_cfgs = collect_sanitization_cfgs(channels=channels)
-    with caplog.at_level("ERROR"):
+    with patch("run_trade.alerts.time.sleep") as sleep, caplog.at_level("WARNING"):
         res = dispatch_secondary_alerts(
             channels,
             source="monitor_heartbeat",
@@ -968,6 +1113,7 @@ def test_malformed_fallback_webhook_keeps_redaction_and_still_runs_command_hook(
         )
     assert res.webhook_sent is False
     assert res.command_sent is True
+    sleep.assert_not_called()
     assert "BadFallbackSecret" not in caplog.text
     payload_text = marker.read_text(encoding="utf-8")
     assert "BadFallbackSecret" not in payload_text

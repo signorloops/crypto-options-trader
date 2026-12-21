@@ -11,6 +11,8 @@
    或信号中断）时，对输出与上下文做 ``sanitize_monitor_text`` 脱敏后，转发到独立二级通道
    （二级 webhook 与/或外部告警命令钩子），并原样保留非零退出码。
 
+另可用 ``test`` 子命令向已配置的二级通道发送测试消息，不读取心跳。
+
 设计约束：
 - 严格离线/只读于交易接口：绝不连接 Deribit、绝不修改实盘状态/锁/launchd 配置；
 - 即使主配置损坏或缺失也能正常工作（配置读取仅用于最佳努力收集脱敏凭据）；
@@ -46,13 +48,13 @@ if __name__ == "__main__" and (not sys.path or sys.path[0] != _REPO_ROOT):
 from config import paths  # noqa: E402
 from models.option_math import coerce_utc  # noqa: E402
 from run_trade.alerts import (  # noqa: E402
-    _check_channel_response,
     _masked_host,
     _prepare_webhook_url,
     build_webhook_payload,
     detect_webhook_format,
     fallback_sanitization_cfg,
     mask_webhook_url,
+    post_webhook_with_retry,
     sanitize_monitor_label,
     sanitize_monitor_text,
 )
@@ -71,6 +73,7 @@ logger = logging.getLogger(__name__)
 
 EXIT_OK = 0
 EXIT_CONFIG_ERROR = 1
+EXIT_TEST_FAILED = 1
 EXIT_HEARTBEAT_ALERT = ALERT_EXIT_CODE  # 2
 EXIT_COMMAND_TIMEOUT = 124
 EXIT_COMMAND_NOT_FOUND = 127
@@ -373,6 +376,7 @@ def evaluate_heartbeat(
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     max_future_skew_seconds: float = DEFAULT_MAX_FUTURE_SKEW_SECONDS,
     freshness_only: bool = False,
+    skip_delivered_exit_alerts: bool = False,
     expected_network: str | None = None,
     env_label: str = "",
     sanitization_cfgs: Sequence[dict[str, Any]] = (),
@@ -534,6 +538,8 @@ def evaluate_heartbeat(
         webhook_desc = _format_webhook_status(data.get("webhook_sent"))
         if exit_code == 0:
             info.append("最近一次 --monitor 状态正常 (exit=0)")
+        elif skip_delivered_exit_alerts and data.get("webhook_sent") is True:
+            info.append(f"最近一次 --monitor 退出码={exit_code}（主 webhook 已送达，跳过退出码告警）")
         elif not freshness_only:
             raw_alerts = data.get("alerts")
             alert_items = [item for item in raw_alerts if isinstance(item, str) and item] if isinstance(raw_alerts, list) else []
@@ -617,10 +623,9 @@ def _send_fallback_webhook(
             feishu_secret=channels.feishu_secret,
             url=url,
         )
-        sender = post or requests.post
-        resp = sender(url, json=payload, timeout=timeout)
-        resp.raise_for_status()
-        _check_channel_response(fmt, resp)
+        post_webhook_with_retry(
+            url, fmt=fmt, payload=payload, timeout=timeout, sender=post or requests.post, source="heartbeat",
+        )
     except Exception as exc:
         logger.error(
             "[heartbeat] 二级 webhook 告警发送失败 (%s, format=%s): %s",
@@ -993,7 +998,7 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"环境变量 {name}={raw!r} 不是有效数字") from exc
 
 
-def _add_common_channel_args(parser: argparse.ArgumentParser) -> None:
+def _add_heartbeat_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--heartbeat-file",
         default=None,
@@ -1005,20 +1010,23 @@ def _add_common_channel_args(parser: argparse.ArgumentParser) -> None:
         help="实盘输出目录（解析为 <output-dir>/live/monitor_heartbeat.json）",
     )
     parser.add_argument(
-        "--config-dir",
-        default=None,
-        help="可选配置目录（仅用于最佳努力读取脱敏凭据；配置损坏不影响看门狗运行）",
-    )
-    parser.add_argument(
         "--expected-network",
         choices=("testnet", "mainnet"),
         default=None,
         help="期望的环境网络（校验心跳文件归属，防止看错目录）",
     )
+
+
+def _add_common_channel_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--config-dir",
+        default=None,
+        help="可选配置目录（仅用于最佳努力读取脱敏凭据；配置损坏不影响看门狗运行）",
+    )
     parser.add_argument(
         "--env-label",
         default=os.environ.get("COT_ALERT_ENV_LABEL", ""),
-        help="告警标题环境标签（默认从心跳文件或 --expected-network 推断）",
+        help="告警标题环境标签（check 和 wrap 可从心跳文件或 --expected-network 推断）",
     )
     parser.add_argument(
         "--fallback-webhook-url",
@@ -1080,6 +1088,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "check",
         help="检查 monitor_heartbeat.json 是否存在、有效、未超时且最近巡检正常",
     )
+    _add_heartbeat_args(check_p)
     _add_common_channel_args(check_p)
     check_p.add_argument(
         "--max-age-seconds",
@@ -1093,7 +1102,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_FUTURE_SKEW_SECONDS,
         help=f"允许的未来时钟偏差秒数（默认 {DEFAULT_MAX_FUTURE_SKEW_SECONDS:g}）",
     )
-    check_p.add_argument(
+    exit_policy = check_p.add_mutually_exclusive_group()
+    exit_policy.add_argument(
+        "--skip-delivered-exit-alerts",
+        action="store_true",
+        help="仅在心跳明确记录主 webhook 已送达时跳过非零退出码告警",
+    )
+    exit_policy.add_argument(
         "--freshness-only",
         action="store_true",
         help="仅检查心跳存活与完整性，不因最近一次退出码非零单独告警",
@@ -1108,6 +1123,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "wrap",
         help="包装运行 --monitor 命令，退出码非零时转发到二级通道并保留原退出码",
     )
+    _add_heartbeat_args(wrap_p)
     _add_common_channel_args(wrap_p)
     wrap_p.add_argument(
         "--command-timeout",
@@ -1143,6 +1159,11 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs=argparse.REMAINDER,
         help="待包装执行的命令（请用 -- 分隔，例如 -- cot-testnet --monitor）",
     )
+    test_p = sub.add_parser(
+        "test",
+        help="发送二级通道测试消息，不检查心跳。已配置通道全部送达返回 0，未配置、失败或演练返回 1",
+    )
+    _add_common_channel_args(test_p)
     return parser
 
 
@@ -1188,14 +1209,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         channels = _build_channels(args)
-        max_age = (
-            args.max_age_seconds
-            if args.max_age_seconds is not None
-            else _env_float("COT_HEARTBEAT_MAX_AGE_SECONDS", DEFAULT_MAX_AGE_SECONDS)
-        )
-        _require_positive_finite("max_age_seconds", max_age)
-        _require_nonnegative_finite("max_future_skew_seconds", args.max_future_skew_seconds)
+        if args.mode != "test":
+            max_age = (
+                args.max_age_seconds
+                if args.max_age_seconds is not None
+                else _env_float("COT_HEARTBEAT_MAX_AGE_SECONDS", DEFAULT_MAX_AGE_SECONDS)
+            )
+            _require_positive_finite("max_age_seconds", max_age)
+            _require_nonnegative_finite("max_future_skew_seconds", args.max_future_skew_seconds)
     except ValueError as exc:
+        if args.mode == "test":
+            parser.error(str(exc))
         logger.error("[heartbeat] 参数错误: %s", exc)
         return EXIT_CONFIG_ERROR
 
@@ -1203,6 +1227,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         config_dir=args.config_dir,
         channels=channels,
     )
+
+    if args.mode == "test":
+        dispatch = dispatch_secondary_alerts(
+            channels,
+            source="test",
+            source_title="[TEST] Secondary Alert",
+            env_label=_infer_env_label(explicit=args.env_label),
+            exit_code=EXIT_OK,
+            alerts=["[TEST] 二级通道测试，未检查心跳"],
+            info=[],
+            now=datetime.now(UTC),
+            sanitization_cfgs=sanitization_cfgs,
+        )
+        ok = (
+            dispatch.attempted
+            and not dispatch.dry_run
+            and (not channels.webhook_url.strip() or dispatch.webhook_sent is True)
+            and (not channels.alert_command.strip() or dispatch.command_sent is True)
+        )
+        rc = EXIT_OK if ok else EXIT_TEST_FAILED
+        if args.json:
+            print(json.dumps({"ok": ok, "exit_code": rc, "dispatch": dispatch.as_dict()}, ensure_ascii=False))
+        return rc
 
     if args.mode == "check":
         try:
@@ -1221,6 +1268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_age_seconds=max_age,
             max_future_skew_seconds=args.max_future_skew_seconds,
             freshness_only=bool(args.freshness_only),
+            skip_delivered_exit_alerts=args.skip_delivered_exit_alerts,
             expected_network=args.expected_network,
             env_label=args.env_label,
             sanitization_cfgs=sanitization_cfgs,

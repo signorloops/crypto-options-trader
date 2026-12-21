@@ -431,7 +431,7 @@ class MonitorWebhookAlertTest(unittest.TestCase):
         self.assertEqual(captured["url"], "https://hooks.example.com/alert/secret-path")
         self.assertEqual(captured["timeout"], 10.0)
         self.assertEqual(captured["json"]["env"], "testnet")
-        self.assertIn("[TESTNET]", captured["json"]["title"])
+        self.assertEqual(captured["json"]["title"], "[cot][TESTNET] Monitor Alert (1)")
         self.assertEqual(captured["json"]["alerts"], ["交易所维持保证金 80.0% 超上限 50%"])
         self.assertIn("交易所维持保证金 80.0%", captured["json"]["text"])
 
@@ -557,7 +557,8 @@ class MonitorWebhookAlertTest(unittest.TestCase):
                 if attempts:
                     payload = post.call_args.kwargs["json"]
                     self.assertEqual(payload["alerts"], ["[TEST] 测试告警，未执行风险巡检"])
-                    self.assertIn("[TEST]", payload["text"])
+                    self.assertTrue(payload["title"].startswith("[TEST] "))
+                    self.assertEqual(payload["text"].splitlines()[0], payload["title"])
                     self.assertEqual(payload["info"], [])
 
     def test_test_alert_requires_monitor_before_loading_config(self) -> None:

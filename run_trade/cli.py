@@ -345,7 +345,7 @@ def main() -> int:
             from run_trade.alerts import send_monitor_alert
 
             report = MonitorReport(alerts=["[TEST] 测试告警，未执行风险巡检"])
-            if not send_monitor_alert(cfg, report, now=pd.Timestamp.now(tz="UTC")):
+            if not send_monitor_alert(cfg, report, now=pd.Timestamp.now(tz="UTC"), title_prefix="[TEST] "):
                 logger.error("[monitor] 测试告警未发送，请检查主 webhook 配置和发送日志")
                 return 1
             return 0
