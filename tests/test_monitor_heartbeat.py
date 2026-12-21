@@ -441,12 +441,27 @@ def test_check_skip_delivered_exit_alerts(tmp_path, capsys, exit_code, delivery,
         assert any(f"exit={exit_code}" in line for line in result["alerts"])
 
 
-def test_skip_delivered_exit_still_alerts_on_stale_heartbeat(tmp_path):
+@pytest.mark.parametrize(
+    "now,overrides,expected_alert",
+    [
+        pytest.param(NOW_DT + timedelta(hours=1), {}, "心跳超时", id="stale"),
+        pytest.param(NOW_DT, {"environment": {"network": "mainnet"}}, "环境不匹配", id="network-mismatch"),
+        pytest.param(NOW_DT, {"status": "ok"}, "status 与 exit_code (2) 不一致", id="status-mismatch"),
+        pytest.param(NOW_DT, {"last_completed_at": None}, "尚未成功完成", id="never-completed"),
+    ],
+)
+def test_skip_delivered_exit_still_alerts_on_heartbeat_errors(tmp_path, now, overrides, expected_alert):
     hb_path = tmp_path / "hb.json"
     write_monitor_heartbeat(_sample_cfg(), now=NOW, exit_code=2, alerts=["risk"], webhook_sent=True, heartbeat_path=hb_path)
-    result = evaluate_heartbeat(hb_path, now=NOW_DT + timedelta(hours=1), skip_delivered_exit_alerts=True)
+    if overrides:
+        data = json.loads(hb_path.read_text(encoding="utf-8"))
+        data.update(overrides)
+        hb_path.write_text(json.dumps(data), encoding="utf-8")
+
+    result = evaluate_heartbeat(hb_path, now=now, expected_network="testnet", skip_delivered_exit_alerts=True)
     assert result.exit_code == EXIT_HEARTBEAT_ALERT
-    assert len(result.alerts) == 1 and "心跳超时" in result.alerts[0]
+    assert len(result.alerts) == 1 and expected_alert in result.alerts[0]
+    assert any("跳过退出码告警" in line for line in result.info)
 
 
 # ---------------------------------------------------------------------------
