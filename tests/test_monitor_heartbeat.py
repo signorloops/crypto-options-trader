@@ -401,6 +401,54 @@ def test_evaluate_heartbeat_nonzero_exit_freshness_only_and_network_mismatch(tmp
     assert any("环境不匹配" in a for a in wrong_net.alerts)
 
 
+@pytest.mark.parametrize(
+    "exit_code,delivery,expected",
+    [
+        (2, {"webhook_sent": True}, 0),
+        (2, {"webhook_sent": False}, 2),
+        (1, {"webhook_sent": True}, 0),
+        (1, {"webhook_sent": None}, 2),
+        (2, {}, 2),
+        (2, {"webhook_sent": 1}, 2),
+    ],
+)
+def test_check_skip_delivered_exit_alerts(tmp_path, capsys, exit_code, delivery, expected):
+    hb_path = tmp_path / "hb.json"
+    data = {
+        "version": 1, "updated_at": NOW_DT.isoformat(), "last_completed_at": NOW_DT.isoformat(),
+        "exit_code": exit_code, "status": "alert" if exit_code == 2 else "error", **delivery,
+    }
+    hb_path.write_text(json.dumps(data), encoding="utf-8")
+    assert evaluate_heartbeat(hb_path, now=NOW_DT).exit_code == EXIT_HEARTBEAT_ALERT
+
+    with (
+        patch("scripts.check_monitor_heartbeat._configure_logging"),
+        patch("requests.post", return_value=_FakeResp()) as post,
+    ):
+        rc = heartbeat_main([
+            "check", "--skip-delivered-exit-alerts", "--heartbeat-file", str(hb_path),
+            "--now", NOW_DT.isoformat(), "--fallback-webhook-url", "https://hooks.invalid/test",
+            "--alert-command", "", "--json",
+        ])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == result["exit_code"] == expected
+    if expected == 0:
+        post.assert_not_called()
+        assert not result["alerts"]
+        assert any(f"退出码={exit_code}" in line for line in result["info"])
+    else:
+        post.assert_called_once()
+        assert any(f"exit={exit_code}" in line for line in result["alerts"])
+
+
+def test_skip_delivered_exit_still_alerts_on_stale_heartbeat(tmp_path):
+    hb_path = tmp_path / "hb.json"
+    write_monitor_heartbeat(_sample_cfg(), now=NOW, exit_code=2, alerts=["risk"], webhook_sent=True, heartbeat_path=hb_path)
+    result = evaluate_heartbeat(hb_path, now=NOW_DT + timedelta(hours=1), skip_delivered_exit_alerts=True)
+    assert result.exit_code == EXIT_HEARTBEAT_ALERT
+    assert len(result.alerts) == 1 and "心跳超时" in result.alerts[0]
+
+
 # ---------------------------------------------------------------------------
 # 3. 二级告警转发钩子与全通道脱敏
 # ---------------------------------------------------------------------------

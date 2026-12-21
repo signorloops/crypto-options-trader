@@ -373,6 +373,7 @@ def evaluate_heartbeat(
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     max_future_skew_seconds: float = DEFAULT_MAX_FUTURE_SKEW_SECONDS,
     freshness_only: bool = False,
+    skip_delivered_exit_alerts: bool = False,
     expected_network: str | None = None,
     env_label: str = "",
     sanitization_cfgs: Sequence[dict[str, Any]] = (),
@@ -534,6 +535,8 @@ def evaluate_heartbeat(
         webhook_desc = _format_webhook_status(data.get("webhook_sent"))
         if exit_code == 0:
             info.append("最近一次 --monitor 状态正常 (exit=0)")
+        elif skip_delivered_exit_alerts and data.get("webhook_sent") is True:
+            info.append(f"最近一次 --monitor 退出码={exit_code}（主 webhook 已送达，跳过退出码告警）")
         elif not freshness_only:
             raw_alerts = data.get("alerts")
             alert_items = [item for item in raw_alerts if isinstance(item, str) and item] if isinstance(raw_alerts, list) else []
@@ -1093,7 +1096,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_FUTURE_SKEW_SECONDS,
         help=f"允许的未来时钟偏差秒数（默认 {DEFAULT_MAX_FUTURE_SKEW_SECONDS:g}）",
     )
-    check_p.add_argument(
+    exit_policy = check_p.add_mutually_exclusive_group()
+    exit_policy.add_argument(
+        "--skip-delivered-exit-alerts",
+        action="store_true",
+        help="仅在心跳明确记录主 webhook 已送达时跳过非零退出码告警",
+    )
+    exit_policy.add_argument(
         "--freshness-only",
         action="store_true",
         help="仅检查心跳存活与完整性，不因最近一次退出码非零单独告警",
@@ -1221,6 +1230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_age_seconds=max_age,
             max_future_skew_seconds=args.max_future_skew_seconds,
             freshness_only=bool(args.freshness_only),
+            skip_delivered_exit_alerts=args.skip_delivered_exit_alerts,
             expected_network=args.expected_network,
             env_label=args.env_label,
             sanitization_cfgs=sanitization_cfgs,
