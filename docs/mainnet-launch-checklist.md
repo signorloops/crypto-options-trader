@@ -108,7 +108,9 @@
   - 两端均返回 0（各自配置的通道全部返回成功），且值守人确认收到标题分别含 `[WRAP-HOST]` 和 `[CHECK-HOST]` 的两条 `[TEST]` 消息，才算验收通过。未配置通道、任一发送失败或使用 `--dry-run-alerts` 返回 1，参数错误返回 2。可加 `--json` 查看各通道结果。
   - 标题显示 `[cot][***]`：标签与 webhook 路径段或凭据重合，换一个标签重跑，并按新标签核对。标题和正文为「webhook URL 异常，详情已隐藏」：主 webhook URL（`COT_ALERT_WEBHOOK_URL` 或配置目录中的 `monitor.webhook_url`）无法解析，`test` 仍可能返回 0，判为不通过。
 - [ ] **每日执行结果告警**。用 `wrap` 包装 `--execute`，按最长运行时间留足 `--command-timeout` 余量，非零退出立即告警。超时会终止子进程，收到 124 后先核对挂单和仓位。`scripts/run_testnet_daily.sh` 会在非零退出后同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒），告警应以最后一次的结果为准，同时保留每次尝试的日志。
-- [ ] **独立心跳检查**。在交易主机停机后仍能运行的调度器上，每 15 分钟执行 `.venv/bin/python scripts/check_monitor_heartbeat.py check --skip-delivered-exit-alerts --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400`。路径替换为同一输出目录下 `live/monitor_heartbeat.json` 的只读映射。该调度器需要一份与交易主机同版本的仓库检出和 `.venv`，命令在仓库根目录运行。心跳缺失、格式错误、环境不符、从未完成评估或距上次完整评估超过 40 分钟时，核验二级告警能送达（`check` 返回 2）。巡检非零退出时，仅当心跳明确记录 `webhook_sent: true` 才跳过退出码告警，否则 `check` 也会补报。退出码 1（巡检自身失败）同样会被跳过，但它不推进 `last_completed_at`，所以连续失败时，上次完整评估超过 40 分钟后仍会按心跳陈旧告警。仅检查存活的 `--freshness-only` 依赖交易主机上 `wrap` 的二级转发，交易主机发不出任何告警时，`check` 不会补报风险告警。
+- [ ] **独立心跳检查**。在交易主机停机后仍能运行的调度器上，每 15 分钟执行 `.venv/bin/python scripts/check_monitor_heartbeat.py check --skip-delivered-exit-alerts --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400`。
+  - `check` 主机必须用 `--heartbeat-file` 或任务环境变量 `COT_MONITOR_HEARTBEAT_FILE` 显式指定交易主机 `live/monitor_heartbeat.json` 的只读映射。使用环境变量时不要传入优先级更高的 `--output-dir`。不得依赖本机默认路径，尤其是同机曾在 testnet 上运行过 `--monitor` 时。
+  - 该调度器需要一份与交易主机同版本的仓库检出和 `.venv`，命令在仓库根目录运行。心跳缺失、格式错误、环境不符、从未完成评估或距上次完整评估超过 40 分钟时，核验二级告警能送达（`check` 返回 2）。巡检非零退出时，仅当心跳明确记录 `webhook_sent: true` 才跳过退出码告警，否则 `check` 也会补报。退出码 1（巡检自身失败）同样会被跳过，但它不推进 `last_completed_at`，所以连续失败时，上次完整评估超过 40 分钟后仍会按心跳陈旧告警。仅检查存活的 `--freshness-only` 依赖交易主机上 `wrap` 的二级转发，交易主机发不出任何告警时，`check` 不会补报风险告警。
 - [ ] **首次部署验收**。无本地状态且无实盘历史（无实盘锁记录、执行意图日志及降风险日志）时，漏跑豁免没有期限，仅预绑定也不会解除。人工核对首次定时 `--execute` 成功、`decision_date` 为 UTC 当日，并确认随后 `--monitor` 心跳的 `last_completed_at` 已推进且 `check` 返回 0。首轮未启动时直接排查调度，不能等漏跑告警。
 - [ ] **日志**：`--execute` / `--monitor` 的输出与 `live.log` 都按 mainnet 输出目录落盘，并配置轮转和磁盘告警。
 - [ ] **值守安排**：指定告警接收人和确认时限（例如 15 分钟内确认）。加密市场 24/7 运行，要覆盖夜间和周末，尤其是周五 08:00 UTC 周权交割前后。
@@ -130,7 +132,7 @@
 
 ### 6.2 处置步骤（按顺序）
 
-1. **停止新决策**：禁用 `--execute` 的定时任务（launchd 卸载对应 plist，或注释 cron 行），**保留 `--monitor`**。
+1. **停止新决策**：禁用 `--execute` 的定时任务（launchd 卸载对应 plist，或注释 cron 行），**保留 `--monitor`**。按 §5 核对独立 `check` 主机通过 `--heartbeat-file` 或 `COT_MONITOR_HEARTBEAT_FILE` 指定的路径，确认仍能读取交易主机的心跳。
 2. **确认没有执行在进行**：检查 mainnet 输出目录下的 `execution.lock` 和相关进程。正常执行几分钟内就会结束，应该等它结束；不要在下单中途强杀。如果已经杀掉，主状态**不会**自动变成 partial：它停在上一次成功保存的检查点（可能是旧 confirmed，甚至没有文件），这段成交只在交易所。先核对交易所真实成交、挂单与本地最后成功保存时间（`execution_state.json` 的 `updated_at`），不要依赖 partial 标志；未闭合的执行意图（`execution_state.intents.jsonl`）会拦截后续自动执行，`--adopt-state` 会按 label 前缀清扫成交缺口，有缺口时拒绝并逐笔列出，须先补录 fills（见 PROJECT_GUIDE §17.6）。然后按第 5 步对账。
 3. **撤挂单**。先按第 1、2 步停掉 `--execute` 调度并确认执行已结束。撤单命令本身不停调度、不平仓。
    1. 运行 `.venv/bin/python run_trade.py --cancel-open-orders --dry-run`，逐笔核对订单 ID、合约和 label。范围仅限本币种期权和本币种永续挂单，两者的 label 都必须以 `execution.order_label_prefix` 的前 24 个字符加 `-` 开头（默认 `cot-`）。预览不撤单，返回 0 也可能列出挂单。
