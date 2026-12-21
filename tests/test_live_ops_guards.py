@@ -509,6 +509,75 @@ class MonitorWebhookAlertTest(unittest.TestCase):
             )
         )
 
+    def test_webhook_retries_then_stops_on_success(self) -> None:
+        from unittest.mock import Mock, patch
+
+        import requests
+
+        from run_trade.alerts import send_monitor_alert
+
+        self.cfg["monitor"]["webhook_url"] = "https://hooks.invalid/secret-path"
+        for failures in ([requests.Timeout("secret-path")], [_FakeResp(429), _FakeResp(503)]):
+            post = Mock(side_effect=[*failures, _FakeResp()])
+            with (
+                self.subTest(attempts=len(failures) + 1),
+                patch("run_trade.alerts.time.sleep") as sleep,
+                self.assertLogs("run_trade.alerts", level="WARNING") as logs,
+            ):
+                self.assertTrue(send_monitor_alert(self.cfg, self._alert_report(), now=NOW, post=post))
+                self.assertEqual(post.call_count, len(failures) + 1)
+                self.assertEqual([c.args for c in sleep.call_args_list], [(1,), (2,)][:len(failures)])
+                self.assertTrue(all(c == post.call_args_list[0] for c in post.call_args_list))
+                self.assertNotIn("secret-path", str(logs.output))
+
+    def test_test_alert_only_sends_fixed_message_and_reports_delivery(self) -> None:
+        from unittest.mock import patch
+
+        from run_trade.cli import main
+
+        url = "https://hooks.invalid/secret-path"
+        for endpoint, status, rc, attempts in [(url, 200, 0, 1), (url, 503, 1, 3), ("", 200, 1, 0)]:
+            self.cfg["monitor"]["webhook_url"] = endpoint
+            with (
+                self.subTest(status=status, attempts=attempts),
+                patch("sys.argv", ["cot", "--monitor", "--test-alert"]),
+                patch("run_trade.cli.ensure_output_dirs"),
+                patch("run_trade.cli.log_setup"),
+                patch("run_trade.cli.load_config", return_value=self.cfg),
+                patch("run_trade.cli.run_monitor") as monitor,
+                patch("run_trade.monitor._record_monitor_heartbeat") as heartbeat,
+                patch("run_trade.alerts.time.sleep") as sleep,
+                patch("run_trade.alerts.requests.post", return_value=_FakeResp(status)) as post,
+            ):
+                self.assertEqual(main(), rc)
+                monitor.assert_not_called()
+                heartbeat.assert_not_called()
+                self.assertEqual(post.call_count, attempts)
+                self.assertEqual(sleep.call_count, max(0, attempts - 1))
+                if attempts:
+                    payload = post.call_args.kwargs["json"]
+                    self.assertEqual(payload["alerts"], ["[TEST] 测试告警，未执行风险巡检"])
+                    self.assertIn("[TEST]", payload["text"])
+                    self.assertEqual(payload["info"], [])
+
+    def test_test_alert_requires_monitor_before_loading_config(self) -> None:
+        from unittest.mock import patch
+
+        from run_trade.cli import main
+
+        with (
+            patch("sys.argv", ["cot", "--execute", "--test-alert"]),
+            patch("run_trade.cli.ensure_output_dirs"),
+            patch("run_trade.cli.log_setup"),
+            patch("run_trade.cli.load_config") as load,
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            self.assertRaises(SystemExit) as error,
+        ):
+            main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--test-alert 仅适用于 --monitor", stderr.getvalue())
+        load.assert_not_called()
+
     def test_webhook_failure_redacts_secrets_from_logs(self) -> None:
         from run_trade.alerts import send_monitor_alert
 
@@ -563,11 +632,13 @@ class MonitorWebhookAlertTest(unittest.TestCase):
             patch("run_trade.session._actual_positions", return_value={SYM: -0.3}),
             patch("execution.lock.live_execution_lock_age", return_value=None),
             patch("run_trade.monitor.LiveExecutionState.load", return_value=_live()),
+            patch("run_trade.alerts.time.sleep") as sleep,
             patch("run_trade.alerts.requests.post", side_effect=RuntimeError("network down")) as mock_post,
         ):
             rc = run_monitor(self.cfg, now=NOW)
         self.assertEqual(rc, ALERT_EXIT_CODE)
-        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_count, 3)
+        self.assertEqual([c.args for c in sleep.call_args_list], [(1,), (2,)])
 
 
 if __name__ == "__main__":

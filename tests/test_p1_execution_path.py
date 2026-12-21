@@ -10,6 +10,7 @@ from conftest import FakeDeribitRest, make_rebalancer
 from deribit.executor import OptionsRebalancer
 from deribit.perp import PerpExecutor
 from deribit.rest import ApiError, AuthError, DeribitError, DeribitRest, TransientError
+from execution.orders import reconcile_after_transient
 from models.perp import InversePerpSpec
 
 # ---------- P1-6: ApiError break 不再连累减仓腿 ----------
@@ -218,6 +219,32 @@ def _make_perp_executor(rest) -> PerpExecutor:
     executor.fill_poll_interval_seconds = 0.001
     executor.order_label_prefix = "cot"
     return executor
+
+
+def test_execute_rejects_failed_perp_position_read_instead_of_planning_from_zero():
+    import pandas as pd
+
+    from run_trade.executor import run_strategy
+
+    # 决策快照为空，规划时重读失败。若错误回退 0，快照比对无法发现异常。
+    rest = FakeDeribitRest()
+    perp = _make_perp_executor(rest)
+    reb = _rebalancer(FakeDeribitRest())
+    cache = {"underlying_close": pd.DataFrame({"BTC": [100_000.0]}, index=pd.to_datetime(["2026-12-15"]))}
+    with (
+        patch("run_trade.executor._prepare_live_context", return_value=(reb, perp, {"equity": 1.0}, {})),
+        patch("run_trade.executor.run_step1", return_value=cache),
+        patch("run_trade.executor.decision_time_check", return_value=None),
+        patch("run_trade.executor._resolve_strategy_target", return_value=({}, "idle", "normal", None)),
+        patch("run_trade.executor._projected_margin_allowed", return_value=True),
+        patch.object(rest, "private_get", side_effect=RuntimeError("position unavailable")) as get,
+        patch.object(perp, "plan_contracts", return_value=None) as plan,
+        patch("run_trade.executor._execute_live_target") as execute,
+    ):
+        assert run_strategy({"data": {}}, execute=True) == 1
+    get.assert_called_once_with("private/get_position", {"instrument_name": "BTC-PERPETUAL"})
+    plan.assert_not_called()
+    execute.assert_not_called()
 
 
 class PerpFailureCarriesConfirmedOrdersTest(unittest.TestCase):
@@ -481,6 +508,7 @@ class PerpLandedFillsTest(unittest.TestCase):
             def private_get(self, method, params):
                 if method == "private/sell":
                     self.placed.append(params["contracts"])
+                    self.submitted_label = params["label"]
                     if self.landed:
                         self.order_history_by_instrument = [{
                             "order_id": "partial", "label": params["label"], "creation_timestamp": 10**14,
@@ -493,7 +521,9 @@ class PerpLandedFillsTest(unittest.TestCase):
             with self.subTest(landed=landed):
                 rest = Rest(perp_position={"size": -40}, placed=[], landed=landed)
                 orders = [{"order_id": "prior"}]
-                note = _make_perp_executor(rest)._recover_reversal(self._plan(), "market", 0, confirmed_orders=orders)
+                with patch("deribit.perp.reconcile_after_transient", wraps=reconcile_after_transient) as reconcile:
+                    note = _make_perp_executor(rest)._recover_reversal(self._plan(), "market", 0, confirmed_orders=orders)
+                reconcile.assert_called_once_with(rest, instrument="BTC-PERPETUAL", label=rest.submitted_label)
                 self.assertEqual(rest.placed, [6.0])  # 当前 -4 张，目标 -10 张
                 self.assertIn("补偿下单也失败", note)
                 self.assertNotIn("状态未知", note)

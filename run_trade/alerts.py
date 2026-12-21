@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_WEBHOOK_RETRY_DELAYS = (1, 2)  # 秒，首次发送不等待
+
 
 _SECRET_CFG_KEYS = (
     ("deribit", "api_key"),
@@ -270,6 +272,7 @@ def send_monitor_alert(
 ) -> bool:
     """在 report.alerts 非空且已配置 webhook_url 时发送告警。
 
+    仅在请求或通道响应检查失败时退避重试两次，配置和消息构造错误直接失败。
     返回 True 表示发送成功，False 表示未配置、无告警或发送失败。
     """
     if not report.alerts:
@@ -307,9 +310,21 @@ def send_monitor_alert(
             feishu_secret=feishu_secret,
             url=url,
         )
-        resp = sender(url, json=payload, timeout=timeout)
-        resp.raise_for_status()
-        _check_channel_response(fmt, resp)
+        for attempt in range(len(_WEBHOOK_RETRY_DELAYS) + 1):
+            try:
+                resp = sender(url, json=payload, timeout=timeout)
+                resp.raise_for_status()
+                _check_channel_response(fmt, resp)
+                break
+            except Exception as exc:
+                if attempt == len(_WEBHOOK_RETRY_DELAYS):
+                    raise
+                delay = _WEBHOOK_RETRY_DELAYS[attempt]
+                logger.warning(
+                    "[monitor] webhook 发送失败 (%s, format=%s): %s，%d 秒后重试",
+                    masked, fmt, type(exc).__name__, delay,
+                )
+                time.sleep(delay)
     except Exception as exc:
         # 连接异常、服务端响应均可能带有任意形式的凭据，禁止记录异常正文。
         logger.error("[monitor] webhook 告警发送失败 (%s, format=%s): %s", masked, fmt, type(exc).__name__)
