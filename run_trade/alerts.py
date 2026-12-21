@@ -177,10 +177,11 @@ def format_monitor_alert_text(
     *,
     env_label: str,
     now: pd.Timestamp,
+    title_prefix: str = "",
 ) -> tuple[str, str]:
     """将 MonitorReport 格式化为可读标题与正文。"""
     ts = coerce_utc(now).strftime("%Y-%m-%d %H:%M:%S UTC")
-    title = f"[cot][{env_label}] Monitor Alert ({len(report.alerts)})"
+    title = f"{title_prefix}[cot][{env_label}] Monitor Alert ({len(report.alerts)})"
     lines = [title, f"Time: {ts}", "", "Alerts:"]
     lines.extend(f"- {item}" for item in report.alerts)
     if report.info:
@@ -263,12 +264,40 @@ def _check_channel_response(fmt: str, resp: Any) -> None:
             raise RuntimeError(f"Feishu webhook error: code={err_code} {err_msg}".strip())
 
 
+def post_webhook_with_retry(
+    url: str,
+    *,
+    fmt: str,
+    payload: dict[str, Any],
+    timeout: float,
+    sender: Callable[..., Any],
+    source: str,
+) -> None:
+    """仅重试请求和通道响应检查，最终异常交由调用方脱敏记录。"""
+    for attempt in range(len(_WEBHOOK_RETRY_DELAYS) + 1):
+        try:
+            resp = sender(url, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            _check_channel_response(fmt, resp)
+            return
+        except Exception as exc:
+            if attempt == len(_WEBHOOK_RETRY_DELAYS):
+                raise
+            delay = _WEBHOOK_RETRY_DELAYS[attempt]
+            logger.warning(
+                "[%s] webhook 发送失败 (%s, format=%s): %s，%d 秒后重试",
+                source, mask_webhook_url(url), fmt, type(exc).__name__, delay,
+            )
+            time.sleep(delay)
+
+
 def send_monitor_alert(
     cfg: dict,
     report: MonitorReport,
     *,
     now: pd.Timestamp,
     post: Callable[..., Any] | None = None,
+    title_prefix: str = "",
 ) -> bool:
     """在 report.alerts 非空且已配置 webhook_url 时发送告警。
 
@@ -295,8 +324,7 @@ def send_monitor_alert(
         fmt = detect_webhook_format(url, configured_fmt)
         is_testnet = bool(cfg.get("deribit", {}).get("testnet", False))
         env_label = "TESTNET" if is_testnet else "MAINNET"
-        title, text = format_monitor_alert_text(report, env_label=env_label, now=now)
-        sender = post or requests.post
+        title, text = format_monitor_alert_text(report, env_label=env_label, now=now, title_prefix=title_prefix)
 
         payload = build_webhook_payload(
             fmt,
@@ -310,21 +338,9 @@ def send_monitor_alert(
             feishu_secret=feishu_secret,
             url=url,
         )
-        for attempt in range(len(_WEBHOOK_RETRY_DELAYS) + 1):
-            try:
-                resp = sender(url, json=payload, timeout=timeout)
-                resp.raise_for_status()
-                _check_channel_response(fmt, resp)
-                break
-            except Exception as exc:
-                if attempt == len(_WEBHOOK_RETRY_DELAYS):
-                    raise
-                delay = _WEBHOOK_RETRY_DELAYS[attempt]
-                logger.warning(
-                    "[monitor] webhook 发送失败 (%s, format=%s): %s，%d 秒后重试",
-                    masked, fmt, type(exc).__name__, delay,
-                )
-                time.sleep(delay)
+        post_webhook_with_retry(
+            url, fmt=fmt, payload=payload, timeout=timeout, sender=post or requests.post, source="monitor",
+        )
     except Exception as exc:
         # 连接异常、服务端响应均可能带有任意形式的凭据，禁止记录异常正文。
         logger.error("[monitor] webhook 告警发送失败 (%s, format=%s): %s", masked, fmt, type(exc).__name__)

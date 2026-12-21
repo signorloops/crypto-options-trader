@@ -98,7 +98,7 @@
   - 有残留挂单；
   - 决策时刻 1 小时后当天仍未成功决策；
   - `--execute` 持锁超过 30 分钟。
-- [ ] **主 webhook 实测送达**。在 mainnet 配置目录中设置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到正文含 `[TEST]` 的消息。该命令只测试主通道，不写心跳，不要加入 `wrap --verify-heartbeat` 巡检任务。token 不入库、不进日志。
+- [ ] **主 webhook 实测送达**。在 mainnet 配置目录中设置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到标题和正文均含 `[TEST]` 的消息。该命令只测试主通道，不写心跳，不要加入 `wrap --verify-heartbeat` 巡检任务。token 不入库、不进日志。
 - [ ] **双通道**。按 [README 定时示例](../README.zh.md) 用 `.venv/bin/python scripts/check_monitor_heartbeat.py wrap --verify-heartbeat --expected-network mainnet -- .venv/bin/python run_trade.py --monitor` 包装巡检。非零退出转发并保留退出码，返回 0 时核对本次心跳。为 `wrap` 和 `check` 分别注入独立于主通道的 `COT_FALLBACK_WEBHOOK_URL` 或 `COT_FALLBACK_ALERT_CMD`。
 - [ ] **二级通道自检**。在交易主机的 `wrap` 任务环境和独立调度器的 `check` 任务环境中，各运行一次 `.venv/bin/python scripts/check_monitor_heartbeat.py test`。两端均返回 0（各自配置的通道全部返回成功）且值守人确认收到两端的 `[TEST]` 消息，才算验收通过。未配置通道、任一发送失败或使用 `--dry-run-alerts` 返回 1，参数错误返回 2。可加 `--json` 查看各通道结果。主通道 `--test-alert` 不能替代本项。
 - [ ] **每日执行结果告警**。用 `wrap` 包装 `--execute`，按最长运行时间留足 `--command-timeout` 余量，非零退出立即告警。超时会终止子进程，收到 124 后先核对挂单和仓位。`scripts/run_testnet_daily.sh` 会在非零退出后同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒），告警应以最后一次的结果为准，同时保留每次尝试的日志。

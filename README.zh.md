@@ -165,7 +165,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 **应急撤单**。先停掉 `--execute` 调度，等待正在执行的任务结束。运行 `python run_trade.py --cancel-open-orders --dry-run` 核对挂单，确认无误后再运行 `python run_trade.py --cancel-open-orders`。主网实撤须在交互终端键入 `MAINNET`，不接受 `--yes-mainnet`。预览和实撤各自取快照，只处理带本策略 label 前缀的本币种期权和永续挂单。复查发现新单时留给人工核对，不追撤。命令不平仓、不停调度。见[上线清单 §6.2](docs/mainnet-launch-checklist.md#62-处置步骤按顺序)。
 
-**主通道自检**。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到正文含 `[TEST]` 的消息。该命令只测试主 webhook，不采集账户、不写心跳。不要加到定时巡检的 `wrap --verify-heartbeat` 命令中，否则心跳核验会失败。
+**主通道自检**。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到标题和正文均含 `[TEST]` 的消息。该命令只测试主 webhook，不采集账户、不写心跳。不要加到定时巡检的 `wrap --verify-heartbeat` 命令中，否则心跳核验会失败。
 
 **二级通道自检**。在交易主机的 `wrap` 任务环境和独立调度器的 `check` 任务环境中，各运行一次 `.venv/bin/python scripts/check_monitor_heartbeat.py test`。该命令发送固定的 `[TEST]` 消息，不检查心跳。两端均返回 0 且值守人确认收到两端的测试消息，才算验收通过。可加 `--json` 查看各通道结果。
 
@@ -181,6 +181,8 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 `wrap` 将非零退出转发给二级通道并保留退出码。巡检返回 0 时，`--verify-heartbeat` 还会核验本次巡检写入的心跳。执行超时应长于预计最长运行时间（示例为 3600 秒）。超时会终止子进程并返回 124，重试前须核对挂单和仓位。
 
 为巡检设置 `wrap --command-timeout`（默认 300 秒）时，要为采集和主 webhook 重试留足时间。巡检在发送告警后才写心跳。若单次请求超时设为 T 秒，最多 3 次尝试加上 1 秒和 2 秒的等待，可能耗时约 3T + 3 秒或更久。发送期间若被 `wrap` 超时终止，本次心跳不会更新。
+
+二级 webhook 同样最多尝试 3 次，重试前分别等待 1 秒和 2 秒。`wrap` 在子进程结束后才转发，耗时不计入 `--command-timeout`。若同时配置二级命令钩子，钩子会在 webhook 尝试结束后执行一次。
 
 在独立调度器上每 15 分钟运行一次 `check --skip-delivered-exit-alerts`，确保交易主机停机时仍能检查心跳。下例路径换成输出目录下 `live/` 的只读挂载路径。`check` 检查心跳缺失、无效或陈旧（距上次完整评估超过 40 分钟）等问题。巡检非零退出时，只有心跳明确记录 `webhook_sent: true`，`check` 才跳过退出码告警。否则，即使 `wrap` 已转发，`check` 也会从独立主机补报。
 

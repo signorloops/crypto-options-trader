@@ -48,13 +48,13 @@ if __name__ == "__main__" and (not sys.path or sys.path[0] != _REPO_ROOT):
 from config import paths  # noqa: E402
 from models.option_math import coerce_utc  # noqa: E402
 from run_trade.alerts import (  # noqa: E402
-    _check_channel_response,
     _masked_host,
     _prepare_webhook_url,
     build_webhook_payload,
     detect_webhook_format,
     fallback_sanitization_cfg,
     mask_webhook_url,
+    post_webhook_with_retry,
     sanitize_monitor_label,
     sanitize_monitor_text,
 )
@@ -623,10 +623,9 @@ def _send_fallback_webhook(
             feishu_secret=channels.feishu_secret,
             url=url,
         )
-        sender = post or requests.post
-        resp = sender(url, json=payload, timeout=timeout)
-        resp.raise_for_status()
-        _check_channel_response(fmt, resp)
+        post_webhook_with_retry(
+            url, fmt=fmt, payload=payload, timeout=timeout, sender=post or requests.post, source="heartbeat",
+        )
     except Exception as exc:
         logger.error(
             "[heartbeat] 二级 webhook 告警发送失败 (%s, format=%s): %s",

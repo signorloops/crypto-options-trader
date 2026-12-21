@@ -165,7 +165,7 @@ python run_trade.py --monitor       # Read-only risk check; exit code 2 on any a
 
 **Emergency cancellation.** Stop scheduled `--execute` runs and wait for any active run to finish. Review the orders listed by `python run_trade.py --cancel-open-orders --dry-run` before running `python run_trade.py --cancel-open-orders`. Mainnet cancellation requires typing `MAINNET` in an interactive terminal and rejects `--yes-mainnet`. Each invocation takes its own snapshot. Cancellation covers only options and the perpetual for the configured currency with this strategy's label prefix. It leaves new orders found on recheck for manual review and never closes positions or stops the scheduler. See [launch checklist §6.2](docs/mainnet-launch-checklist.md#62-处置步骤按顺序).
 
-**Primary alert test.** Run `python run_trade.py --monitor --test-alert` separately and confirm the recipient sees `[TEST]` in the message body. This tests only the primary webhook, skips account collection and writes no heartbeat. Adding it to the scheduled `wrap --verify-heartbeat` job would cause heartbeat verification to fail.
+**Primary alert test.** Run `python run_trade.py --monitor --test-alert` separately and confirm the recipient sees `[TEST]` in the title and message body. This tests only the primary webhook, skips account collection and writes no heartbeat. Adding it to the scheduled `wrap --verify-heartbeat` job would cause heartbeat verification to fail.
 
 **Secondary alert test.** Run `.venv/bin/python scripts/check_monitor_heartbeat.py test` once in the trading host's `wrap` job environment and once in the independent scheduler's `check` job environment. This sends a fixed `[TEST]` message without checking the heartbeat. Require exit code 0 on both hosts and confirm that the on-call recipient received both tests. Add `--json` to inspect each channel's result.
 
@@ -181,6 +181,8 @@ Set `CRYPTO_OPTIONS_CONFIG_DIR` and `CRYPTO_OPTIONS_OUTPUT_DIR` in the job envir
 `wrap` forwards nonzero exits to the secondary channel and preserves the exit code. On monitor success, `--verify-heartbeat` checks that this run wrote its own heartbeat. Set the execution timeout above the longest expected run (example 3600 seconds). A timeout kills the child and returns 124. Reconcile orders and positions before any retry.
 
 Allow time for data collection and primary webhook retries when setting `wrap --command-timeout` for monitoring (default 300 seconds). The monitor writes its heartbeat after sending alerts. With a per-attempt timeout of T seconds, three attempts plus 1- and 2-second delays can take about 3T + 3 seconds or longer. If `wrap` terminates the monitor during delivery, the heartbeat stays unchanged.
+
+The secondary webhook also makes up to three attempts with 1 and 2 seconds of backoff. In `wrap`, these attempts run after the child exits and do not count toward `--command-timeout`. If both secondary channels are configured, the command hook runs once after the webhook attempts finish.
 
 Run `check --skip-delivered-exit-alerts` every 15 minutes on an independent scheduler that can still read the heartbeat if the trading host stops. Replace the example path with a read-only mount of the output directory's `live/` folder. The check flags missing, invalid or stale heartbeats (over 40 minutes since the last complete assessment). For a nonzero monitor exit, `check` skips the extra alert only when the heartbeat records `webhook_sent: true`. Otherwise both `wrap` and `check` can forward the alert from their respective hosts.
 
