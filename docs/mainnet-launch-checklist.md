@@ -10,13 +10,13 @@
 
 - 每项都写了「通过标准」，标准应当能用证据核验，比如命令输出、截图、日志路径或提交号。任何一项不满足就**不上线**，除非在 §8 签字栏写明「接受风险」和理由。
 - §1 是 Go / No-Go 门槛，§2–§6 是上线前必须就绪的配置与预案，§7 是上线后的放量节奏。
-- 状态栏是 2026-12-14 的快照（依据 `docs/AI_AGENT_HANDOFF.md` §0.24–§0.27），核验时要按当时的 master 重新确认。
+- 除 §1.8 于 2026-12-21 更新外，状态栏保留 2026-12-14 的快照（依据 `docs/AI_AGENT_HANDOFF.md` §0.24–§0.27）。核验时要按当时的 master 重新确认。
 
 ---
 
 ## 1. 前置条件（Go / No-Go 门槛）
 
-| # | 检查项 | 通过标准 / 证据 | 2026-12-14 状态 |
+| # | 检查项 | 通过标准 / 证据 | 状态 |
 |---|--------|----------------|-----------------|
 | 1.1 | 本地测试与静态检查 | `uv run ruff check .`、`uv run python scripts/check_docs_test_refs.py`、`uv run python -m pytest -q --cov=. --cov-fail-under=86` 全部通过 | ✅ 556 passed / 90.84% |
 | 1.2 | CI 全绿 | 上线提交在 GitHub Actions 的 `test`（含 wheel smoke）和 `tla` 两个 job 都通过 | ❌ 本地 master 未 push，§0.25 之后的提交从没在 CI 跑过 |
@@ -25,7 +25,7 @@
 | 1.5 | testnet 无人值守连跑 | launchd 每日 `--execute` 加每 15 分钟 `--monitor`，连续运行足够长且没有人工干预。建议至少 3 周，覆盖 ≥ 2 次周五周权交割、≥ 1 次 volatile 日权、≥ 1 次 partial 次日自动收敛（`--status` 的 `audit_log` 有 `auto_converge` 记录） | ❌ 每日连跑 2026-12-14 才开始；partial 次日自动收敛路径 2026-12-15 才实现（深度审查 P1-1，分支 `fix-partial-convergence`），真实 testnet 尚未触发过 |
 | 1.6 | 关键路径已在真实 testnet 跑过 | 下单顺序与降风险屏障 ✅（§0.24）；真实部分成交 → 超时撤单 → partial ✅（§0.26）；OTM 跨日交割 ✅（§0.24）；**ITM 交割后的币 ⇄ USD 轮转（Perp 调整）跨日路径** ❌；**strict 紧急减仓（压力损失超 `emergency_reduce_limit` 后强制买回）** ❌（交接文档中没有真实 testnet 触发记录）；`--adopt-state` 崩溃恢复：模拟交易所已覆盖，真实 testnet 未完整演练 | 部分满足 |
 | 1.7 | 已知未关闭项逐条处置 | 下列每条要么修复，要么在 §8 签字接受：A6 sizing 层与交易所粒度统一（另一半）；A10–A13（低优先审计项）；`LATE_LANDING` 客户端无法消除，只能靠轮末挂单检查和 `--monitor`；`--monitor` 只告警、不自动减仓；导入的 `--delivery-csv` / `--funding-csv` 无法判定来源 | ❌ 待处置 |
-| 1.8 | 应急停机能力 | 项目**没有**一键全撤或停机命令。要么补一个命令（如按 `execution.order_label_prefix` 撤单），要么把 §6 的人工流程在 testnet 上演练并计时 | ❌ 缺口 |
+| 1.8 | 应急停机能力 | 已有 `--cancel-open-orders` 按本策略 label 前缀撤挂单。停调度和平仓仍需人工操作，§6.3 的 testnet 计时演练尚未完成 | 部分满足 |
 
 ---
 
@@ -98,10 +98,10 @@
   - 有残留挂单；
   - 决策时刻 1 小时后当天仍未成功决策；
   - `--execute` 持锁超过 30 分钟。
-- [ ] **webhook 实测送达**：在 mainnet 配置目录里配置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。上线前要实际制造一次告警并确认收到，比如在 testnet 配置下让当天决策缺失。token 不入库、不进日志（日志里只有脱敏后的 host）。
-- [ ] **双通道**。按 [README 定时示例](../README.zh.md) 用 `.venv/bin/python scripts/check_monitor_heartbeat.py wrap --verify-heartbeat --expected-network mainnet -- .venv/bin/python run_trade.py --monitor` 包装巡检。非零退出转发并保留退出码，返回 0 时核对本次心跳。为 `wrap` 和 `check` 分别注入独立于主通道的 `COT_FALLBACK_WEBHOOK_URL` 或 `COT_FALLBACK_ALERT_CMD`，验证主通道失效时值守人仍能收到通知。
+- [ ] **主 webhook 实测送达**。在 mainnet 配置目录中设置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到正文含 `[TEST]` 的消息。该命令只测试主通道，不写心跳，不要加入 `wrap --verify-heartbeat` 巡检任务。token 不入库、不进日志。
+- [ ] **双通道**。按 [README 定时示例](../README.zh.md) 用 `.venv/bin/python scripts/check_monitor_heartbeat.py wrap --verify-heartbeat --expected-network mainnet -- .venv/bin/python run_trade.py --monitor` 包装巡检。非零退出转发并保留退出码，返回 0 时核对本次心跳。为 `wrap` 和 `check` 分别注入独立于主通道的 `COT_FALLBACK_WEBHOOK_URL` 或 `COT_FALLBACK_ALERT_CMD`，验证主通道失效时值守人仍能收到通知。**二级通道目前没有自检命令**，`--test-alert` 成功不能作为本项的验收证据。
 - [ ] **每日执行结果告警**。用 `wrap` 包装 `--execute`，按最长运行时间留足 `--command-timeout` 余量，非零退出立即告警。超时会终止子进程，收到 124 后先核对挂单和仓位。`scripts/run_testnet_daily.sh` 会在非零退出后同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒），告警应以最后一次的结果为准，同时保留每次尝试的日志。
-- [ ] **独立心跳检查**。在交易主机停机后仍能运行的调度器上，每 15 分钟执行 `python scripts/check_monitor_heartbeat.py check --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400`。路径替换为同一输出目录下 `live/monitor_heartbeat.json` 的只读映射。核验文件缺失、格式错误、距上次完整评估超过 40 分钟或上次巡检非零退出时，二级告警能送达（退出码 2）。
+- [ ] **独立心跳检查**。在交易主机停机后仍能运行的调度器上，每 15 分钟执行 `python scripts/check_monitor_heartbeat.py check --freshness-only --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400`。路径替换为同一输出目录下 `live/monitor_heartbeat.json` 的只读映射。心跳缺失、格式错误、环境不符、从未完成评估或距上次完整评估超过 40 分钟时，核验二级告警能送达（`check` 返回 2）。巡检非零退出由 `wrap` 转发，`check` 不再按退出码重复告警。
 - [ ] **首次部署验收**。无本地状态且无实盘历史（无实盘锁记录、执行意图日志及降风险日志）时，漏跑豁免没有期限，仅预绑定也不会解除。人工核对首次定时 `--execute` 成功、`decision_date` 为 UTC 当日，并确认随后 `--monitor` 心跳的 `last_completed_at` 已推进且 `check` 返回 0。首轮未启动时直接排查调度，不能等漏跑告警。
 - [ ] **日志**：`--execute` / `--monitor` 的输出与 `live.log` 都按 mainnet 输出目录落盘，并配置轮转和磁盘告警。
 - [ ] **值守安排**：指定告警接收人和确认时限（例如 15 分钟内确认）。加密市场 24/7 运行，要覆盖夜间和周末，尤其是周五 08:00 UTC 周权交割前后。
@@ -125,7 +125,10 @@
 
 1. **停止新决策**：禁用 `--execute` 的定时任务（launchd 卸载对应 plist，或注释 cron 行），**保留 `--monitor`**。
 2. **确认没有执行在进行**：检查 mainnet 输出目录下的 `execution.lock` 和相关进程。正常执行几分钟内就会结束，应该等它结束；不要在下单中途强杀。如果已经杀掉，主状态**不会**自动变成 partial：它停在上一次成功保存的检查点（可能是旧 confirmed，甚至没有文件），这段成交只在交易所。先核对交易所真实成交、挂单与本地最后成功保存时间（`execution_state.json` 的 `updated_at`），不要依赖 partial 标志；未闭合的执行意图（`execution_state.intents.jsonl`）会拦截后续自动执行，`--adopt-state` 会按 label 前缀清扫成交缺口，有缺口时拒绝并逐笔列出，须先补录 fills（见 PROJECT_GUIDE §17.6）。然后按第 5 步对账。
-3. **撤挂单**：项目目前没有全撤命令。在 Deribit 网页端撤单，或者用 API 按 label 前缀 `cot`（`execution.order_label_prefix`）或按币种撤单。上线前应把这一步补成命令（§1.8）。
+3. **撤挂单**。先按第 1、2 步停掉 `--execute` 调度并确认执行已结束。撤单命令本身不停调度、不平仓。
+   1. 运行 `python run_trade.py --cancel-open-orders --dry-run`，逐笔核对订单 ID、合约和 label。范围仅限本币种期权和本币种永续挂单，两者的 label 都必须以 `execution.order_label_prefix` 的前 24 个字符加 `-` 开头（默认 `cot-`）。预览不撤单，返回 0 也可能列出挂单。
+   2. 核对无误后运行 `python run_trade.py --cancel-open-orders`。主网须核对终端显示的网络、主机、币种、账户指纹和前缀，在交互终端键入 `MAINNET`。撤单命令不接受 `--yes-mainnet`。实撤会重新查询挂单，只逐笔撤销实撤首次快照中的匹配挂单，复查时不追撤新单。
+   3. 实撤返回 0 表示范围内干净（无匹配挂单，或全部确认撤销且复查干净）。预览或实撤返回 1 时须人工核对，尤其要检查无法归类的挂单、撤销未确认、复查残单或复查失败。实撤审计见状态目录下的 `emergency_cancel.jsonl`，已成交部分按第 5 步对账。命令不可用或无法交互确认时，改用 Deribit 网页端逐笔核对并撤单。
 4. **降风险（如需要）**：顺序与执行器的降风险屏障一致。
    1. 先买回短期权（短 Put / 短 Call），**确认成交**后再处理 perp；
    2. **不要先平空头 perp**：空 perp 就是持有的 USD，是短 Put 的覆盖，先平掉等于裸卖 Put，BTC 本位下跌时亏损无界；
