@@ -163,16 +163,20 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 **历史数据。** deribit 源的 step1 回填 `data.history_backfill_days`（默认 120）天的交割价（价格历史 + 结算价）与 DVOL 指数（IV rank 历史），首次实盘即可计算 IV rank 与趋势。
 
-**应急撤单**。先停掉 `--execute` 调度，等待正在执行的任务结束。运行 `python run_trade.py --cancel-open-orders --dry-run` 核对挂单，确认无误后再运行 `python run_trade.py --cancel-open-orders`。主网实撤须在交互终端键入 `MAINNET`，不接受 `--yes-mainnet`。预览和实撤各自取快照，只处理带本策略 label 前缀的本币种期权和永续挂单。复查发现新单时留给人工核对，不追撤。命令不平仓、不停调度。见[上线清单 §6.2](docs/mainnet-launch-checklist.md#62-处置步骤按顺序)。
+**应急撤单**。先停掉 `--execute` 调度，等待正在执行的任务结束。运行 `.venv/bin/python run_trade.py --cancel-open-orders --dry-run` 核对挂单，确认无误后再运行 `.venv/bin/python run_trade.py --cancel-open-orders`。主网实撤须在交互终端键入 `MAINNET`，不接受 `--yes-mainnet`。预览和实撤各自取快照，只处理带本策略 label 前缀的本币种期权和永续挂单。复查发现新单时留给人工核对，不追撤。命令不平仓、不停调度。见[上线清单 §6.2](docs/mainnet-launch-checklist.md#62-处置步骤按顺序)。
 
-**主通道自检**。单独运行 `python run_trade.py --monitor --test-alert`，确认值守人收到标题和正文均含 `[TEST]` 的消息。该命令只测试主 webhook，不采集账户、不写心跳。不要加到定时巡检的 `wrap --verify-heartbeat` 命令中，否则心跳核验会失败。
+**主通道自检**。单独运行 `.venv/bin/python run_trade.py --monitor --test-alert`，确认值守人收到标题和正文均含 `[TEST]` 的消息。该命令只测试主 webhook，不采集账户、不写心跳。不要加到定时巡检的 `wrap --verify-heartbeat` 命令中，否则心跳核验会失败。
 
 **二级通道自检**。在以下两个任务环境中各运行一次对应命令。命令发送固定的 `[TEST]` 消息，不检查心跳。可加 `--json` 查看各通道结果。
 
 - 交易主机的 `wrap` 任务环境中运行 `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label wrap-host`。
 - 独立调度器的 `check` 任务环境中运行 `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label check-host`。
 
+这里的任务环境指调度器实际使用的 PATH 和环境变量来源，不是交互终端。cron 默认 PATH 只有 `/usr/bin:/bin`，launchd 默认只有 `/usr/bin:/bin:/usr/sbin:/sbin`，所以交互终端里通过不能说明定时任务也能发出。`COT_FALLBACK_ALERT_CMD` 的第一个词必须写绝对路径，钩子脚本内调用的程序也要写绝对路径。可以用同一个调度器临时排一次 `test`，或者用 `env -i` 加最小 PATH、只加载该任务的环境变量来源后运行。
+
 钩子收到的自检消息带有 `exit_code=0` 和 `source=test`。不要按 `exit_code` 或 `source` 过滤自检消息，否则钩子可能未转发就返回 0，导致自检误报成功。两端均返回 0，且值守人确认收到标题分别含 `[WRAP-HOST]` 和 `[CHECK-HOST]` 的两条 `[TEST]` 消息，才算验收通过。
+
+标题显示 `[cot][***]` 时，说明标签与某个 webhook 路径段或凭据重合，请换一个标签重跑，并按新标签核对。标题和正文为「webhook URL 异常，详情已隐藏」时，说明主 webhook URL（`COT_ALERT_WEBHOOK_URL` 或配置目录中的 `monitor.webhook_url`）无法解析。此时 `test` 仍可能返回 0，也判为不通过，修正 URL 后重跑。
 
 **定时运行（cron，UTC）：**
 
@@ -187,9 +191,9 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 为巡检设置 `wrap --command-timeout`（默认 300 秒）时，要为采集和主 webhook 重试留足时间。巡检在发送告警后才写心跳。若单次请求超时设为 T 秒，最多 3 次尝试加上 1 秒和 2 秒的等待，可能耗时约 3T + 3 秒或更久。发送期间若被 `wrap` 超时终止，本次心跳不会更新。
 
-二级 webhook 同样最多尝试 3 次，重试前分别等待 1 秒和 2 秒。`wrap` 在子进程结束后才转发，耗时不计入 `--command-timeout`。若同时配置二级命令钩子，钩子会在 webhook 尝试结束后执行一次。
+二级 webhook 同样最多尝试 3 次，重试前分别等待 1 秒和 2 秒。`wrap` 在子进程结束后才转发，耗时不计入 `--command-timeout`。若同时配置二级命令钩子，钩子会在 webhook 尝试结束后执行一次。单次请求超时为 T 秒（`COT_FALLBACK_WEBHOOK_TIMEOUT` 或 `--webhook-timeout`，默认 10 秒）时，webhook 不通会让钩子推迟约 3T + 3 秒（默认约 33 秒）或更久。主、二级 webhook 的请求如果已经送达、只是响应丢失，也会重试，所以接收端可能收到 2～3 份相同消息。
 
-在独立调度器上每 15 分钟运行一次 `check --skip-delivered-exit-alerts`，确保交易主机停机时仍能检查心跳。下例路径换成输出目录下 `live/` 的只读挂载路径。`check` 检查心跳缺失、无效或陈旧（距上次完整评估超过 40 分钟）等问题。巡检非零退出时，只有心跳明确记录 `webhook_sent: true`，`check` 才跳过退出码告警。否则，即使 `wrap` 已转发，`check` 也会从独立主机补报。
+在独立调度器上每 15 分钟运行一次 `check --skip-delivered-exit-alerts`，确保交易主机停机时仍能检查心跳。独立调度器需要一份与交易主机同版本的仓库检出和 `.venv`，命令要在仓库根目录运行。下例路径换成输出目录下 `live/` 的只读挂载路径。`check` 检查心跳缺失、无效或陈旧（距上次完整评估超过 40 分钟）等问题。巡检非零退出时，只有心跳明确记录 `webhook_sent: true`，`check` 才跳过退出码告警。退出码 1（巡检自身失败）同样适用这条规则，但它不会推进 `last_completed_at`，所以连续失败时，上次完整评估超过 40 分钟后，下一次 `check` 会按心跳陈旧告警。否则，即使 `wrap` 已转发，`check` 也会从独立主机补报。
 
 若只关心心跳存活，可用 `--freshness-only`。该模式依赖交易主机上 `wrap` 的二级转发，交易主机发不出任何告警时，`check` 不会补报风险告警。
 

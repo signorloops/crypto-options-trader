@@ -18,7 +18,7 @@
 
 | # | 检查项 | 通过标准 / 证据 | 状态 |
 |---|--------|----------------|-----------------|
-| 1.1 | 本地测试与静态检查 | `uv run ruff check .`、`.venv/bin/python scripts/check_docs_test_refs.py`、`.venv/bin/python -m pytest -q --cov=. --cov-fail-under=86` 全部通过 | ✅ 556 passed / 90.84% |
+| 1.1 | 本地测试与静态检查 | `.venv/bin/ruff check .`、`.venv/bin/python scripts/check_docs_test_refs.py`、`.venv/bin/python -m pytest -q --cov=. --cov-fail-under=86` 全部通过 | ✅ 556 passed / 90.84% |
 | 1.2 | CI 全绿 | 上线提交在 GitHub Actions 的 `test`（含 wheel smoke）和 `tla` 两个 job 都通过 | ❌ 本地 master 未 push，§0.25 之后的提交从没在 CI 跑过 |
 | 1.3 | TLA+ 模型实跑 | `specs/tla/run_tlc.sh` 在真实 JDK 上 32/32 符合期望 | ❌ 本机没有 JDK，只用 mock 验证过退出码逻辑（§0.25）|
 | 1.4 | 真实数据回测 | 用真实 Tardis 期权链 bundle（manifest 里 `data_provenance: tardis`）跑严格交割价（`allow_delivery_price_proxy: false`）walk-forward，复核 `docs/param-sensitivity-analysis.md` 的参数区间 | ❌ 所有收益和参数区间结论都来自合成数据（smoke），不是收益证据 |
@@ -103,10 +103,12 @@
 - [ ] **二级通道自检**。在以下两个任务环境中各运行一次对应命令。主通道 `--test-alert` 不能替代本项。
   - 交易主机的 `wrap` 任务环境中运行 `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label wrap-host`。
   - 独立调度器的 `check` 任务环境中运行 `.venv/bin/python scripts/check_monitor_heartbeat.py test --env-label check-host`。
+  - 两条命令都要在任务实际使用的 PATH 和环境变量来源下运行：可以用同一调度器临时排一次，或用 `env -i` 加最小 PATH、只加载任务的环境来源。交互终端通过不算。`COT_FALLBACK_ALERT_CMD` 和钩子内调用的程序都写绝对路径。
   - 钩子收到的自检消息带有 `exit_code=0` 和 `source=test`。不要按 `exit_code` 或 `source` 过滤自检消息，否则钩子可能未转发就返回 0，导致自检误报成功。
   - 两端均返回 0（各自配置的通道全部返回成功），且值守人确认收到标题分别含 `[WRAP-HOST]` 和 `[CHECK-HOST]` 的两条 `[TEST]` 消息，才算验收通过。未配置通道、任一发送失败或使用 `--dry-run-alerts` 返回 1，参数错误返回 2。可加 `--json` 查看各通道结果。
+  - 标题显示 `[cot][***]`：标签与 webhook 路径段或凭据重合，换一个标签重跑，并按新标签核对。标题和正文为「webhook URL 异常，详情已隐藏」：主 webhook URL（`COT_ALERT_WEBHOOK_URL` 或配置目录中的 `monitor.webhook_url`）无法解析，`test` 仍可能返回 0，判为不通过。
 - [ ] **每日执行结果告警**。用 `wrap` 包装 `--execute`，按最长运行时间留足 `--command-timeout` 余量，非零退出立即告警。超时会终止子进程，收到 124 后先核对挂单和仓位。`scripts/run_testnet_daily.sh` 会在非零退出后同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒），告警应以最后一次的结果为准，同时保留每次尝试的日志。
-- [ ] **独立心跳检查**。在交易主机停机后仍能运行的调度器上，每 15 分钟执行 `.venv/bin/python scripts/check_monitor_heartbeat.py check --skip-delivered-exit-alerts --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400`。路径替换为同一输出目录下 `live/monitor_heartbeat.json` 的只读映射。心跳缺失、格式错误、环境不符、从未完成评估或距上次完整评估超过 40 分钟时，核验二级告警能送达（`check` 返回 2）。巡检非零退出时，仅当心跳明确记录 `webhook_sent: true` 才跳过退出码告警，否则 `check` 也会补报。仅检查存活的 `--freshness-only` 依赖交易主机上 `wrap` 的二级转发，交易主机发不出任何告警时，`check` 不会补报风险告警。
+- [ ] **独立心跳检查**。在交易主机停机后仍能运行的调度器上，每 15 分钟执行 `.venv/bin/python scripts/check_monitor_heartbeat.py check --skip-delivered-exit-alerts --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400`。路径替换为同一输出目录下 `live/monitor_heartbeat.json` 的只读映射。该调度器需要一份与交易主机同版本的仓库检出和 `.venv`，命令在仓库根目录运行。心跳缺失、格式错误、环境不符、从未完成评估或距上次完整评估超过 40 分钟时，核验二级告警能送达（`check` 返回 2）。巡检非零退出时，仅当心跳明确记录 `webhook_sent: true` 才跳过退出码告警，否则 `check` 也会补报。退出码 1（巡检自身失败）同样会被跳过，但它不推进 `last_completed_at`，所以连续失败时，上次完整评估超过 40 分钟后仍会按心跳陈旧告警。仅检查存活的 `--freshness-only` 依赖交易主机上 `wrap` 的二级转发，交易主机发不出任何告警时，`check` 不会补报风险告警。
 - [ ] **首次部署验收**。无本地状态且无实盘历史（无实盘锁记录、执行意图日志及降风险日志）时，漏跑豁免没有期限，仅预绑定也不会解除。人工核对首次定时 `--execute` 成功、`decision_date` 为 UTC 当日，并确认随后 `--monitor` 心跳的 `last_completed_at` 已推进且 `check` 返回 0。首轮未启动时直接排查调度，不能等漏跑告警。
 - [ ] **日志**：`--execute` / `--monitor` 的输出与 `live.log` 都按 mainnet 输出目录落盘，并配置轮转和磁盘告警。
 - [ ] **值守安排**：指定告警接收人和确认时限（例如 15 分钟内确认）。加密市场 24/7 运行，要覆盖夜间和周末，尤其是周五 08:00 UTC 周权交割前后。
