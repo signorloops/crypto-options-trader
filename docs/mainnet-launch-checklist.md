@@ -99,9 +99,10 @@
   - 决策时刻 1 小时后当天仍未成功决策；
   - `--execute` 持锁超过 30 分钟。
 - [ ] **webhook 实测送达**：在 mainnet 配置目录里配置 `monitor.webhook_url`（飞书 / Telegram / 通用），或用 `COT_ALERT_WEBHOOK_URL` 等环境变量注入。上线前要实际制造一次告警并确认收到，比如在 testnet 配置下让当天决策缺失。token 不入库、不进日志（日志里只有脱敏后的 host）。
-- [ ] **双通道**：webhook 发送失败只会记日志，所以调度器还要按 `--monitor` 的非零退出码另走一条告警通道，例如包装脚本发邮件或推送。
-- [ ] **每日执行结果告警**：`--execute` 退出码非 0 时告警，不能只依赖下一次 `--monitor` 发现。`scripts/run_testnet_daily.sh` 会在非零退出后同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒），告警应以最后一次的结果为准，同时保留每次尝试的日志。
-- [ ] **监控本身的心跳**：如果 `--monitor` 自己停了（主机休眠、launchd 失效、Python 环境损坏），现在没有任何机制会发现。需要外部心跳，即「定期没收到就报警」的机制。**当前未实现，属于缺口。**
+- [ ] **双通道**。按 [README 定时示例](../README.zh.md) 用 `.venv/bin/python scripts/check_monitor_heartbeat.py wrap --verify-heartbeat --expected-network mainnet -- .venv/bin/python run_trade.py --monitor` 包装巡检。非零退出转发并保留退出码，返回 0 时核对本次心跳。为 `wrap` 和 `check` 分别注入独立于主通道的 `COT_FALLBACK_WEBHOOK_URL` 或 `COT_FALLBACK_ALERT_CMD`，验证主通道失效时值守人仍能收到通知。
+- [ ] **每日执行结果告警**。用 `wrap` 包装 `--execute`，按最长运行时间留足 `--command-timeout` 余量，非零退出立即告警。超时会终止子进程，收到 124 后先核对挂单和仓位。`scripts/run_testnet_daily.sh` 会在非零退出后同日重试（`COT_EXECUTE_RETRIES` 默认 2 次，间隔 `COT_EXECUTE_RETRY_DELAY` 默认 300 秒），告警应以最后一次的结果为准，同时保留每次尝试的日志。
+- [ ] **独立心跳检查**。在交易主机停机后仍能运行的调度器上，每 15 分钟执行 `python scripts/check_monitor_heartbeat.py check --heartbeat-file /mnt/live/monitor_heartbeat.json --expected-network mainnet --max-age-seconds 2400`。路径替换为同一输出目录下 `live/monitor_heartbeat.json` 的只读映射。核验文件缺失、格式错误、距上次完整评估超过 40 分钟或上次巡检非零退出时，二级告警能送达（退出码 2）。
+- [ ] **首次部署验收**。无本地状态且无实盘历史（无实盘锁记录、执行意图日志及降风险日志）时，漏跑豁免没有期限，仅预绑定也不会解除。人工核对首次定时 `--execute` 成功、`decision_date` 为 UTC 当日，并确认随后 `--monitor` 心跳的 `last_completed_at` 已推进且 `check` 返回 0。首轮未启动时直接排查调度，不能等漏跑告警。
 - [ ] **日志**：`--execute` / `--monitor` 的输出与 `live.log` 都按 mainnet 输出目录落盘，并配置轮转和磁盘告警。
 - [ ] **值守安排**：指定告警接收人和确认时限（例如 15 分钟内确认）。加密市场 24/7 运行，要覆盖夜间和周末，尤其是周五 08:00 UTC 周权交割前后。
 - [ ] **认清处置边界**：`--monitor` 只告警，不减仓。盘中压力损失超过紧急线时，要等下一次 09:00 UTC `--execute` 才会自动强制买回，在那之前只能按 §6 人工处置。`--execute` 因状态不一致等原因拒绝决策时，会按实际仓位走紧急减仓通道（`run_trade/emergency.py`）：压力损失超过 `emergency_reduce_limit` 才动作，而且只买回空头期权（reduce-only），不动 perp、不改 strategy，之后仍然拒绝，直到状态收敛或人工 `--adopt-state`。

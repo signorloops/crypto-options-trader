@@ -210,7 +210,7 @@
 
 ### P3-4 限价没有相对 mark 的保护带
 
-> **修复状态（fix-p3-cleanup）** 期权限价按最终 tick 检查，保护带宽度取 3 个 tick 与 mark × 现有入场价差上限的较大值。B 用 tail，A / D 用 wheel。越界或无有效 mark 时跳过 B / D，B 缺失触发原屏障。A 只告警并保留买回。未调整配置值。
+> **修复状态（fix-p3-cleanup，B-5 补齐 C 腿）** 期权限价按最终 tick 检查，保护带宽度取 3 个 tick 与 mark × 现有入场价差上限的较大值。B / C 用 tail，A / D 用 wheel。越界或无有效 mark 时跳过 B / C / D，B 缺失触发原屏障。A 只告警并保留买回。未调整配置值。
 
 - **位置**：`deribit/planner.py:116-131`、`deribit/pricing.py:54-82`。买价 = 最优卖价 × 1.02，卖价 = 最优买价 × 0.98，与 mark 无关。
 - **触发条件**：盘口薄或行情跳变时，最优卖价远高于 mark（B 腿保护翼、A 腿买回）。
