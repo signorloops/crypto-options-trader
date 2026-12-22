@@ -201,7 +201,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 `generic` 主通道跟随重定向后，最终 HTTP 状态码低于 400 即记为送达，不检查响应体中的业务错误。URL 要填最终地址，遇到 301、302、303 跳转时，客户端会改用不带正文的 GET 重发。接收端丢弃消息或处理失败时必须返回 4xx 或 5xx。否则值守人可能收不到消息，`check` 也会跳过补报。`telegram` 和 `feishu` 还检查 JSON 响应中的业务状态。即使 HTTP 返回 200，`telegram` 的 `ok: false` 或 `feishu` 的 `code`、`StatusCode` 任一非零都表示失败。响应体不是 JSON 对象或缺少这些字段时，按送达处理。通道由 `monitor.webhook_format`（或 `COT_ALERT_WEBHOOK_FORMAT`）决定。默认 `auto` 下，`telegram.org` 的子域名判为 `telegram`，以 `feishu.cn` 或 `larksuite.com` 结尾的域名判为 `feishu`，其余都是 `generic`。经代理或自定义域名的 Telegram / 飞书须显式设置格式。二级 webhook 规则相同，格式用 `COT_FALLBACK_WEBHOOK_FORMAT` 或 `--fallback-webhook-format` 指定。
 
-退出码 1（巡检自身失败）也适用上述跳过规则。巡检失败不会推进 `last_completed_at`，所以连续失败时，上次完整评估超过 40 分钟后，下一次 `check` 会按心跳陈旧告警。若心跳未记录 `webhook_sent: true`，即使 `wrap` 已转发，`check` 也会从独立主机补报。输出目录未绑定时，`--monitor` 仍完成评估，但追加绑定告警并返回 2。绑定不一致或绑定标记无法读取时，按巡检失败返回 1。两种情况都会发告警，但都不写心跳。`check` 继续读到旧心跳，要等它缺失或陈旧才告警，`wrap` 仍会转发非零退出。
+退出码 1（巡检自身失败）也适用上述跳过规则。巡检失败不会推进 `last_completed_at`，所以连续失败时，上次完整评估超过 40 分钟后，下一次 `check` 会按心跳陈旧告警。若心跳未记录 `webhook_sent: true`，即使 `wrap` 已转发，`check` 也会从独立主机补报。若输出目录已有实盘文件但缺少绑定标记，`--monitor` 在成功完成评估后追加绑定告警并返回 2。绑定不一致或绑定标记无法读取时，按巡检失败返回 1。这两种情况下，`--monitor` 仅在已配置 `monitor.webhook_url` 时尝试发送告警。无论是否配置，都不写心跳。`check` 继续读到旧心跳，要等它缺失或陈旧才告警，`wrap` 仍会转发非零退出。
 
 若只关心心跳存活，可用 `--freshness-only`。该模式依赖交易主机上 `wrap` 的二级转发，交易主机发不出任何告警时，`check` 不会补报风险告警。
 
