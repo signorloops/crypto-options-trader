@@ -176,7 +176,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 钩子收到的自检消息带有 `exit_code=0` 和 `source=test`。不要按 `exit_code` 或 `source` 过滤自检消息，否则钩子可能未转发就返回 0，导致自检误报成功。两端均返回 0，且值守人确认收到标题分别含 `[WRAP-HOST]` 和 `[CHECK-HOST]` 的两条 `[TEST]` 消息，才算验收通过。
 
-标题显示 `[cot][***]` 时，说明标签与某个 webhook 路径段或凭据重合，请换一个标签重跑，并按新标签核对。标题和正文为「webhook URL 异常，详情已隐藏」时，说明主 webhook URL（`COT_ALERT_WEBHOOK_URL` 或配置目录中的 `monitor.webhook_url`）无法解析。此时 `test` 仍可能返回 0，也判为不通过，修正 URL 后重跑。
+标题显示 `[cot][***]` 时，说明标签与某个 webhook 路径段或凭据重合，请换一个标签重跑，并按新标签核对。标题和正文为「webhook URL 异常，详情已隐藏」时，说明某个已配置的 webhook URL 无法解析。`test` 返回 0 时是主 URL（`COT_ALERT_WEBHOOK_URL` 或配置目录中的 `monitor.webhook_url`）。返回 1 时主 URL 和 `COT_FALLBACK_WEBHOOK_URL` 都要查，可加 `--json` 看 `webhook_sent`。两种情况都判为不通过，修正后重跑。
 
 **定时运行（cron，UTC）：**
 
@@ -195,13 +195,13 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 
 在独立调度器上每 15 分钟运行一次 `check --skip-delivered-exit-alerts`，确保交易主机停机时仍能检查心跳。独立调度器需要一份与交易主机同版本的仓库检出和 `.venv`，命令要在仓库根目录运行。
 
-`check` 主机必须显式传入 `--heartbeat-file`，或在调度任务中设置 `COT_MONITOR_HEARTBEAT_FILE`，指向交易主机 `live/monitor_heartbeat.json` 的只读挂载路径。使用环境变量时不要传入优先级更高的 `--output-dir`。不得依赖本机默认路径，尤其是同机曾在 testnet 上运行过 `--monitor` 时。
+`check` 主机必须显式传入 `--heartbeat-file`，或在调度任务中设置 `COT_MONITOR_HEARTBEAT_FILE`，指向交易主机 `live/monitor_heartbeat.json` 的只读挂载路径。使用环境变量时不要传入优先级更高的 `--output-dir`。不得依赖本机默认路径，尤其是同机曾在 testnet 上运行过 `--monitor` 时。保留 `--expected-network mainnet`，它会拒绝 testnet 心跳。加 `--json` 时，`heartbeat_path` 字段显示实际读取的文件。
 
-`check` 检查心跳缺失、无效或陈旧（距上次完整评估超过 40 分钟）等问题。巡检非零退出时，只有心跳明确记录 `webhook_sent: true`，`check` 才跳过退出码告警。
+`check` 检查心跳缺失、无效或陈旧（默认指距上次完整评估超过 40 分钟）等问题。可用 `--max-age-seconds` 或 `COT_HEARTBEAT_MAX_AGE_SECONDS` 调整阈值，示例为 2400。巡检非零退出时，只有心跳明确记录 `webhook_sent: true`，`check` 才跳过退出码告警。
 
-`generic` 主通道收到 HTTP 2xx 即记为送达，不检查响应体中的业务错误。接收端丢弃消息或处理失败时必须返回非 2xx 错误（4xx 或 5xx），否则值守人可能收不到消息，`check` 也会跳过补报。`telegram` 和 `feishu` 还检查 JSON 响应中的业务状态。即使 HTTP 返回 200，`telegram` 的 `ok: false` 或 `feishu` 的 `code`、`StatusCode` 任一非零都表示失败。
+`generic` 主通道跟随重定向后，最终 HTTP 状态码低于 400 即记为送达，不检查响应体中的业务错误。URL 要填最终地址，遇到 301、302、303 跳转时，客户端会改用不带正文的 GET 重发。接收端丢弃消息或处理失败时必须返回 4xx 或 5xx。否则值守人可能收不到消息，`check` 也会跳过补报。`telegram` 和 `feishu` 还检查 JSON 响应中的业务状态。即使 HTTP 返回 200，`telegram` 的 `ok: false` 或 `feishu` 的 `code`、`StatusCode` 任一非零都表示失败。响应体不是 JSON 对象或缺少这些字段时，按送达处理。通道由 `monitor.webhook_format`（或 `COT_ALERT_WEBHOOK_FORMAT`）决定。默认 `auto` 下，`telegram.org` 的子域名判为 `telegram`，以 `feishu.cn` 或 `larksuite.com` 结尾的域名判为 `feishu`，其余都是 `generic`。经代理或自定义域名的 Telegram / 飞书须显式设置格式。二级 webhook 规则相同，格式用 `COT_FALLBACK_WEBHOOK_FORMAT` 或 `--fallback-webhook-format` 指定。
 
-退出码 1（巡检自身失败）也适用上述跳过规则。巡检失败不会推进 `last_completed_at`，所以连续失败时，上次完整评估超过 40 分钟后，下一次 `check` 会按心跳陈旧告警。若心跳未记录 `webhook_sent: true`，即使 `wrap` 已转发，`check` 也会从独立主机补报。
+退出码 1（巡检自身失败）也适用上述跳过规则。巡检失败不会推进 `last_completed_at`，所以连续失败时，上次完整评估超过 40 分钟后，下一次 `check` 会按心跳陈旧告警。若心跳未记录 `webhook_sent: true`，即使 `wrap` 已转发，`check` 也会从独立主机补报。输出目录未绑定时，`--monitor` 仍完成评估，但追加绑定告警并返回 2。绑定不一致或绑定标记无法读取时，按巡检失败返回 1。两种情况都会发告警，但都不写心跳。`check` 继续读到旧心跳，要等它缺失或陈旧才告警，`wrap` 仍会转发非零退出。
 
 若只关心心跳存活，可用 `--freshness-only`。该模式依赖交易主机上 `wrap` 的二级转发，交易主机发不出任何告警时，`check` 不会补报风险告警。
 
@@ -233,7 +233,7 @@ python run_trade.py --monitor       # 只读风控巡检；有告警退出码 2
 | `check --skip-delivered-exit-alerts` | 心跳有效且新鲜，非零退出时心跳记录了 `webhook_sent: true` | 配置错误 | 2 表示心跳或退出码告警，与二级通道是否送达无关 |
 | `wrap` | 子命令成功，已启用的核验通过 | 子命令返回 1 或包装器配置错误 | 保留子命令退出码。心跳核验失败也返回 2，超时返回 124，无法启动返回 127 |
 
-`CRYPTO_OPTIONS_CONFIG_DIR` 指向环境配置目录。加载顺序为仓库或安装包内的 `config/default.yaml`、环境目录的 `overrides.yaml`、`account.yaml`，最后应用凭据和通知环境变量。环境目录中旧的 `default.yaml` 副本会被忽略，请将有意覆盖的键迁到 `overrides.yaml`，核对 `account.yaml` 的网络选择。旧副本里仍有与生效配置不同的值时，`--execute` 与 `--adopt-state` 拒绝运行并列出差异键（凭据与通知类取值脱敏）；迁移后删除或重命名旧副本。`--execute` 会记录脱敏后的生效配置及其 SHA256，配置变化时告警。用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指定可写输出目录。输出目录的 `live/environment.json` 记录该目录绑定的网络、主机、币种和账户指纹（API client id 的 SHA-256 前 16 位，不含凭据）。全新目录在第一次 `--execute` / `--adopt-state` 时自动绑定。之后配置与绑定不一致时，`--execute`、`--adopt-state`、`--plan`、`--status`、`--account` 拒绝运行，`--monitor` 按巡检失败告警。已有实盘文件但未绑定的旧目录（本功能上线前创建）须先运行 `--bind-environment` 显式迁移，迁移会同时给实盘 cache 打上网络标签，未迁移前执行与采纳被拒绝，只读命令和巡检只告警。同一网络下轮换 API key 也用 `--bind-environment` 改绑；跨网络、主机或币种的目录不能改绑，请换用独立输出目录。同一账户另有一把账户级锁，位于 `~/.crypto-options-trader/locks`（可用 `CRYPTO_OPTIONS_LOCK_DIR` 改），两个输出目录指向同一账户时互斥。安装 wheel 后可用 `cot` 或 `python -m run_trade`。
+`CRYPTO_OPTIONS_CONFIG_DIR` 指向环境配置目录。加载顺序为仓库或安装包内的 `config/default.yaml`、环境目录的 `overrides.yaml`、`account.yaml`，最后应用凭据和通知环境变量。环境目录中旧的 `default.yaml` 副本会被忽略，请将有意覆盖的键迁到 `overrides.yaml`，核对 `account.yaml` 的网络选择。旧副本里仍有与生效配置不同的值时，`--execute` 与 `--adopt-state` 拒绝运行并列出差异键（凭据与通知类取值脱敏）；迁移后删除或重命名旧副本。`--execute` 会记录脱敏后的生效配置及其 SHA256，配置变化时告警。用 `CRYPTO_OPTIONS_OUTPUT_DIR` 指定可写输出目录。输出目录的 `live/environment.json` 记录该目录绑定的网络、主机、币种和账户指纹（API client id 的 SHA-256 前 16 位，不含凭据）。全新目录在第一次 `--execute` / `--adopt-state` 时自动绑定。之后配置与绑定不一致时，`--execute`、`--adopt-state`、`--plan`、`--status`、`--account` 拒绝运行，`--monitor` 按巡检失败告警（退出码 1，不写心跳）。已有实盘文件但未绑定的旧目录（本功能上线前创建）须先运行 `--bind-environment` 显式迁移，迁移会同时给实盘 cache 打上网络标签，未迁移前执行与采纳被拒绝，只读命令只告警，巡检追加绑定告警（退出码 2）且不写心跳。同一网络下轮换 API key 也用 `--bind-environment` 改绑；跨网络、主机或币种的目录不能改绑，请换用独立输出目录。同一账户另有一把账户级锁，位于 `~/.crypto-options-trader/locks`（可用 `CRYPTO_OPTIONS_LOCK_DIR` 改），两个输出目录指向同一账户时互斥。安装 wheel 后可用 `cot` 或 `python -m run_trade`。
 
 `--plan` 在内存计算，不写行情缓存或因子文件。执行和采纳状态前会检查所有币种的合约持仓，仅接受配置币种的期权和指定永续。期权或永续残单会阻止调仓。巡检按真实仓位和策略账本分别计算压力损失，取较大值，缺指数价时告警。主状态损坏或仅剩 `.bak` 时，执行和采纳均停止。备份仅供巡检和人工核对，请保留两份文件，核实仓位和缺失成交后再恢复主文件。状态文件能解析但字段非法（如 `actual_positions` 是列表、`status` 不是 `confirmed` / `partial`、committed strategy 无法反序列化）则归为状态一致性失败：`--execute` 拒绝按策略下单，只跑 reduce-only 降风险检查；`--status`、`--account`、`--adopt-state` 拒绝并指出字段；`--monitor` 告警。请对照 `.bak` 手工修复。
 
